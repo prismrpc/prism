@@ -1189,6 +1189,7 @@ The `ApiKey` and `MethodPermission` structs map to the following SQLite schema:
 CREATE TABLE api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     key_hash TEXT NOT NULL UNIQUE,
+    blind_index TEXT NOT NULL UNIQUE,
     name TEXT NOT NULL UNIQUE,
     description TEXT,
     rate_limit_max_tokens INTEGER NOT NULL,
@@ -1200,7 +1201,8 @@ CREATE TABLE api_keys (
     updated_at TIMESTAMP NOT NULL,
     last_used_at TIMESTAMP,
     is_active BOOLEAN NOT NULL DEFAULT 1,
-    expires_at TIMESTAMP
+    expires_at TIMESTAMP,
+    scope TEXT NOT NULL DEFAULT 'rpc'
 );
 
 CREATE INDEX idx_api_keys_key_hash ON api_keys(key_hash);
