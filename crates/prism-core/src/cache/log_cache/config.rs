@@ -15,6 +15,7 @@ pub const MAX_CHUNK_SIZE: u64 = 1024;
 /// The packed u32 format allocates 10 bits for block offset within chunk (max 1023).
 /// Use [`LogCacheConfig::validate`] or [`LogCacheConfig::new`] to ensure validity.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct LogCacheConfig {
     /// Number of blocks per chunk (default: 1000, max: 1024)
     ///

@@ -199,8 +199,8 @@ jobs:
           cp target/${{ matrix.target }}/release/server dist/prism-server
           cp target/${{ matrix.target }}/release/cli dist/prism-cli
           cp README.md dist/
-          cp LICENSE dist/ 2>/dev/null || echo "No LICENSE file"
-          cp config/config.toml dist/config.example.toml
+          cp LICENSE-MIT LICENSE-APACHE dist/
+          cp config/example.toml dist/config.example.toml
           cd dist
           tar czf ../${{ matrix.archive }} *
           cd ..

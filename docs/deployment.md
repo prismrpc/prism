@@ -321,16 +321,19 @@ Configure at least 3 RPC providers for redundancy:
 ```toml
 [[upstreams.providers]]
 name = "alchemy"
+chain_id = 1
 https_url = "https://eth-mainnet.g.alchemy.com/v2/KEY"
 weight = 3
 
 [[upstreams.providers]]
 name = "infura"
+chain_id = 1
 https_url = "https://mainnet.infura.io/v3/KEY"
 weight = 2
 
 [[upstreams.providers]]
 name = "quicknode"
+chain_id = 1
 https_url = "https://your-endpoint.quiknode.pro/KEY"
 weight = 1
 ```
