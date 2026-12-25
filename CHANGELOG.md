@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Behavior changes
+* The RPC server listens on `server.bind_address`. It used to listen on all interfaces no matter what was configured. If other machines or a container's published port need to reach Prism, set `bind_address = "0.0.0.0"`
+
 ### Fixed
+* The `config.example.toml` in the release archives works as it is. It used to require an API key database that did not exist
+* A config section with a missing field uses the default for that field. Prism used to refuse to start, also with the minimal configuration from the README
+* The release archives include the license files
 * An `eth_getLogs` request ending at the highest possible block number kept a CPU core busy forever. A few of them could stop the server
 * Malformed hashes in `eth_getBlockByHash`, `eth_getTransactionByHash` and `eth_getTransactionReceipt` closed the connection, which also lost all other answers of a batch. They now return an error
 * A long error page from a provider with special characters could stop the health checks until a restart
