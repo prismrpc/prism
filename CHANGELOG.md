@@ -49,6 +49,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The admin API uses stable IDs for upstreams, a UUID for added ones and the name for configured ones. They used to be positions in the list, and changing or deleting needed another ID
 * Upstreams that are added via the admin API are stored in `db/dynamic_upstreams.json` and still exist after a restart. `admin.dynamic_upstreams_file` changes the file, and an empty value turns this off
 * `POST /admin/config/persist` always writes to this file. Requests with `path` are rejected, and the response no longer contains `backupCreated`
+* `fetch-endpoints` of the CLI writes `[[upstreams.providers]]` sections to `config/upstreams.toml`. It only sets a `wss_url` that Chainlist contains, and `--wss-only` selects endpoints that have one
+* `config test-upstreams` of the CLI exits with an error code if a provider does not work
 * In the library, `LoadBalancer::get_next_healthy_weighted`, `UpstreamSource` and `DynamicUpstreamRegistry::initialize_config_upstreams`, `is_config_upstream` and `get_source` no longer exist
 
 ### Added
@@ -137,6 +139,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * After resetting its circuit breaker, a recovered upstream got no requests until the next health check
 * `POST /admin/config/persist` could overwrite any file that Prism can write, and it failed without a body
 * The configuration export ignored the parameters `include_secrets` and `dynamic_only` from its documentation, and contained wrong circuit breaker settings for added upstreams
+* `fetch-endpoints` of the CLI replaced `config/config.toml` without asking, and the new file contained no endpoints. An existing file is only replaced with `--force`
+* `fetch-endpoints --wss-only` never found an endpoint
+* `config test-upstreams` of the CLI accepted error messages and web pages as working providers, and did not notice the wrong chain
 * `/admin/system/info` showed a wrong maximum batch size and WebSocket support that does not exist, and `/admin/system/settings` a `keepAliveTimeout` that does not exist
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
