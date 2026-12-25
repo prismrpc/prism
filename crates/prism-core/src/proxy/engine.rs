@@ -146,7 +146,11 @@ impl ProxyEngine {
         // Clone method early to avoid borrow issues
         let method = request.method.clone();
 
-        if let Err(validation_error) = request.validate() {
+        let chain_state = &self.ctx.cache_manager.chain_state;
+        let validated = request.validate().and_then(|()| {
+            request.validate_log_range_at(chain_state.current_tip(), chain_state.finalized_block())
+        });
+        if let Err(validation_error) = validated {
             self.ctx.metrics_collector.record_validation_error(&method, &validation_error);
             return Err(ProxyError::Validation(validation_error));
         }
@@ -167,7 +171,7 @@ impl ProxyEngine {
         // Determine upstream name from response metadata
         let upstream = if let Ok(ref response) = result {
             match response.cache_status {
-                Some(crate::types::CacheStatus::Full) => "cache",
+                Some(crate::types::CacheStatus::Full | crate::types::CacheStatus::Empty) => "cache",
                 Some(crate::types::CacheStatus::Partial) => "cache_partial",
                 _ => {
                     // Use actual upstream name if available, otherwise default to "upstream"

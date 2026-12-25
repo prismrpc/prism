@@ -2,18 +2,22 @@
 
 mod bitmap_indexes;
 pub mod config;
+mod consistency;
 mod coverage;
 mod invalidation;
 mod query_engine;
 
 pub use config::{LogCacheConfig, LogCacheConfigError, MAX_CHUNK_SIZE};
+pub use consistency::CacheSnapshot;
 
 use crate::cache::types::{CacheStats, LogFilter, LogId, LogRecord};
 
 use ahash::RandomState;
+use consistency::{Invalidations, LookupCounters};
 use coverage::CoverageKey;
 use dashmap::{DashMap, DashSet};
 use moka::future::Cache;
+use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 use std::{
     sync::{atomic::AtomicBool, Arc},
@@ -93,7 +97,14 @@ pub struct LogCache {
     pub(crate) filtered_coverage:
         moka::sync::Cache<(CoverageKey, u64), Arc<RoaringBitmap>, RandomState>,
 
-    pub(crate) exact_results: Cache<LogFilter, Vec<LogId>>,
+    /// Complete results per filter. An entry is only valid if nothing was invalidated since its
+    /// snapshot.
+    pub(crate) exact_results: Cache<LogFilter, (CacheSnapshot, Vec<LogId>)>,
+
+    /// Keeps outdated data from being stored after an invalidation.
+    pub(crate) invalidations: Mutex<Invalidations>,
+
+    pub(crate) lookups: LookupCounters,
 
     pub(crate) stats: Arc<RwLock<CacheStats>>,
 
@@ -167,6 +178,8 @@ impl LogCache {
                 .max_capacity(config.max_exact_results as u64)
                 .build_with_hasher(RandomState::new()),
             exact_results: Cache::builder().max_capacity(config.max_exact_results as u64).build(),
+            invalidations: Mutex::default(),
+            lookups: LookupCounters::default(),
             stats: Arc::new(RwLock::new(CacheStats::default())),
             last_stats_update: Arc::new(RwLock::new(Instant::now())),
             stats_dirty: AtomicBool::new(false),

@@ -8,7 +8,7 @@ use crate::cache::types::{LogFilter, LogId, LogRecord};
 use roaring::RoaringBitmap;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
-    sync::{atomic::Ordering, Arc},
+    sync::Arc,
 };
 use tracing::{debug, trace};
 
@@ -36,6 +36,7 @@ impl LogCache {
             return (exact_ids, Vec::new());
         }
 
+        let snapshot = self.snapshot();
         let estimated_logs =
             usize::try_from((filter.to_block - filter.from_block + 1) * 10).unwrap_or(0);
         let mut log_ids = Vec::with_capacity(estimated_logs.min(1000));
@@ -71,13 +72,19 @@ impl LogCache {
             self.collect_cached_logs(chunk_id, filter, &mut log_ids);
         }
 
+        // The coverage may have been read before the invalidation and the logs after it.
+        if !self.is_unchanged_since(snapshot) {
+            debug!("logs were invalidated during the query, treating it as a miss");
+            return (Vec::new(), vec![(filter.from_block, filter.to_block)]);
+        }
+
         let missing_ranges =
             Self::compute_missing_ranges_from_coverage(filter, effective_to_block, &covered_blocks);
 
         if missing_ranges.is_empty() {
             #[cfg(feature = "verbose-logging")]
             debug!(logs = log_ids.len(), "full cache hit");
-            self.cache_exact_result(filter, log_ids.clone()).await;
+            self.cache_exact_result_since(filter, log_ids.clone(), snapshot).await;
         } else {
             #[cfg(feature = "verbose-logging")]
             debug!(
@@ -305,13 +312,33 @@ impl LogCache {
     }
 
     async fn get_exact_result(&self, filter: &LogFilter) -> Option<Vec<LogId>> {
-        self.exact_results.get(filter).await
+        let (snapshot, log_ids) = self.exact_results.get(filter).await?;
+        self.is_unchanged_since(snapshot).then_some(log_ids)
     }
 
     pub async fn cache_exact_result(&self, filter: &LogFilter, log_ids: Vec<LogId>) {
-        self.exact_results.insert(filter.clone(), log_ids).await;
-        // Mark stats as dirty (exact_result_count changes)
-        self.stats_dirty.store(true, Ordering::Relaxed);
+        self.cache_exact_result_since(filter, log_ids, self.snapshot()).await;
+    }
+
+    /// Same as [`Self::query_logs`], but returns the logs themselves.
+    ///
+    /// If a log was removed after the query found it, the whole range counts as missing, because
+    /// the answer would be incomplete.
+    pub async fn query_log_records(
+        &self,
+        filter: &LogFilter,
+        current_tip: u64,
+    ) -> (Vec<(LogId, Arc<LogRecord>)>, Vec<(u64, u64)>) {
+        let (log_ids, missing_ranges) = self.query_logs(filter, current_tip).await;
+        let records = self.get_log_records_with_ids(&log_ids);
+
+        if records.len() < log_ids.len() {
+            debug!("logs were removed during the query, treating it as a miss");
+            self.exact_results.invalidate(filter).await;
+            return (Vec::new(), vec![(filter.from_block, filter.to_block)]);
+        }
+
+        (records, missing_ranges)
     }
 
     // ===== Log Retrieval =====

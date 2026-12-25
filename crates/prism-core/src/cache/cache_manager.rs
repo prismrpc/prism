@@ -1,7 +1,7 @@
 use crate::{
     cache::{
         block_cache::BlockCache,
-        log_cache::LogCache,
+        log_cache::{CacheSnapshot, LogCache},
         manager::{
             CacheManagerConfig, CacheManagerError, CleanupRequest, FetchGuard, InflightFetch,
         },
@@ -15,9 +15,12 @@ use crate::{
     types::BlockRange,
 };
 use dashmap::{DashMap, DashSet};
-use std::sync::{
-    atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+use std::{
+    collections::BTreeSet,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
 };
 use tokio::{
     sync::{broadcast, mpsc, Semaphore},
@@ -425,15 +428,16 @@ impl CacheManager {
         #[cfg(feature = "verbose-logging")]
         trace!(from_block = filter.from_block, to_block = filter.to_block, "querying logs");
 
-        let (log_ids, missing_ranges) = self.log_cache.query_logs(filter, current_tip).await;
+        let (log_records, missing_ranges) =
+            self.log_cache.query_log_records(filter, current_tip).await;
 
-        if log_ids.is_empty() {
+        if log_records.is_empty() {
             #[cfg(feature = "verbose-logging")]
             debug!("log cache miss: no matching logs found");
             return (Vec::new(), missing_ranges);
         }
 
-        let log_records = self.log_cache.get_log_records(&log_ids);
+        let log_records: Vec<_> = log_records.into_iter().map(|(_, record)| record).collect();
 
         #[cfg(feature = "verbose-logging")]
         debug!(
@@ -477,14 +481,13 @@ impl CacheManager {
             "querying logs with IDs"
         );
 
-        let (log_ids, missing_ranges) = self.log_cache.query_logs(filter, current_tip).await;
+        let (log_records_with_ids, missing_ranges) =
+            self.log_cache.query_log_records(filter, current_tip).await;
 
-        if log_ids.is_empty() {
+        if log_records_with_ids.is_empty() {
             debug!("log cache miss: no matching logs found");
             return (Vec::new(), missing_ranges);
         }
-
-        let log_records_with_ids = self.log_cache.get_log_records_with_ids(&log_ids);
 
         debug!(
             logs_found = log_records_with_ids.len(),
@@ -788,6 +791,24 @@ impl CacheManager {
         self.log_cache.invalidate_block(block_number);
         self.block_cache.invalidate_block(block_number).await;
         self.transaction_cache.invalidate_block(block_number).await;
+    }
+
+    /// Removes blocks whose logs turned out to be replaced, as [`Self::invalidate_block`] does.
+    ///
+    /// Returns a new snapshot of the log cache, or `None` if other blocks were invalidated since
+    /// the given one.
+    pub async fn invalidate_replaced_blocks(
+        &self,
+        snapshot: CacheSnapshot,
+        blocks: &BTreeSet<u64>,
+    ) -> Option<CacheSnapshot> {
+        info!(?blocks, "invalidating replaced blocks across all caches");
+        let new_snapshot = self.log_cache.invalidate_blocks_since(snapshot, blocks.iter().copied());
+        for block_number in blocks {
+            self.block_cache.invalidate_block(*block_number).await;
+            self.transaction_cache.invalidate_block(*block_number).await;
+        }
+        new_snapshot
     }
 
     /// Clears all cached data across logs, blocks, and transactions.

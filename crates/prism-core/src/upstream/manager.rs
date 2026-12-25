@@ -184,6 +184,13 @@ impl UpstreamManager {
         self.load_balancer.get_all_upstreams()
     }
 
+    /// Returns the newest block an upstream is known to have, or `None` if it has not reported one.
+    pub async fn get_latest_block_of(&self, upstream_name: &str) -> Option<u64> {
+        let upstreams = self.load_balancer.get_all_upstreams();
+        let upstream = upstreams.iter().find(|u| u.config().name.as_ref() == upstream_name)?;
+        upstream.get_health().await.latest_block
+    }
+
     /// Returns only the healthy upstream endpoints.
     #[must_use]
     pub async fn get_healthy_upstreams(&self) -> Vec<Arc<UpstreamEndpoint>> {

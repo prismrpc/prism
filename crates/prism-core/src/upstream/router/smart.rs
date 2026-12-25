@@ -170,10 +170,11 @@ impl SmartRouter {
 
         match &result {
             Ok(response) => {
-                ctx.scoring_engine.record_success(&primary_name, latency_ms);
+                let serving_name = response.serving_upstream.as_ref().unwrap_or(&primary_name);
+                ctx.scoring_engine.record_success(serving_name, latency_ms);
 
                 if let Some(block_number) = extract_block_number(request, response) {
-                    ctx.scoring_engine.record_block_number(&primary_name, block_number).await;
+                    ctx.scoring_engine.record_block_number(serving_name, block_number).await;
                 }
             }
             Err(e) => {
@@ -198,9 +199,9 @@ impl SmartRouter {
             }
         }
 
-        // Set the serving upstream name in the response for metrics tracking
+        // The executor sets the upstream that answered, which can be a backup
         if let Ok(ref mut response) = result {
-            response.serving_upstream = Some(primary_name);
+            response.serving_upstream.get_or_insert(primary_name);
         }
 
         result
@@ -211,9 +212,10 @@ impl SmartRouter {
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
+        let capable_upstreams = ctx.get_capable_upstreams(request).await;
         let upstream = ctx
             .load_balancer
-            .get_next_healthy_by_response_time()
+            .get_next_by_response_time_from(&capable_upstreams)
             .await
             .ok_or(UpstreamError::NoHealthyUpstreams)?;
 

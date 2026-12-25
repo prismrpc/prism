@@ -22,6 +22,14 @@ impl LogCache {
     pub fn invalidate_block(&self, block_number: u64) {
         info!(block = block_number, "invalidating logs");
 
+        let _guard = self.begin_invalidation();
+        self.remove_block(block_number);
+    }
+
+    /// Removes the logs and the coverage of a block.
+    ///
+    /// The caller has to hold the guard of [`Self::begin_invalidation`].
+    pub(crate) fn remove_block(&self, block_number: u64) {
         // Also for blocks without cached logs: the replacement block may have some.
         self.clear_block_coverage(block_number);
         self.remove_block_logs(block_number);
@@ -113,6 +121,21 @@ impl LogCache {
     pub async fn clear_cache(&self) {
         info!("clearing log cache");
 
+        {
+            let _guard = self.begin_invalidation();
+            self.remove_all();
+        }
+
+        {
+            let mut stats = self.stats.write().await;
+            *stats = CacheStats::default();
+        }
+
+        // Mark stats as dirty (standardized pattern)
+        self.stats_dirty.store(true, Ordering::Relaxed);
+    }
+
+    fn remove_all(&self) {
         self.log_store.clear();
         self.address_index.clear();
         for topic_index in &self.topic_indexes {
@@ -124,14 +147,6 @@ impl LogCache {
         self.filtered_coverage.invalidate_all();
         self.exact_results.invalidate_all();
         self.clear_overflow_tracking();
-
-        {
-            let mut stats = self.stats.write().await;
-            *stats = CacheStats::default();
-        }
-
-        // Mark stats as dirty (standardized pattern)
-        self.stats_dirty.store(true, Ordering::Relaxed);
     }
 
     fn clear_affected_exact_results(&self, block_number: u64) {
@@ -231,7 +246,11 @@ impl LogCache {
         if self.stats_dirty.swap(false, Ordering::Relaxed) {
             self.update_stats().await;
         }
-        self.stats.read().await.clone()
+        let mut stats = self.stats.read().await.clone();
+        stats.log_cache_hits = self.lookups.hits.load(Ordering::Relaxed);
+        stats.log_cache_partial_hits = self.lookups.partial_hits.load(Ordering::Relaxed);
+        stats.log_cache_misses = self.lookups.misses.load(Ordering::Relaxed);
+        stats
     }
 
     // ===== Maintenance =====
@@ -268,6 +287,13 @@ impl LogCache {
         let keep_from = current_tip.saturating_sub(retain_blocks);
         let keep_chunk = self.get_chunk_id(keep_from);
 
+        self.remove_chunks_before(keep_chunk);
+        self.update_stats().await;
+    }
+
+    fn remove_chunks_before(&self, keep_chunk: u64) {
+        let _guard = self.begin_invalidation();
+
         let old_blocks: Vec<u64> = self
             .block_index
             .iter()
@@ -285,7 +311,5 @@ impl LogCache {
 
         self.overflow_addresses.retain(|(chunk_id, _)| *chunk_id >= keep_chunk);
         self.overflow_topics.retain(|(chunk_id, _, _)| *chunk_id >= keep_chunk);
-
-        self.update_stats().await;
     }
 }

@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * JSON-RPC error responses contain the `id` of the request. It used to be `null`
 * A block that was requested by hash can belong to an abandoned fork. It is used to answer requests for its number only once a cached block above it names it as its parent
 * `prism-cli config show` hides API keys in provider URLs. Use `--show-sensitive` to print them
+* The limit of 10,000 blocks for `eth_getLogs` also applies to ranges such as `0x0` to `latest`, as soon as the chain tip is known
+* `eth_getLogs` requests for a range with many small gaps in the cache fetch neighboring gaps together. Such answers can have the cache status `MISS` instead of `PARTIAL`
 * Prism does not start with `admin_token = "***"`, which is what a configuration export without secrets contains
 
 ### Added
@@ -44,6 +46,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `/admin/config/export` without `includeSecrets` contained the admin token and the password of `prometheus_url`
 * Keys in provider URLs were shown in the admin API if they were followed by a slash or another path segment, used as username or shorter than 21 characters
 * `prism-cli config test-upstreams` printed the API key when a request failed
+* `eth_getLogs` accepts `latest`, `pending`, `safe`, `finalized` and `earliest`, a missing `fromBlock` or `toBlock`, and `blockHash`. These requests used to fail
+* `eth_getLogs` could leave out logs permanently after a provider that lags behind had answered. Blocks that the provider has not reached are no longer cached as complete
+* `eth_getLogs` could return an empty or incomplete list if old blocks were removed from the cache at the same moment
+* `eth_getLogs` sent one provider request for each gap in the cache, up to thousands. It now sends at most 6
+* Requests for a certain block go to a provider that has reached it, if there is one
+* Hedged answers name the provider that sent them. They used to be credited to the first one
+* Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
 ## [Released]
 
