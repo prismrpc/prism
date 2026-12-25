@@ -247,6 +247,11 @@ pub struct AdminConfig {
     /// `db/dynamic_upstreams.json`. If it is empty, these upstreams are lost on restart.
     #[serde(default = "default_dynamic_upstreams_file")]
     pub dynamic_upstreams_file: String,
+
+    /// File in which alert rules are stored. Defaults to `db/alert_rules.json`. If it is empty,
+    /// the rules are lost on restart.
+    #[serde(default = "default_alert_rules_file")]
+    pub alert_rules_file: String,
 }
 
 /// Reads settings from variables with a single underscore after `PRISM`, such as
@@ -283,6 +288,10 @@ fn default_rate_limit_max_tokens() -> Option<u32> {
 
 fn default_dynamic_upstreams_file() -> String {
     "db/dynamic_upstreams.json".to_string()
+}
+
+fn default_alert_rules_file() -> String {
+    "db/alert_rules.json".to_string()
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -466,6 +475,7 @@ impl Default for AdminConfig {
             rate_limit_max_tokens: default_rate_limit_max_tokens(),
             rate_limit_refill_rate: default_rate_limit_refill_rate(),
             dynamic_upstreams_file: default_dynamic_upstreams_file(),
+            alert_rules_file: default_alert_rules_file(),
         }
     }
 }

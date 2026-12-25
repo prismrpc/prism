@@ -3,13 +3,11 @@
 //! Dynamic upstreams are added via the admin API at runtime. They are stored in a file, so that
 //! they are still there after a restart.
 
-use crate::types::UpstreamConfig;
+use crate::{types::UpstreamConfig, utils::JsonFile};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -63,8 +61,8 @@ impl DynamicUpstreamConfig {
 pub struct DynamicUpstreamRegistry {
     /// Dynamically-added upstreams indexed by ID.
     dynamic_upstreams: RwLock<HashMap<String, DynamicUpstreamConfig>>,
-    /// Optional file path for persistence.
-    storage_path: Option<PathBuf>,
+    /// Optional file for persistence.
+    storage: Option<JsonFile>,
 }
 
 impl DynamicUpstreamRegistry {
@@ -75,13 +73,16 @@ impl DynamicUpstreamRegistry {
     /// * `storage_path` - Optional path to JSON file for persisting dynamic upstreams
     #[must_use]
     pub fn new(storage_path: Option<PathBuf>) -> Self {
-        Self { dynamic_upstreams: RwLock::new(HashMap::new()), storage_path }
+        Self {
+            dynamic_upstreams: RwLock::new(HashMap::new()),
+            storage: storage_path.map(JsonFile::new),
+        }
     }
 
     /// Returns the file in which dynamic upstreams are stored, if there is one.
     #[must_use]
     pub fn storage_path(&self) -> Option<&Path> {
-        self.storage_path.as_deref()
+        self.storage.as_ref().map(JsonFile::path)
     }
 
     /// Adds a dynamic upstream to the registry.
@@ -214,18 +215,14 @@ impl DynamicUpstreamRegistry {
     ///
     /// Returns an error if file reading or JSON parsing fails.
     pub fn load_from_disk(&self) -> Result<(), std::io::Error> {
-        let Some(ref path) = self.storage_path else {
+        let Some(ref storage) = self.storage else {
             return Ok(()); // No storage path configured
         };
 
-        if !path.exists() {
+        let Some(configs) = storage.load::<Vec<DynamicUpstreamConfig>>()? else {
             debug!("no dynamic upstreams file found, starting fresh");
             return Ok(());
-        }
-
-        let contents = fs::read_to_string(path)?;
-        let configs: Vec<DynamicUpstreamConfig> = serde_json::from_str(&contents)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        };
 
         let mut upstreams = self.dynamic_upstreams.write();
         upstreams.clear();
@@ -235,7 +232,7 @@ impl DynamicUpstreamRegistry {
 
         info!(
             count = upstreams.len(),
-            path = %path.display(),
+            path = %storage.path().display(),
             "loaded dynamic upstreams from disk"
         );
 
@@ -248,37 +245,12 @@ impl DynamicUpstreamRegistry {
     ///
     /// Returns an error if file writing or JSON serialization fails.
     pub fn save_to_disk(&self) -> Result<(), std::io::Error> {
-        let Some(ref path) = self.storage_path else {
+        let Some(ref storage) = self.storage else {
             return Ok(()); // No storage path configured
         };
 
-        let configs = self.list_all();
-
-        // Create parent directory if needed
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let contents = serde_json::to_string_pretty(&configs)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-        // A crash must not leave half a file, and URLs often contain keys
-        let temp_path = path.with_extension("tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.open(&temp_path)?;
-        file.write_all(contents.as_bytes())?;
-        file.sync_all()?;
-        fs::rename(&temp_path, path)?;
-
-        debug!(
-            count = configs.len(),
-            path = %path.display(),
-            "saved dynamic upstreams to disk"
-        );
-
+        storage.save(|| self.list_all())?;
+        debug!(path = %storage.path().display(), "saved dynamic upstreams to disk");
         Ok(())
     }
 }
@@ -419,6 +391,6 @@ mod tests {
         let registry = DynamicUpstreamRegistry::new(Some(path.clone()));
         registry.add(&create_test_config("1", "test-upstream")).unwrap();
 
-        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

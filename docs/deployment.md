@@ -302,7 +302,6 @@ rpc_cache_misses_total{method}
 rpc_upstream_health{upstream}         # 1 = healthy, 0 = unhealthy
 rpc_healthy_upstreams
 rpc_circuit_breaker_state{upstream}   # 0 = closed, 0.5 = half-open, 1 = open
-rpc_circuit_breaker_transitions_total{upstream,to_state}
 ```
 
 Methods that Prism does not support are counted as `method="unsupported"`.
