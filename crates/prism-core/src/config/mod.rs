@@ -220,9 +220,10 @@ pub struct AdminConfig {
     pub prometheus_url: Option<String>,
 
     /// Optional admin authentication token.
-    /// If `None`, the admin API does not require authentication (development mode).
-    /// If `Some(token)`, all admin API requests must include the `X-Admin-Token` header
-    /// with a matching token value.
+    /// If `Some(token)`, admin API requests must include the `X-Admin-Token` header with a
+    /// matching value, or an API key with admin scope if API keys are enabled.
+    /// If `None` and API keys are disabled too, the admin API does not require authentication
+    /// (development mode).
     #[serde(default)]
     pub admin_token: Option<String>,
 
@@ -235,6 +236,21 @@ pub struct AdminConfig {
     /// Only used if `rate_limit_max_tokens` is set. Defaults to `Some(10)`.
     #[serde(default = "default_rate_limit_refill_rate")]
     pub rate_limit_refill_rate: Option<u32>,
+}
+
+/// Reads settings from variables with a single underscore after `PRISM`, such as
+/// `PRISM_ADMIN__ADMIN_TOKEN`. Other variables, such as `PRISM_CONFIG`, are not settings.
+fn single_underscore_variables(variables: impl Iterator<Item = (String, String)>) -> Environment {
+    let settings = variables
+        .filter(|(name, _)| {
+            name.strip_prefix("PRISM_")
+                .is_some_and(|key| !key.starts_with('_') && key.contains("__"))
+        })
+        .collect();
+    Environment::with_prefix("PRISM")
+        .prefix_separator("_")
+        .separator("__")
+        .source(Some(settings))
 }
 
 fn default_admin_bind_address() -> String {
@@ -469,7 +485,8 @@ impl AppConfig {
     /// Loads configuration from a TOML file with environment variable overrides.
     ///
     /// Environment variables with the `PRISM__` prefix can override any configuration value.
-    /// Use `__` as a separator for nested fields (e.g., `PRISM__SERVER__BIND_PORT=8080`).
+    /// Use `__` as a separator for nested fields (e.g., `PRISM__SERVER__BIND_PORT=8080`). A single
+    /// underscore after `PRISM` works as well (e.g., `PRISM_SERVER__BIND_PORT=8080`).
     ///
     /// # Errors
     ///
@@ -490,6 +507,9 @@ impl AppConfig {
             .set_default("logging.level", "info")?
             .set_default("logging.format", "pretty")?
             .add_source(File::with_name(&config_path.as_ref().to_string_lossy()).required(false))
+            .add_source(single_underscore_variables(std::env::vars_os().filter_map(
+                |(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)),
+            )))
             .add_source(Environment::with_prefix("PRISM").separator("__"))
             .build()?;
 
@@ -628,6 +648,7 @@ impl AppConfig {
         // Security warning: Admin API enabled without authentication
         if self.admin.enabled &&
             self.admin.admin_token.is_none() &&
+            !self.auth.enabled &&
             self.environment != "development" &&
             self.environment != "test"
         {
@@ -728,6 +749,46 @@ pub use UpstreamProvider as TomlUpstreamConfig;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_single_underscore_variables() {
+        let variables = [
+            ("PRISM_ADMIN__ADMIN_TOKEN", "secret"),
+            ("PRISM_SERVER__BIND_PORT", "8080"),
+            // Not settings, or read by the other source
+            ("PRISM_CONFIG", "config/other.toml"),
+            ("PRISM_URL", "http://localhost"),
+            ("PRISM__SERVER__BIND_ADDRESS", "0.0.0.0"),
+            ("OTHER_SERVER__BIND_PORT", "1"),
+        ];
+        let config = Config::builder()
+            .add_source(single_underscore_variables(
+                variables.into_iter().map(|(name, value)| (name.to_string(), value.to_string())),
+            ))
+            .build()
+            .unwrap();
+
+        assert_eq!(config.get_string("admin.admin_token").unwrap(), "secret");
+        assert_eq!(config.get_int("server.bind_port").unwrap(), 8080);
+        assert!(config.get_string("config").is_err());
+        assert!(config.get_string("url").is_err());
+        assert!(config.get_string("server.bind_address").is_err());
+    }
+
+    #[test]
+    fn test_empty_admin_token_is_invalid() {
+        let mut config = AppConfig::default();
+        config.upstreams.providers.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "a", "chain_id": 1, "https_url": "https://example.com"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(config.validate(), Ok(()));
+
+        config.admin.admin_token = Some(" ".to_string());
+        assert!(config.validate().is_err());
+    }
 
     #[test]
     fn test_config_defaults() {

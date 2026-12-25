@@ -321,148 +321,13 @@ This method is marked `#[must_use]` to ensure callers don't ignore the result. I
 
 ### `needs_quota_reset()` Method
 
-**Location:** Lines 120-122
+Returns `true` if the daily window of the key ended (`quota_reset_at` has passed). The next request starts a new window of 24 hours.
 
-Determines whether daily quotas should be reset based on the `quota_reset_at` timestamp.
+### `requests_in_window()` Method
 
-```rust
-#[must_use]
-pub fn needs_quota_reset(&self) -> bool
-```
+Returns the requests counted in the current daily window: `daily_requests_used`, or 0 if the window ended.
 
-**Returns:**
-- `true`: Current time has passed `quota_reset_at`, quotas should be reset
-- `false`: Still within current quota period
-
-**Logic:**
-
-```rust
-Utc::now() > self.quota_reset_at
-```
-
-**Usage in Authentication:**
-
-Called by middleware to automatically reset quotas (see `middleware/auth.rs` Lines 67-69):
-
-```rust
-if key.needs_quota_reset() {
-    self.repository.reset_daily_quotas(key.id).await?;
-}
-```
-
-**Quota Reset Behavior:**
-
-When `needs_quota_reset()` returns `true`, the repository performs:
-1. Set `daily_requests_used = 0`
-2. Set `quota_reset_at = now + 24 hours`
-3. Reset all method-specific counters to 0
-
-**Example:**
-```rust
-use chrono::{Utc, Duration};
-
-let mut key = ApiKey {
-    // ... other fields
-    quota_reset_at: Utc::now() + Duration::hours(24),
-    daily_requests_used: 1500,
-    // ... other fields
-};
-
-// Within quota period
-assert!(!key.needs_quota_reset());
-
-// Simulate 25 hours passing
-key.quota_reset_at = Utc::now() - Duration::hours(1);
-assert!(key.needs_quota_reset()); // Time to reset
-```
-
-**Quota Period:**
-
-By default, quotas operate on a rolling 24-hour window:
-- First request: Sets `quota_reset_at = now + 24h`
-- After 24h: `needs_quota_reset()` returns true
-- Reset: New period starts with `quota_reset_at = now + 24h`
-
-This is NOT a midnight-to-midnight daily quota, but a rolling window from first use.
-
-### `is_within_quota()` Method
-
-**Location:** Lines 131-137
-
-Checks whether the API key has remaining requests available under its daily quota.
-
-```rust
-#[must_use]
-pub fn is_within_quota(&self) -> bool
-```
-
-**Returns:**
-- `true`: Key has quota remaining OR no quota limit is set
-- `false`: Key has reached or exceeded daily quota limit
-
-**Logic:**
-
-```rust
-if let Some(limit) = self.daily_request_limit {
-    self.daily_requests_used < limit
-} else {
-    true
-}
-```
-
-**Behavior:**
-- If `daily_request_limit` is `None`: Returns `true` (unlimited)
-- If `daily_request_limit` is `Some(limit)`: Returns `true` only if `daily_requests_used < limit`
-
-**Usage in Authentication:**
-
-Called by middleware to enforce quotas (see `middleware/auth.rs` Lines 71-73):
-
-```rust
-if !key.is_within_quota() {
-    return Err(AuthError::QuotaExceeded);
-}
-```
-
-**Example:**
-```rust
-let mut key = ApiKey {
-    // ... other fields
-    daily_request_limit: Some(1000),
-    daily_requests_used: 500,
-    // ... other fields
-};
-
-assert!(key.is_within_quota()); // 500 < 1000
-
-key.daily_requests_used = 999;
-assert!(key.is_within_quota()); // 999 < 1000
-
-key.daily_requests_used = 1000;
-assert!(!key.is_within_quota()); // 1000 == 1000 (not less than)
-
-key.daily_requests_used = 1001;
-assert!(!key.is_within_quota()); // Over quota
-```
-
-**Important:** The check is `used < limit`, not `used <= limit`. Once `daily_requests_used` equals the limit, the quota is exhausted.
-
-**Unlimited Quota:**
-
-```rust
-let key = ApiKey {
-    // ... other fields
-    daily_request_limit: None,
-    daily_requests_used: 999999,
-    // ... other fields
-};
-
-assert!(key.is_within_quota()); // Always true when limit is None
-```
-
-**Usage Tracking:**
-
-The `daily_requests_used` counter is incremented by the repository's `increment_usage()` method (see `repository.rs` Lines 181-196) after successful authentication. This happens automatically in the authentication middleware.
+The daily limit itself is enforced by `ApiKeyAuth::authorize`, because it has the usage that is not stored yet. See [middleware_auth.md](../middleware/middleware_auth.md).
 
 ## Method Permissions
 
@@ -667,7 +532,7 @@ pub enum AuthError {
 
 **`QuotaExceeded`**
 - **Meaning:** Daily request limit reached
-- **Trigger:** `is_within_quota()` returns `false`
+- **Trigger:** `ApiKeyAuth::authorize` counted as many requests as the daily limit allows
 - **HTTP Status:** 429 Too Many Requests
 - **User Action:** Wait for quota reset (check `quota_reset_at`)
 
@@ -888,15 +753,6 @@ fn validate_key_status(key: &ApiKey) -> Result<(), String> {
         return Err("Key has expired".to_string());
     }
 
-    // Check quota
-    if !key.is_within_quota() {
-        return Err(format!(
-            "Daily quota exceeded: {}/{}",
-            key.daily_requests_used,
-            key.daily_request_limit.unwrap_or(0)
-        ));
-    }
-
     Ok(())
 }
 ```
@@ -955,54 +811,6 @@ mod tests {
         key.expires_at = None;
         assert!(!key.is_expired());
     }
-
-    #[test]
-    fn test_quota_checking() {
-        let mut key = ApiKey {
-            daily_request_limit: Some(1000),
-            daily_requests_used: 500,
-            // ... other fields
-        };
-
-        assert!(key.is_within_quota());
-
-        key.daily_requests_used = 1000;
-        assert!(!key.is_within_quota());
-
-        key.daily_request_limit = None;
-        key.daily_requests_used = 9999;
-        assert!(key.is_within_quota()); // No limit
-    }
-}
-```
-
-### Quota Management
-
-```rust
-use chrono::{Utc, Duration};
-
-async fn manage_quota(key: &mut ApiKey, repo: &impl ApiKeyRepository) -> Result<(), AuthError> {
-    // Check if quota period expired
-    if key.needs_quota_reset() {
-        println!("Resetting quota for key: {}", key.name);
-        repo.reset_daily_quotas(key.id).await?;
-
-        // Update local copy
-        key.daily_requests_used = 0;
-        key.quota_reset_at = Utc::now() + Duration::days(1);
-    }
-
-    // Check quota availability
-    if !key.is_within_quota() {
-        let reset_in = key.quota_reset_at - Utc::now();
-        return Err(AuthError::QuotaExceeded);
-    }
-
-    // Increment usage
-    repo.increment_usage(key.id).await?;
-    key.daily_requests_used += 1;
-
-    Ok(())
 }
 ```
 
@@ -1043,7 +851,7 @@ The `ApiKey` and `MethodPermission` structs are safe to use in concurrent contex
 
 **Validation Methods:**
 
-All validation methods (`is_expired()`, `needs_quota_reset()`, `is_within_quota()`) are marked `#[must_use]` and are pure functions:
+All validation methods (`is_expired()`, `needs_quota_reset()`) are marked `#[must_use]` and are pure functions:
 - No shared mutable state
 - No side effects
 - Safe to call from any thread
@@ -1073,7 +881,7 @@ tokio::spawn(async move {
 });
 
 tokio::spawn(async move {
-    if key2.is_within_quota() { /* ... */ }
+    if key2.needs_quota_reset() { /* ... */ }
 });
 ```
 
@@ -1142,7 +950,6 @@ Multiple threads authenticating the same key simultaneously is safe:
 **Benchmarks:**
 - `is_expired()`: ~10-50 nanoseconds (timestamp comparison)
 - `needs_quota_reset()`: ~10-50 nanoseconds (timestamp comparison)
-- `is_within_quota()`: ~5-20 nanoseconds (integer comparison)
 
 All validation methods compile to simple CPU instructions with no allocations.
 

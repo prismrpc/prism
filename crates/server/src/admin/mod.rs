@@ -297,7 +297,8 @@ pub struct ApiDoc;
 #[allow(clippy::too_many_lines)]
 pub fn create_admin_router(state: AdminState) -> Router {
     // Create admin auth state for the unified auth middleware
-    let admin_auth_state = AdminAuthState::new(state.api_key_auth.clone());
+    let admin_auth_state =
+        AdminAuthState::new(state.api_key_auth.clone(), state.config.admin.admin_token.as_deref());
 
     // Create rate limiter if configured
     let rate_limiter = state

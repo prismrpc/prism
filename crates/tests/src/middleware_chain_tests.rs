@@ -14,7 +14,7 @@ use chrono::{Duration as ChronoDuration, Utc};
 use prism_core::{
     auth::{
         api_key::{ApiKey, MethodPermission},
-        repository::{ApiKeyRepository, UsageStats},
+        repository::{ApiKeyRepository, UsageStats, UsageUpdate},
         ApiKeyScope, AuthError,
     },
     middleware::{auth::ApiKeyAuth, rate_limiting::RateLimiter, validation::ValidationError},
@@ -89,33 +89,7 @@ impl ApiKeyRepository for MockAuthRepository {
             .collect())
     }
 
-    async fn increment_usage(&self, _api_key_id: i64) -> Result<(), AuthError> {
-        Ok(())
-    }
-
-    async fn increment_method_usage(
-        &self,
-        _api_key_id: i64,
-        _method: &str,
-    ) -> Result<(), AuthError> {
-        Ok(())
-    }
-
-    async fn reset_daily_quotas(&self, _api_key_id: i64) -> Result<(), AuthError> {
-        Ok(())
-    }
-
-    async fn update_last_used(&self, _api_key_id: i64) -> Result<(), AuthError> {
-        Ok(())
-    }
-
-    async fn record_usage(
-        &self,
-        _api_key_id: i64,
-        _method: &str,
-        _latency_ms: u64,
-        _success: bool,
-    ) -> Result<(), AuthError> {
+    async fn record_usage(&self, _api_key_id: i64, _usage: &UsageUpdate) -> Result<(), AuthError> {
         Ok(())
     }
 
@@ -146,6 +120,10 @@ impl ApiKeyRepository for MockAuthRepository {
         _days: i64,
     ) -> Result<Vec<UsageStats>, AuthError> {
         Ok(vec![])
+    }
+
+    async fn update_daily_limit(&self, _name: &str, _limit: Option<i64>) -> Result<(), AuthError> {
+        Ok(())
     }
 
     async fn update_name(&self, _id: i64, _name: &str) -> Result<(), AuthError> {
@@ -411,8 +389,12 @@ async fn test_method_permissions_enforced_at_auth() {
     let logs_request = create_test_request("eth_getLogs");
     assert!(logs_request.validate().is_ok(), "eth_getLogs is a valid method");
 
-    // ...but auth layer should have rejected it based on allowed_methods
-    // (In practice, the handler would check authenticated.allowed_methods)
+    // ...but the key may not use it
+    assert!(auth.authorize(&authenticated, "eth_blockNumber").is_ok());
+    assert!(matches!(
+        auth.authorize(&authenticated, "eth_getLogs"),
+        Err(AuthError::MethodNotAllowed(_))
+    ));
 }
 
 #[tokio::test]
@@ -553,10 +535,9 @@ async fn test_quota_exceeded_stops_chain() {
     let auth = ApiKeyAuth::new(repo.clone() as Arc<dyn ApiKeyRepository>);
     let rate_limiter = RateLimiter::new(10, 5);
 
-    // Auth should fail with QuotaExceeded
-    let result = auth.authenticate("rpc_quota_exceeded_12345").await;
-    assert!(result.is_err());
-    assert!(matches!(result.unwrap_err(), AuthError::QuotaExceeded));
+    // The key is valid, but its requests fail with QuotaExceeded
+    let key = auth.authenticate("rpc_quota_exceeded_12345").await.unwrap();
+    assert!(matches!(auth.authorize(&key, "eth_blockNumber"), Err(AuthError::QuotaExceeded)));
 
     // No buckets created in rate limiter
     assert_eq!(rate_limiter.bucket_count(), 0);

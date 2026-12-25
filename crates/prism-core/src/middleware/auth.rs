@@ -1,13 +1,45 @@
-use crate::auth::{repository::ApiKeyRepository, AuthError, AuthenticatedKey};
+use super::rate_limiting::TokenBucket;
+use crate::{
+    auth::{
+        api_key::{ApiKey, MethodPermission},
+        repository::{ApiKeyRepository, UsageUpdate},
+        AuthError, AuthenticatedKey,
+    },
+    types::is_method_allowed,
+};
+use chrono::{DateTime, Utc};
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use std::{
+    collections::HashMap,
+    hash::{BuildHasher, RandomState},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+/// How long a verified key is used without looking at the database again.
+const KEY_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// How often counted usage is written to the database.
+const USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Number of locks that keep requests with the same key from verifying it at the same time.
+const VERIFY_LOCKS: usize = 64;
+
+/// Name under which methods that Prism does not support are counted. Clients choose these names, so
+/// storing them would let a client fill memory and database.
+const UNSUPPORTED_METHOD: &str = "unsupported";
+
+/// Checks API keys and enforces their limits.
+///
+/// Use one instance for the whole process, because rate limits and quotas are counted in memory.
 pub struct ApiKeyAuth {
     repository: Arc<dyn ApiKeyRepository>,
-    cache: Arc<DashMap<String, CachedAuth>>,
+    cache: DashMap<String, CachedAuth>,
+    usage: DashMap<i64, Arc<Mutex<KeyUsage>>>,
+    verify_locks: Vec<tokio::sync::Mutex<()>>,
+    lock_hasher: RandomState,
+    flush_lock: tokio::sync::Mutex<()>,
 }
 
 struct CachedAuth {
@@ -15,18 +47,109 @@ struct CachedAuth {
     cached_at: Instant,
 }
 
-impl ApiKeyAuth {
-    pub fn new(repository: Arc<dyn ApiKeyRepository>) -> Self {
-        Self { repository, cache: Arc::new(DashMap::new()) }
+/// Rate limit and quota state of one key.
+struct KeyUsage {
+    bucket: TokenBucket,
+    requests_today: i64,
+    method_requests_today: HashMap<String, i64>,
+    window_end: DateTime<Utc>,
+    unsaved: UsageUpdate,
+}
+
+impl KeyUsage {
+    fn load(key: &ApiKey, methods: &[MethodPermission]) -> Self {
+        Self {
+            bucket: TokenBucket::new(Instant::now(), key.rate_limit_max_tokens),
+            requests_today: key.daily_requests_used,
+            method_requests_today: methods
+                .iter()
+                .map(|m| (m.method_name.clone(), m.requests_today))
+                .collect(),
+            window_end: key.quota_reset_at,
+            unsaved: UsageUpdate::default(),
+        }
     }
 
+    /// Counts one request, or returns why it is not allowed.
+    fn take(&mut self, key: &AuthenticatedKey, method: &str) -> Result<(), AuthError> {
+        let now = Utc::now();
+        if now > self.window_end {
+            self.window_end = now + chrono::Duration::days(1);
+            self.requests_today = 0;
+            self.method_requests_today.clear();
+            self.unsaved.new_window_end = Some(self.window_end);
+            for usage in self.unsaved.methods.values_mut() {
+                usage.quota_requests = 0;
+            }
+        }
+
+        let method_requests = self.method_requests_today.get(method).copied().unwrap_or(0);
+        if key.daily_request_limit.is_some_and(|limit| self.requests_today >= limit) ||
+            key.method_limits.get(method).is_some_and(|limit| method_requests >= *limit)
+        {
+            return Err(AuthError::QuotaExceeded);
+        }
+
+        if !self.bucket.try_take(
+            Instant::now(),
+            key.rate_limit_max_tokens,
+            key.rate_limit_refill_rate,
+        ) {
+            return Err(AuthError::RateLimitExceeded);
+        }
+
+        self.requests_today += 1;
+        *self.method_requests_today.entry(method.to_string()).or_default() += 1;
+        self.unsaved.methods.entry(method.to_string()).or_default().quota_requests += 1;
+        Ok(())
+    }
+
+    /// Puts usage back that could not be written to the database.
+    fn restore(&mut self, failed: UsageUpdate) {
+        // Usage from before a new window does not count towards the new quota
+        let window_changed = self.unsaved.new_window_end.is_some();
+        for (method, usage) in failed.methods {
+            let unsaved = self.unsaved.methods.entry(method).or_default();
+            if !window_changed {
+                unsaved.quota_requests += usage.quota_requests;
+            }
+            unsaved.finished_requests += usage.finished_requests;
+            unsaved.errors += usage.errors;
+            unsaved.latency_ms += usage.latency_ms;
+        }
+        self.unsaved.new_window_end = self.unsaved.new_window_end.or(failed.new_window_end);
+    }
+}
+
+impl ApiKeyAuth {
+    pub fn new(repository: Arc<dyn ApiKeyRepository>) -> Self {
+        Self {
+            repository,
+            cache: DashMap::new(),
+            usage: DashMap::new(),
+            verify_locks: (0..VERIFY_LOCKS).map(|_| tokio::sync::Mutex::new(())).collect(),
+            lock_hasher: RandomState::new(),
+            flush_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Checks that a key exists, is active and has not expired.
+    ///
+    /// Call [`authorize`](Self::authorize) for every RPC request made with the key.
+    ///
     /// # Errors
     /// Returns `AuthError` if the API key is invalid or database lookup fails
     pub async fn authenticate(&self, api_key: &str) -> Result<AuthenticatedKey, AuthError> {
-        if let Some(cached) = self.cache.get(api_key) {
-            if cached.cached_at.elapsed() < Duration::from_secs(60) {
-                return Ok(cached.key.clone());
-            }
+        if let Some(key) = self.cached(api_key) {
+            return Ok(key);
+        }
+
+        // Verifying a key is expensive, so requests with the same key wait for the first one
+        #[allow(clippy::cast_possible_truncation)]
+        let lock = self.lock_hasher.hash_one(api_key) as usize % VERIFY_LOCKS;
+        let _guard = self.verify_locks[lock].lock().await;
+        if let Some(key) = self.cached(api_key) {
+            return Ok(key);
         }
 
         let api_key_record = self
@@ -43,19 +166,16 @@ impl ApiKeyAuth {
             return Err(AuthError::ExpiredApiKey);
         }
 
-        if api_key_record.needs_quota_reset() {
-            self.repository.reset_daily_quotas(api_key_record.id).await?;
-        }
-
-        if !api_key_record.is_within_quota() {
-            return Err(AuthError::QuotaExceeded);
-        }
-
         let methods = self.repository.get_methods(api_key_record.id).await?;
+
+        // Counters in memory are newer than the ones in the database, so keep existing ones
+        self.usage
+            .entry(api_key_record.id)
+            .or_insert_with(|| Arc::new(Mutex::new(KeyUsage::load(&api_key_record, &methods))));
 
         let authenticated = AuthenticatedKey {
             id: api_key_record.id,
-            name: api_key_record.name.clone(),
+            name: api_key_record.name,
             rate_limit_max_tokens: api_key_record.rate_limit_max_tokens,
             rate_limit_refill_rate: api_key_record.rate_limit_refill_rate,
             daily_request_limit: api_key_record.daily_request_limit,
@@ -74,13 +194,130 @@ impl ApiKeyAuth {
 
         Ok(authenticated)
     }
+
+    fn cached(&self, api_key: &str) -> Option<AuthenticatedKey> {
+        self.cache
+            .get(api_key)
+            .filter(|cached| cached.cached_at.elapsed() < KEY_CACHE_TTL)
+            .map(|cached| cached.key.clone())
+    }
+
+    /// Makes the next request with this key read it from the database again. Call it after changing
+    /// or revoking a key.
+    pub fn forget(&self, key_id: i64) {
+        self.cache.retain(|_, cached| cached.key.id != key_id);
+    }
+
+    /// Checks that the key may call the method now, and counts the request.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::MethodNotAllowed`], [`AuthError::RateLimitExceeded`] or
+    /// [`AuthError::QuotaExceeded`]. Rejected requests do not count.
+    pub fn authorize(&self, key: &AuthenticatedKey, method: &str) -> Result<(), AuthError> {
+        if !key.allows_method(method) {
+            return Err(AuthError::MethodNotAllowed(method.to_string()));
+        }
+
+        let usage = self.usage.get(&key.id).map(|usage| Arc::clone(&usage));
+        usage.map_or(Err(AuthError::InvalidApiKey), |usage| {
+            usage.lock().take(key, counted_name(method))
+        })
+    }
+
+    /// Adds a finished request to the usage statistics of the key.
+    pub fn record(&self, key: &AuthenticatedKey, method: &str, latency: Duration, success: bool) {
+        let Some(usage) = self.usage.get(&key.id).map(|usage| Arc::clone(&usage)) else {
+            return;
+        };
+
+        let mut usage = usage.lock();
+        let method = usage.unsaved.methods.entry(counted_name(method).to_string()).or_default();
+        method.finished_requests += 1;
+        method.errors += i64::from(!success);
+        method.latency_ms += i64::try_from(latency.as_millis()).unwrap_or(i64::MAX);
+    }
+
+    /// Writes the usage counted since the last call to the database.
+    pub async fn flush_usage(&self) {
+        // One at a time, so that updates reach the database in the order they were counted
+        let _guard = self.flush_lock.lock().await;
+
+        let keys: Vec<_> = self
+            .usage
+            .iter()
+            .map(|entry| (*entry.key(), Arc::clone(entry.value())))
+            .collect();
+
+        for (key_id, usage) in keys {
+            let unsaved = std::mem::take(&mut usage.lock().unsaved);
+            if unsaved.is_empty() {
+                continue;
+            }
+
+            if let Err(e) = self.repository.record_usage(key_id, &unsaved).await {
+                tracing::error!(key_id, error = %e, "cannot save API key usage, will retry");
+                usage.lock().restore(unsaved);
+            }
+        }
+    }
+
+    /// Writes usage to the database every few seconds until the task is aborted. Call
+    /// [`flush_usage`](Self::flush_usage) at shutdown to save the rest.
+    #[must_use]
+    pub fn start_usage_flush(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(USAGE_FLUSH_INTERVAL).await;
+                self.flush_usage().await;
+            }
+        })
+    }
+}
+
+fn counted_name(method: &str) -> &str {
+    if is_method_allowed(method) {
+        method
+    } else {
+        UNSUPPORTED_METHOD
+    }
+}
+
+/// An authenticated API key together with the service that enforces its limits.
+#[derive(Clone)]
+pub struct KeySession {
+    auth: Arc<ApiKeyAuth>,
+    key: Arc<AuthenticatedKey>,
+}
+
+impl KeySession {
+    #[must_use]
+    pub fn new(auth: Arc<ApiKeyAuth>, key: AuthenticatedKey) -> Self {
+        Self { auth, key: Arc::new(key) }
+    }
+
+    #[must_use]
+    pub fn key(&self) -> &AuthenticatedKey {
+        &self.key
+    }
+
+    /// See [`ApiKeyAuth::authorize`].
+    ///
+    /// # Errors
+    /// Returns an error if the key may not call the method now.
+    pub fn authorize(&self, method: &str) -> Result<(), AuthError> {
+        self.auth.authorize(&self.key, method)
+    }
+
+    /// See [`ApiKeyAuth::record`].
+    pub fn record(&self, method: &str, latency: Duration, success: bool) {
+        self.auth.record(&self.key, method, latency, success);
+    }
 }
 
 #[cfg(test)]
 #[allow(clippy::doc_markdown)]
 mod tests {
     use super::*;
-    use crate::auth::api_key::{ApiKey, MethodPermission};
     use async_trait::async_trait;
     use chrono::{Duration as ChronoDuration, Utc};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -90,7 +327,7 @@ mod tests {
         keys: Mutex<Vec<ApiKey>>,
         methods: Mutex<std::collections::HashMap<i64, Vec<MethodPermission>>>,
         find_calls: AtomicUsize,
-        reset_calls: AtomicUsize,
+        recorded: Mutex<Vec<UsageUpdate>>,
         delay_ms: Option<u64>,
         force_error: Mutex<Option<AuthError>>,
     }
@@ -101,13 +338,12 @@ mod tests {
                 keys: Mutex::new(Vec::new()),
                 methods: Mutex::new(std::collections::HashMap::new()),
                 find_calls: AtomicUsize::new(0),
-                reset_calls: AtomicUsize::new(0),
+                recorded: Mutex::new(Vec::new()),
                 delay_ms: None,
                 force_error: Mutex::new(None),
             }
         }
 
-        #[allow(dead_code)]
         fn with_delay(mut self, ms: u64) -> Self {
             self.delay_ms = Some(ms);
             self
@@ -127,10 +363,6 @@ mod tests {
 
         fn get_find_calls(&self) -> usize {
             self.find_calls.load(Ordering::SeqCst)
-        }
-
-        fn get_reset_calls(&self) -> usize {
-            self.reset_calls.load(Ordering::SeqCst)
         }
     }
 
@@ -170,34 +402,15 @@ mod tests {
             Ok(methods.get(&api_key_id).cloned().unwrap_or_default())
         }
 
-        async fn increment_usage(&self, _api_key_id: i64) -> Result<(), AuthError> {
-            Ok(())
-        }
-
-        async fn increment_method_usage(
-            &self,
-            _api_key_id: i64,
-            _method: &str,
-        ) -> Result<(), AuthError> {
-            Ok(())
-        }
-
-        async fn reset_daily_quotas(&self, _api_key_id: i64) -> Result<(), AuthError> {
-            self.reset_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        }
-
-        async fn update_last_used(&self, _api_key_id: i64) -> Result<(), AuthError> {
-            Ok(())
-        }
-
         async fn record_usage(
             &self,
             _api_key_id: i64,
-            _method: &str,
-            _latency_ms: u64,
-            _success: bool,
+            usage: &UsageUpdate,
         ) -> Result<(), AuthError> {
+            if let Some(err) = self.force_error.lock().await.take() {
+                return Err(err);
+            }
+            self.recorded.lock().await.push(usage.clone());
             Ok(())
         }
 
@@ -228,6 +441,14 @@ mod tests {
             _days: i64,
         ) -> Result<Vec<crate::auth::repository::UsageStats>, AuthError> {
             Ok(Vec::new())
+        }
+
+        async fn update_daily_limit(
+            &self,
+            _name: &str,
+            _limit: Option<i64>,
+        ) -> Result<(), AuthError> {
+            Ok(())
         }
 
         async fn update_name(&self, _id: i64, _name: &str) -> Result<(), AuthError> {
@@ -348,67 +569,160 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn test_authenticate_quota_exceeded() {
-        let repo = Arc::new(MockRepository::new());
-        let mut key = create_test_api_key(1, "quota_key");
-        key.daily_request_limit = Some(100);
-        key.daily_requests_used = 100; // At limit
+    async fn authenticated(
+        repo: &Arc<MockRepository>,
+        change: impl FnOnce(&mut ApiKey),
+        methods: Vec<MethodPermission>,
+    ) -> (ApiKeyAuth, AuthenticatedKey) {
+        let mut key = create_test_api_key(1, "test_key");
+        change(&mut key);
         repo.add_key(key).await;
+        repo.add_methods(1, methods).await;
 
-        let auth = ApiKeyAuth::new(repo);
-        let result = auth.authenticate("rpc_quota_key_12345").await;
+        let auth = ApiKeyAuth::new(repo.clone() as Arc<dyn ApiKeyRepository>);
+        let key = auth.authenticate("rpc_test_key_12345").await.expect("key is valid");
+        (auth, key)
+    }
 
-        assert!(result.is_err());
-        match result.unwrap_err() {
-            AuthError::QuotaExceeded => {}
-            err => panic!("Expected QuotaExceeded error, got: {err:?}"),
+    #[tokio::test]
+    async fn test_only_allowed_methods() {
+        let repo = Arc::new(MockRepository::new());
+        let (auth, key) = authenticated(&repo, |_| {}, create_test_methods(1)).await;
+
+        assert!(auth.authorize(&key, "eth_getLogs").is_ok());
+        assert!(matches!(
+            auth.authorize(&key, "eth_chainId"),
+            Err(AuthError::MethodNotAllowed(method)) if method == "eth_chainId"
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_key_without_methods_allows_all() {
+        let repo = Arc::new(MockRepository::new());
+        let (auth, key) = authenticated(&repo, |_| {}, vec![]).await;
+
+        assert!(auth.authorize(&key, "eth_chainId").is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_rate_limit_of_the_key() {
+        let repo = Arc::new(MockRepository::new());
+        let limits = |key: &mut ApiKey| {
+            key.rate_limit_max_tokens = 2;
+            key.rate_limit_refill_rate = 0;
+            key.daily_request_limit = Some(3);
+        };
+        let (auth, key) = authenticated(&repo, limits, vec![]).await;
+
+        assert!(auth.authorize(&key, "eth_chainId").is_ok());
+        assert!(auth.authorize(&key, "eth_blockNumber").is_ok());
+        for _ in 0..2 {
+            // Rejected requests do not use up the quota, which would be reported instead
+            assert!(matches!(
+                auth.authorize(&key, "eth_chainId"),
+                Err(AuthError::RateLimitExceeded)
+            ));
         }
     }
 
     #[tokio::test]
-    async fn test_authenticate_under_quota() {
+    async fn test_daily_quota_includes_stored_usage() {
         let repo = Arc::new(MockRepository::new());
-        let mut key = create_test_api_key(1, "quota_key");
-        key.daily_request_limit = Some(100);
-        key.daily_requests_used = 99;
-        repo.add_key(key).await;
-        repo.add_methods(1, create_test_methods(1)).await;
+        let limits = |key: &mut ApiKey| {
+            key.daily_request_limit = Some(100);
+            key.daily_requests_used = 99;
+        };
+        let (auth, key) = authenticated(&repo, limits, vec![]).await;
 
-        let auth = ApiKeyAuth::new(repo);
-        let result = auth.authenticate("rpc_quota_key_12345").await;
+        assert!(auth.authorize(&key, "eth_chainId").is_ok());
+        assert!(matches!(auth.authorize(&key, "eth_chainId"), Err(AuthError::QuotaExceeded)));
 
-        assert!(result.is_ok(), "Authentication should succeed when under quota");
+        // The database still has the old number, reading the key again must not bring it back
+        auth.forget(key.id);
+        let key = auth.authenticate("rpc_test_key_12345").await.expect("key is valid");
+        assert_eq!(repo.get_find_calls(), 2);
+        assert!(matches!(auth.authorize(&key, "eth_chainId"), Err(AuthError::QuotaExceeded)));
     }
 
     #[tokio::test]
-    async fn test_authenticate_unlimited_quota() {
+    async fn test_daily_quota_of_a_method() {
         let repo = Arc::new(MockRepository::new());
-        let mut key = create_test_api_key(1, "unlimited_key");
-        key.daily_request_limit = None;
-        key.daily_requests_used = 1_000_000;
-        repo.add_key(key).await;
-        repo.add_methods(1, create_test_methods(1)).await;
+        let mut methods = create_test_methods(1);
+        methods[1].requests_today = 99;
+        let (auth, key) = authenticated(&repo, |_| {}, methods).await;
 
-        let auth = ApiKeyAuth::new(repo);
-        let result = auth.authenticate("rpc_unlimited_key_12345").await;
-
-        assert!(result.is_ok(), "Authentication should succeed with unlimited quota");
+        assert!(auth.authorize(&key, "eth_getLogs").is_ok());
+        assert!(matches!(auth.authorize(&key, "eth_getLogs"), Err(AuthError::QuotaExceeded)));
+        assert!(auth.authorize(&key, "eth_blockNumber").is_ok());
     }
 
     #[tokio::test]
-    async fn test_authenticate_triggers_quota_reset() {
+    async fn test_no_daily_limit() {
         let repo = Arc::new(MockRepository::new());
-        let mut key = create_test_api_key(1, "reset_key");
-        key.quota_reset_at = Utc::now() - ChronoDuration::hours(1);
-        key.daily_requests_used = 50;
-        repo.add_key(key).await;
-        repo.add_methods(1, create_test_methods(1)).await;
+        let limits = |key: &mut ApiKey| {
+            key.daily_request_limit = None;
+            key.daily_requests_used = 1_000_000;
+        };
+        let (auth, key) = authenticated(&repo, limits, vec![]).await;
 
-        let auth = ApiKeyAuth::new(repo.clone() as Arc<dyn ApiKeyRepository>);
-        let _result = auth.authenticate("rpc_reset_key_12345").await;
+        assert!(auth.authorize(&key, "eth_chainId").is_ok());
+    }
 
-        assert_eq!(repo.get_reset_calls(), 1, "reset_daily_quotas should be called");
+    #[tokio::test]
+    async fn test_exhausted_quota_restarts_after_a_day() {
+        let repo = Arc::new(MockRepository::new());
+        let limits = |key: &mut ApiKey| {
+            key.daily_request_limit = Some(1);
+            key.daily_requests_used = 1;
+            key.quota_reset_at = Utc::now() - ChronoDuration::hours(1);
+        };
+        let (auth, key) = authenticated(&repo, limits, vec![]).await;
+
+        assert!(auth.authorize(&key, "eth_chainId").is_ok());
+        assert!(matches!(auth.authorize(&key, "eth_chainId"), Err(AuthError::QuotaExceeded)));
+
+        auth.flush_usage().await;
+        let recorded = repo.recorded.lock().await;
+        let window_end = recorded[0].new_window_end.expect("a new window started");
+        assert!(window_end > Utc::now() + ChronoDuration::hours(23));
+        assert_eq!(recorded[0].methods["eth_chainId"].quota_requests, 1);
+    }
+
+    #[tokio::test]
+    async fn test_usage_is_saved_once() {
+        let repo = Arc::new(MockRepository::new());
+        let (auth, key) = authenticated(&repo, |_| {}, vec![]).await;
+
+        // Clients choose the method name, so unsupported ones share one entry
+        for method in ["eth_chainId", "eth_chainId", "made_up", "also_made_up"] {
+            auth.authorize(&key, method).expect("within limits");
+            auth.record(&key, method, Duration::from_millis(5), method == "eth_chainId");
+        }
+        auth.flush_usage().await;
+        auth.flush_usage().await;
+
+        let recorded = repo.recorded.lock().await;
+        assert_eq!(recorded.len(), 1, "nothing new to save the second time");
+        assert_eq!(recorded[0].methods.len(), 2);
+        let usage = recorded[0].methods["eth_chainId"];
+        assert_eq!((usage.quota_requests, usage.finished_requests), (2, 2));
+        assert_eq!((usage.errors, usage.latency_ms), (0, 10));
+        assert_eq!(recorded[0].methods[UNSUPPORTED_METHOD].errors, 2);
+    }
+
+    #[tokio::test]
+    async fn test_unsaved_usage_is_kept() {
+        let repo = Arc::new(MockRepository::new());
+        let (auth, key) = authenticated(&repo, |_| {}, vec![]).await;
+
+        auth.authorize(&key, "eth_chainId").expect("within limits");
+        repo.set_force_error(AuthError::DatabaseError("locked".to_string())).await;
+        auth.flush_usage().await;
+        assert!(repo.recorded.lock().await.is_empty());
+
+        auth.authorize(&key, "eth_chainId").expect("within limits");
+        auth.flush_usage().await;
+        assert_eq!(repo.recorded.lock().await[0].methods["eth_chainId"].quota_requests, 2);
     }
 
     #[tokio::test]
@@ -553,7 +867,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_concurrent_same_key() {
-        let repo = Arc::new(MockRepository::new());
+        let repo = Arc::new(MockRepository::new().with_delay(20));
         let key = create_test_api_key(1, "concurrent_key");
         repo.add_key(key).await;
         repo.add_methods(1, create_test_methods(1)).await;
@@ -576,6 +890,7 @@ mod tests {
         }
 
         assert_eq!(successes, 10, "All concurrent requests should succeed");
+        assert_eq!(repo.get_find_calls(), 1, "The key should be verified only once");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

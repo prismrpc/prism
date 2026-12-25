@@ -20,40 +20,34 @@ The module provides a `SqliteRepository` implementation using SQLx for async dat
 
 ### `ApiKeyRepository` Trait
 
-**Location:** Lines 66-163 (`crates/prism-core/src/auth/repository.rs`)
-
-The `ApiKeyRepository` trait defines the contract for database operations, enabling easy swapping between database backends.
+The `ApiKeyRepository` trait (`crates/prism-core/src/auth/repository.rs`) defines the contract for database operations, enabling easy swapping between database backends.
 
 ```rust
 #[async_trait]
 pub trait ApiKeyRepository: Send + Sync {
     // Authentication and lookup
+    async fn find_and_verify_key(&self, plaintext_key: &str) -> Result<Option<ApiKey>, AuthError>;
+    async fn find_by_blind_index(&self, blind_index: &str) -> Result<Option<ApiKey>, AuthError>;
     async fn find_by_hash(&self, key_hash: &str) -> Result<Option<ApiKey>, AuthError>;
     async fn get_methods(&self, api_key_id: i64) -> Result<Vec<MethodPermission>, AuthError>;
 
-    // Usage tracking
-    async fn increment_usage(&self, api_key_id: i64) -> Result<(), AuthError>;
-    async fn increment_method_usage(&self, api_key_id: i64, method: &str) -> Result<(), AuthError>;
-    async fn update_last_used(&self, api_key_id: i64) -> Result<(), AuthError>;
-    async fn record_usage(&self, api_key_id: i64, method: &str, latency_ms: u64, success: bool) -> Result<(), AuthError>;
+    // Usage
+    async fn record_usage(&self, api_key_id: i64, usage: &UsageUpdate) -> Result<(), AuthError>;
+    async fn get_usage_stats(&self, api_key_id: i64, days: i64) -> Result<Vec<UsageStats>, AuthError>;
 
-    // Quota management
-    async fn reset_daily_quotas(&self, api_key_id: i64) -> Result<(), AuthError>;
-
-    // CRUD operations
+    // Key management
     async fn create(&self, key: ApiKey, methods: Vec<String>) -> Result<String, AuthError>;
     async fn list_all(&self) -> Result<Vec<ApiKey>, AuthError>;
     async fn revoke(&self, name: &str) -> Result<(), AuthError>;
     async fn update_rate_limits(&self, name: &str, max_tokens: u32, refill_rate: u32) -> Result<(), AuthError>;
+    async fn update_daily_limit(&self, name: &str, limit: Option<i64>) -> Result<(), AuthError>;
+    async fn update_name(&self, id: i64, name: &str) -> Result<(), AuthError>;
+    async fn update_allowed_methods(&self, id: i64, methods: Option<Vec<String>>) -> Result<(), AuthError>;
 }
 ```
 
-**Design Notes:**
-- All methods are async for non-blocking database operations
-- Trait requires `Send + Sync` for thread-safety in concurrent environments
-- Returns `AuthError` for unified error handling
-- ID-based operations use `i64` to match SQLite's INTEGER PRIMARY KEY type
-- Name-based operations use `&str` for administrative commands
+- `create` and `update_name` return `AuthError::KeyNameTaken` if another key has the name.
+- `revoke`, `update_rate_limits` and `update_daily_limit` return `AuthError::KeyNotFound` if there is no key with the name.
 
 ## SQLite Implementation
 
@@ -241,7 +235,7 @@ CREATE TABLE api_key_methods (
 - `idx_api_key_methods_lookup`: Fast lookup of methods for a specific API key
 
 **Allowlist Design:**
-If a method is NOT present in this table for an API key, that method is NOT allowed. This is an allowlist approach where permissions must be explicitly granted.
+A key with entries in this table may only use these methods. A key without entries may use all methods.
 
 ### `api_key_usage` Table
 
@@ -271,7 +265,7 @@ CREATE TABLE api_key_usage (
 - `error_count`: Failed requests for this method on this date
 
 **Note:**
-The `record_usage()` method currently doesn't populate this table (lines 256-266), as the implementation focuses on real-time quota tracking rather than historical analytics. This table is designed for future analytics features.
+`record_usage()` fills this table. The admin API and `prism-cli auth stats` show its content.
 
 ## CRUD Operations
 
@@ -508,152 +502,17 @@ pub struct MethodPermission {
 - Uses `idx_api_key_methods_lookup` index for fast lookup
 - Returns empty vector if no methods are configured (denies all requests)
 
-## Quota Management
+## Usage and Quotas
 
-### Daily Quota Tracking
+`ApiKeyAuth` (see [middleware_auth.md](../middleware/middleware_auth.md)) enforces the limits in memory and calls `record_usage` every few seconds with the usage since the last call. The repository only stores it:
 
-The repository tracks two levels of quotas:
-1. **Global Quota**: `api_keys.daily_request_limit` - total requests per day
-2. **Method Quota**: `api_key_methods.max_requests_per_day` - per-method limits
+- If `new_window_end` is set, a new daily window started. The stored counters restart from zero and `quota_reset_at` is set to the new end.
+- `quota_requests` are added to `api_keys.daily_requests_used` and `api_key_methods.requests_today`, and `last_used_at` is updated.
+- `finished_requests`, `errors` and `latency_ms` are added to the row of the day (UTC) in `api_key_usage`.
 
-### `reset_daily_quotas(&self, api_key_id: i64) -> Result<(), AuthError>`
+One call is one transaction, so a failed call can be repeated without counting twice.
 
-**Location:** Lines 214-239
-
-Resets all daily usage counters for an API key when the quota period expires.
-
-**Parameters:**
-- `api_key_id`: The database ID of the API key
-
-**Returns:**
-- `Ok(())`: Quotas successfully reset
-- `Err(AuthError::DatabaseError)`: Update failed
-
-**Queries:**
-```sql
--- Reset global quota
-UPDATE api_keys
-SET daily_requests_used = 0, quota_reset_at = CURRENT_TIMESTAMP
-WHERE id = ?
-
--- Reset all method quotas
-UPDATE api_key_methods
-SET requests_today = 0
-WHERE api_key_id = ?
-```
-
-**When Called:**
-The authentication middleware checks `ApiKey::needs_quota_reset()` before validating quotas. If true, this method is called automatically (see `middleware/auth.rs` lines 53-55).
-
-**Reset Logic:**
-- `quota_reset_at` is set to current timestamp, establishing the new 24-hour period
-- Both global and per-method counters are reset atomically
-- Non-transactional (two separate updates) but order ensures correct behavior
-
-### `increment_usage(&self, api_key_id: i64) -> Result<(), AuthError>`
-
-**Location:** Lines 181-196
-
-Increments the global request counter and updates last-used timestamp.
-
-**Parameters:**
-- `api_key_id`: The database ID of the API key
-
-**Returns:**
-- `Ok(())`: Counter successfully incremented
-- `Err(AuthError::DatabaseError)`: Update failed
-
-**Query:**
-```sql
-UPDATE api_keys
-SET daily_requests_used = daily_requests_used + 1,
-    last_used_at = CURRENT_TIMESTAMP
-WHERE id = ?
-```
-
-**When Called:**
-Called by `record_usage()` after every successful authentication to track usage.
-
-**Concurrency:**
-SQLite handles concurrent increments correctly using row-level locking. Multiple simultaneous requests increment the counter without lost updates.
-
-### `increment_method_usage(&self, api_key_id: i64, method: &str) -> Result<(), AuthError>`
-
-**Location:** Lines 198-212
-
-Increments the per-method request counter.
-
-**Parameters:**
-- `api_key_id`: The database ID of the API key
-- `method`: JSON-RPC method name (e.g., "eth_getLogs")
-
-**Returns:**
-- `Ok(())`: Counter successfully incremented
-- `Err(AuthError::DatabaseError)`: Update failed
-
-**Query:**
-```sql
-UPDATE api_key_methods
-SET requests_today = requests_today + 1
-WHERE api_key_id = ? AND method_name = ?
-```
-
-**When Called:**
-Called by `record_usage()` after every successful authentication to track per-method usage.
-
-**Note:**
-If the method is not in the `api_key_methods` table, the update affects 0 rows but does not error. This is safe because permission checking happens before usage recording.
-
-### `update_last_used(&self, api_key_id: i64) -> Result<(), AuthError>`
-
-**Location:** Lines 241-254
-
-Updates only the last-used timestamp without incrementing counters.
-
-**Parameters:**
-- `api_key_id`: The database ID of the API key
-
-**Returns:**
-- `Ok(())`: Timestamp successfully updated
-- `Err(AuthError::DatabaseError)`: Update failed
-
-**Query:**
-```sql
-UPDATE api_keys
-SET last_used_at = CURRENT_TIMESTAMP
-WHERE id = ?
-```
-
-**Usage:**
-Standalone method for tracking key usage without counting against quotas (not currently used in the codebase).
-
-### `record_usage(&self, api_key_id: i64, method: &str, latency_ms: u64, success: bool) -> Result<(), AuthError>`
-
-**Location:** Lines 256-266
-
-Records usage statistics including latency and success/failure.
-
-**Parameters:**
-- `api_key_id`: The database ID of the API key
-- `method`: JSON-RPC method name
-- `latency_ms`: Request latency in milliseconds (currently unused)
-- `success`: Whether the request succeeded (currently unused)
-
-**Returns:**
-- `Ok(())`: Usage successfully recorded
-- `Err(AuthError::DatabaseError)`: Update failed
-
-**Current Implementation:**
-```rust
-async fn record_usage(&self, api_key_id: i64, method: &str, _latency_ms: u64, _success: bool) -> Result<(), AuthError> {
-    self.increment_usage(api_key_id).await?;
-    self.increment_method_usage(api_key_id, method).await?;
-    Ok(())
-}
-```
-
-**Note:**
-The `latency_ms` and `success` parameters are accepted but not currently used. Future implementations could populate the `api_key_usage` table for historical analytics.
+`daily_requests_used` keeps its old value after a window ended, until the next request. `ApiKey::requests_in_window()` takes this into account.
 
 ## Connection Pooling
 
@@ -861,58 +720,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-### Example 2: Authentication Flow
-
-```rust
-use prism_core::auth::{
-    api_key::ApiKey,
-    repository::{SqliteRepository, ApiKeyRepository},
-    AuthError,
-};
-
-async fn authenticate_request(
-    repo: &SqliteRepository,
-    raw_key: &str,
-) -> Result<(), AuthError> {
-    // Hash the key provided by client
-    let key_hash = ApiKey::hash_key(raw_key);
-
-    // Look up in database
-    let api_key = repo.find_by_hash(&key_hash)
-        .await?
-        .ok_or(AuthError::InvalidApiKey)?;
-
-    // Check if key is still valid
-    if !api_key.is_active {
-        return Err(AuthError::InactiveApiKey);
-    }
-
-    if api_key.is_expired() {
-        return Err(AuthError::ExpiredApiKey);
-    }
-
-    // Check quota
-    if api_key.needs_quota_reset() {
-        repo.reset_daily_quotas(api_key.id).await?;
-    }
-
-    if !api_key.is_within_quota() {
-        return Err(AuthError::QuotaExceeded);
-    }
-
-    // Load method permissions
-    let methods = repo.get_methods(api_key.id).await?;
-    println!("Allowed methods: {:?}",
-        methods.iter().map(|m| &m.method_name).collect::<Vec<_>>());
-
-    // Record usage
-    repo.record_usage(api_key.id, "eth_blockNumber", 10, true).await?;
-
-    Ok(())
-}
-```
-
-### Example 3: Administrative Operations
+### Example 2: Administrative Operations
 
 ```rust
 use prism_core::auth::repository::{SqliteRepository, ApiKeyRepository};
@@ -941,84 +749,6 @@ async fn admin_operations(repo: &SqliteRepository) -> Result<(), Box<dyn std::er
     println!("Rate limits updated");
 
     Ok(())
-}
-```
-
-### Example 4: Quota Management
-
-```rust
-use prism_core::auth::repository::{SqliteRepository, ApiKeyRepository};
-use chrono::Utc;
-
-async fn check_and_reset_quotas(
-    repo: &SqliteRepository,
-    api_key_id: i64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    // Find the key
-    let keys = repo.list_all().await?;
-    let key = keys.iter().find(|k| k.id == api_key_id)
-        .ok_or("Key not found")?;
-
-    println!("Key: {}", key.name);
-    println!("Daily usage: {}/{:?}",
-        key.daily_requests_used,
-        key.daily_request_limit
-    );
-
-    // Check if quota period has expired
-    if Utc::now() > key.quota_reset_at {
-        println!("Quota period expired, resetting...");
-        repo.reset_daily_quotas(api_key_id).await?;
-        println!("Quotas reset");
-    } else {
-        println!("Quota resets at: {}", key.quota_reset_at);
-    }
-
-    // Load per-method quotas
-    let methods = repo.get_methods(api_key_id).await?;
-    for method in methods {
-        println!("  {}: {}/{:?}",
-            method.method_name,
-            method.requests_today,
-            method.max_requests_per_day
-        );
-    }
-
-    Ok(())
-}
-```
-
-### Example 5: Integration with Middleware
-
-```rust
-use prism_core::{
-    auth::repository::SqliteRepository,
-    middleware::auth::ApiKeyAuth,
-};
-use axum::{Router, routing::post, middleware};
-use std::sync::Arc;
-
-async fn setup_server() -> Result<Router, Box<dyn std::error::Error>> {
-    // Initialize repository
-    let repo = SqliteRepository::new("sqlite://api_keys.db").await?;
-    let repo = Arc::new(repo);
-
-    // Create auth service
-    let api_auth = Arc::new(ApiKeyAuth::new(repo));
-
-    // Build router with authentication
-    let app = Router::new()
-        .route("/", post(handle_rpc))
-        .layer(middleware::from_fn_with_state(
-            api_auth,
-            prism_core::middleware::auth::api_key_middleware
-        ));
-
-    Ok(app)
-}
-
-async fn handle_rpc() -> &'static str {
-    "RPC handler"
 }
 ```
 
@@ -1089,10 +819,9 @@ If you implement application-level caching where cached responses include user-s
 - Called once per authentication (cache miss)
 - Returns 5-20 rows typically
 
-**increment_usage()**: 0.5-1ms
-- Single row update with WHERE clause
-- Called after every authenticated request
-- Write contention possible under high load
+**record_usage()**
+- One transaction with a few updates per used method
+- Called every 10 seconds per key with new usage, not for every request
 
 **create()**: 5-10ms
 - Transaction with multiple inserts
@@ -1115,7 +844,7 @@ If you implement application-level caching where cached responses include user-s
 - SQLite: Single writer at a time
 - Write operations serialized internally
 - Bottleneck at ~500-1000 writes/sec
-- `increment_usage()` is the primary write path
+- `record_usage()` is the primary write path
 
 **Connection Pool:**
 - Default: 10 connections
@@ -1129,10 +858,8 @@ If you implement application-level caching where cached responses include user-s
    - Reduces database load by 95%+
    - Cache hit: 100-200ns vs 1-2ms database lookup
 
-2. **Batch Quota Updates**:
-   - Consider batching `increment_usage()` calls
-   - Update quotas asynchronously every N seconds
-   - Trade accuracy for throughput
+2. **Batched Usage Updates (Implemented)**:
+   - `ApiKeyAuth` counts usage in memory and calls `record_usage()` every 10 seconds
 
 3. **Read Replicas**:
    - For multi-server deployments, use PostgreSQL with read replicas
@@ -1164,7 +891,7 @@ If you implement application-level caching where cached responses include user-s
 
 **Documentation:**
 
-- See `docs/components/middleware_auth.md` for complete authentication flow and middleware integration
+- See `docs/components/middleware/middleware_auth.md` for complete authentication flow and middleware integration
 
 - See `architecture.md` for system-level authentication architecture
 

@@ -76,8 +76,9 @@
 //! - `daily_request_limit`: Maximum daily requests (global)
 //! - `method_limits`: Per-method daily quotas
 //!
-//! The middleware layer uses these fields for request throttling without additional database
-//! queries.
+//! [`ApiKeyAuth::authorize`](crate::middleware::ApiKeyAuth::authorize) checks these limits in
+//! memory for every request, including every request in a batch. Requests over a limit are answered
+//! with HTTP 429 and the JSON-RPC error `-32005`.
 //!
 //! # Per-Key Method Permissions
 //!
@@ -88,7 +89,8 @@
 //! ```
 //!
 //! The `allowed_methods` field in [`AuthenticatedKey`] is populated during authentication
-//! and checked before request dispatch. Invalid method attempts return JSON-RPC error `-32001`.
+//! and checked before request dispatch. A key without entries may use all methods. Other methods
+//! are answered with HTTP 403 and the JSON-RPC error `-32001`.
 //!
 //! # Repository Pattern
 //!
@@ -103,18 +105,13 @@
 //! - [`find_and_verify_key`](repository::ApiKeyRepository::find_and_verify_key): Authenticate
 //!   plaintext key
 //! - [`get_methods`](repository::ApiKeyRepository::get_methods): Load method permissions
-//! - [`increment_usage`](repository::ApiKeyRepository::increment_usage): Track request counts
-//! - [`reset_daily_quotas`](repository::ApiKeyRepository::reset_daily_quotas): Reset daily counters
+//! - [`record_usage`](repository::ApiKeyRepository::record_usage): Store counters and statistics
 //!
 //! # Quota Management
 //!
-//! Daily quotas reset automatically based on the `quota_reset_at` timestamp:
-//!
-//! 1. Check if `now > quota_reset_at` during authentication
-//! 2. If true, call `reset_daily_quotas()` to zero counters
-//! 3. Update `quota_reset_at` to `now + 24 hours`
-//!
-//! This ensures quotas reset without requiring background jobs or cron tasks.
+//! Requests are counted in memory and written to the database every few seconds and at shutdown.
+//! A quota lasts 24 hours. The first request after `quota_reset_at` starts a new window, so no
+//! background job is needed for the reset.
 //!
 //! # Example Usage
 //!
@@ -147,7 +144,7 @@
 //!     };
 //!
 //!     // Check method authorization
-//!     if auth.allowed_methods.contains(&"eth_getLogs".to_string()) {
+//!     if auth.allows_method("eth_getLogs") {
 //!         // Process request...
 //!     }
 //! }
@@ -208,6 +205,18 @@ pub enum AuthError {
     #[error("Daily quota exceeded")]
     QuotaExceeded,
 
+    /// There is no API key with this name
+    #[error("No API key named '{0}'")]
+    KeyNotFound(String),
+
+    /// A list of allowed methods has a name that Prism does not support
+    #[error("Method not supported by Prism: '{0}'")]
+    UnsupportedMethod(String),
+
+    /// Another API key already has this name
+    #[error("An API key named '{0}' already exists")]
+    KeyNameTaken(String),
+
     /// Database operation failed
     #[error("Database error: {0}")]
     DatabaseError(String),
@@ -240,16 +249,15 @@ impl From<sqlx::Error> for AuthError {
 /// - `rate_limit_max_tokens`: Token bucket capacity for rate limiting
 /// - `rate_limit_refill_rate`: Tokens added per second to the bucket
 /// - `daily_request_limit`: Maximum requests per 24-hour period (None = unlimited)
-/// - `allowed_methods`: Whitelist of permitted RPC methods
-/// - `method_limits`: Per-method daily quotas (remaining requests today)
+/// - `allowed_methods`: Permitted RPC methods (empty = all)
+/// - `method_limits`: Per-method daily quotas
 ///
 /// # Usage Flow
 ///
 /// 1. Client sends request with `X-API-Key` header
 /// 2. Middleware validates key and constructs `AuthenticatedKey`
-/// 3. Request handler checks `allowed_methods` for authorization
-/// 4. Rate limiter uses `rate_limit_*` fields to enforce limits
-/// 5. Daily quota tracking uses `method_limits` to prevent abuse
+/// 3. [`ApiKeyAuth::authorize`](crate::middleware::ApiKeyAuth::authorize) checks method, rate limit
+///    and quotas of every request
 ///
 /// # Example
 ///
@@ -270,7 +278,7 @@ impl From<sqlx::Error> for AuthError {
 /// };
 ///
 /// // Check if method is allowed
-/// if key.allowed_methods.contains(&"eth_getLogs".to_string()) {
+/// if key.allows_method("eth_getLogs") {
 ///     // Process request
 /// }
 /// ```
@@ -286,10 +294,18 @@ pub struct AuthenticatedKey {
     pub rate_limit_refill_rate: u32,
     /// Maximum requests allowed per day (None = unlimited)
     pub daily_request_limit: Option<i64>,
-    /// List of RPC methods this key is permitted to call
+    /// List of RPC methods this key is permitted to call (empty = all)
     pub allowed_methods: Vec<String>,
-    /// Per-method daily request limits (method name -> remaining requests)
+    /// Per-method daily request limits (method name -> requests per day)
     pub method_limits: std::collections::HashMap<String, i64>,
     /// Scope/role determining which endpoints this key can access
     pub scope: api_key::ApiKeyScope,
+}
+
+impl AuthenticatedKey {
+    /// Whether the key may call this RPC method.
+    #[must_use]
+    pub fn allows_method(&self, method: &str) -> bool {
+        self.allowed_methods.is_empty() || self.allowed_methods.iter().any(|m| m == method)
+    }
 }

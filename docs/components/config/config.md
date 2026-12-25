@@ -597,6 +597,7 @@ The method uses `Environment::with_prefix("PRISM").separator("__")` which means:
 - Prefix: `PRISM_`
 - Separator: `__` (double underscore)
 - Example: `PRISM__SERVER__BIND_PORT=8080` overrides `server.bind_port`
+- A single underscore after `PRISM` works as well: `PRISM_SERVER__BIND_PORT=8080`. If both are set, the one with two wins
 
 **Error Handling:**
 Returns `ConfigError` if:
@@ -1295,7 +1296,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 
 - **Cache Manager Configuration**: See `docs/components/cache_manager.md` for detailed cache configuration
 - **Upstream Management**: See `docs/components/upstream_manager.md` for provider management
-- **Authentication**: See `docs/components/middleware_auth.md` for authentication setup
+- **Authentication**: See `docs/components/middleware/middleware_auth.md` for authentication setup
 - **Metrics**: See `docs/components/proxy_engine.md` for metrics collection
 
 ## Testing

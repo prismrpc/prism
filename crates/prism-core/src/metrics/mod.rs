@@ -195,6 +195,9 @@ impl MetricsState for AuthError {
             Self::ScopeNotAllowed(_, _) => "scope_not_allowed",
             Self::RateLimitExceeded => "rate_limit_exceeded",
             Self::QuotaExceeded => "quota_exceeded",
+            Self::KeyNotFound(_) => "key_not_found",
+            Self::KeyNameTaken(_) => "key_name_taken",
+            Self::UnsupportedMethod(_) => "unsupported_method",
             Self::DatabaseError(_) => "database_error",
             Self::ConfigError(_) => "config_error",
             Self::KeyGenerationError(_) => "key_generation_error",
@@ -209,7 +212,10 @@ impl MetricsState for AuthError {
             Self::MethodNotAllowed(_) |
             Self::ScopeNotAllowed(_, _) |
             Self::RateLimitExceeded |
-            Self::QuotaExceeded => 0.5,
+            Self::QuotaExceeded |
+            Self::KeyNotFound(_) |
+            Self::KeyNameTaken(_) |
+            Self::UnsupportedMethod(_) => 0.5,
             Self::DatabaseError(_) | Self::ConfigError(_) | Self::KeyGenerationError(_) => 1.0,
         }
     }

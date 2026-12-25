@@ -1,6 +1,8 @@
-use axum::{http::StatusCode, response::IntoResponse, Json};
+use axum::{http::StatusCode, response::IntoResponse, Extension, Json};
 use prism_core::{
-    proxy::ProxyEngine,
+    auth::AuthError,
+    middleware::KeySession,
+    proxy::{ProxyEngine, ProxyError},
     types::{CacheStatus, JsonRpcError, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
 };
 use serde_json::Value;
@@ -47,22 +49,94 @@ fn extract_request_id(payload: &Value) -> Arc<Value> {
 type BatchResponse = (StatusCode, [(&'static str, String); 1], Json<Value>);
 const MAX_BATCH_ITEMS: usize = 1000;
 
+/// Why a request has no result.
+enum RequestFailure {
+    /// The API key may not make this request now.
+    Denied(AuthError),
+    /// Prism could not process the request.
+    Failed(ProxyError),
+}
+
+impl RequestFailure {
+    fn status(&self) -> StatusCode {
+        match self {
+            Self::Denied(AuthError::MethodNotAllowed(_)) => StatusCode::FORBIDDEN,
+            Self::Denied(AuthError::RateLimitExceeded | AuthError::QuotaExceeded) => {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+            Self::Denied(_) => StatusCode::UNAUTHORIZED,
+            Self::Failed(_) => StatusCode::BAD_REQUEST,
+        }
+    }
+
+    fn into_json_rpc_error(self) -> JsonRpcError {
+        let (code, message) = match self {
+            Self::Denied(e @ (AuthError::RateLimitExceeded | AuthError::QuotaExceeded)) => {
+                (-32005, e.to_string())
+            }
+            Self::Denied(e) => (-32001, e.to_string()),
+            Self::Failed(e) => {
+                let code = match e {
+                    ProxyError::InvalidRequest(_) => -32600,
+                    ProxyError::MethodNotSupported(_) => -32601,
+                    _ => -32603,
+                };
+                (code, e.to_string())
+            }
+        };
+        JsonRpcError { code, message, data: None }
+    }
+}
+
+/// Processes one request, within the limits of the API key it was made with.
+async fn process_request(
+    proxy_engine: &ProxyEngine,
+    session: Option<&KeySession>,
+    request: JsonRpcRequest,
+) -> Result<JsonRpcResponse, RequestFailure> {
+    let Some(session) = session else {
+        return proxy_engine.process_request(request).await.map_err(RequestFailure::Failed);
+    };
+
+    let method = request.method.clone();
+    if let Err(e) = session.authorize(&method) {
+        proxy_engine
+            .get_metrics_collector()
+            .record_auth_error(&e, Some(&session.key().name));
+        return Err(RequestFailure::Denied(e));
+    }
+
+    let start = std::time::Instant::now();
+    let result = proxy_engine.process_request(request).await;
+    let success = result.as_ref().is_ok_and(|response| response.error.is_none());
+    session.record(&method, start.elapsed(), success);
+    result.map_err(RequestFailure::Failed)
+}
+
 /// Handles JSON-RPC requests (single or batched).
 ///
 /// Per JSON-RPC 2.0 spec, a batch request is an array of request objects.
 /// This handler detects arrays vs objects and processes accordingly.
+///
+/// If API keys are enabled, the middleware provides the [`KeySession`] of the client.
 pub async fn handle_rpc(
     axum::extract::State(proxy_engine): axum::extract::State<Arc<ProxyEngine>>,
+    session: Option<Extension<KeySession>>,
     Json(payload): Json<Value>,
 ) -> impl IntoResponse {
+    let session = session.map(|Extension(session)| session);
     if payload.is_array() {
-        handle_batch_request(proxy_engine, payload).await
+        handle_batch_request(proxy_engine, session.as_ref(), payload).await
     } else {
-        handle_single_request(proxy_engine, payload).await
+        handle_single_request(proxy_engine, session.as_ref(), payload).await
     }
 }
 
-async fn handle_single_request(proxy_engine: Arc<ProxyEngine>, payload: Value) -> BatchResponse {
+async fn handle_single_request(
+    proxy_engine: Arc<ProxyEngine>,
+    session: Option<&KeySession>,
+    payload: Value,
+) -> BatchResponse {
     // Extract ID early to preserve it in error responses (per JSON-RPC 2.0 spec)
     let request_id = extract_request_id(&payload);
 
@@ -89,7 +163,7 @@ async fn handle_single_request(proxy_engine: Arc<ProxyEngine>, payload: Value) -
         }
     };
 
-    match proxy_engine.process_request(request).await {
+    match process_request(&proxy_engine, session, request).await {
         Ok(response) => {
             let cache_status_header = response
                 .cache_status
@@ -103,25 +177,18 @@ async fn handle_single_request(proxy_engine: Arc<ProxyEngine>, payload: Value) -
             )
         }
         Err(e) => {
+            let status = e.status();
             let error_response = JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION_COW,
                 result: None,
-                error: Some(JsonRpcError {
-                    code: match e {
-                        prism_core::proxy::ProxyError::InvalidRequest(_) => -32600,
-                        prism_core::proxy::ProxyError::MethodNotSupported(_) => -32601,
-                        _ => -32603,
-                    },
-                    message: e.to_string(),
-                    data: None,
-                }),
-                id: Arc::new(serde_json::Value::Null),
+                error: Some(e.into_json_rpc_error()),
+                id: request_id,
                 cache_status: None,
                 serving_upstream: None,
             };
 
             (
-                StatusCode::BAD_REQUEST,
+                status,
                 [("x-cache-status", "MISS".to_string())],
                 Json(serialize_response(&error_response)),
             )
@@ -159,11 +226,12 @@ fn validate_batch_payload(payload: Value) -> Result<Vec<Value>, BatchResponse> {
 /// Returns a tuple of (`response_value`, `has_cache_hit`).
 async fn process_batch_item(
     proxy_engine: Arc<ProxyEngine>,
+    session: Option<&KeySession>,
     item: Value,
     item_id: Arc<Value>,
 ) -> (Value, bool) {
     if let Ok(request) = serde_json::from_value::<JsonRpcRequest>(item) {
-        match proxy_engine.process_request(request).await {
+        match process_request(&proxy_engine, session, request).await {
             Ok(response) => {
                 let has_cache_hit = response.cache_status.as_ref().is_some_and(|status| {
                     matches!(status, CacheStatus::Full | CacheStatus::Partial | CacheStatus::Empty)
@@ -177,7 +245,7 @@ async fn process_batch_item(
                 let error_response = JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION_COW,
                     result: Some(serde_json::Value::Null),
-                    error: Some(JsonRpcError { code: -32603, message: e.to_string(), data: None }),
+                    error: Some(e.into_json_rpc_error()),
                     id: item_id,
                     cache_status: None,
                     serving_upstream: None,
@@ -225,7 +293,11 @@ fn aggregate_batch_results(results: Vec<(Value, bool)>) -> (Vec<Value>, String) 
     (responses, cache_status_header)
 }
 
-async fn handle_batch_request(proxy_engine: Arc<ProxyEngine>, payload: Value) -> BatchResponse {
+async fn handle_batch_request(
+    proxy_engine: Arc<ProxyEngine>,
+    session: Option<&KeySession>,
+    payload: Value,
+) -> BatchResponse {
     // Validate payload and extract array
     let items = match validate_batch_payload(payload) {
         Ok(arr) => arr,
@@ -273,7 +345,7 @@ async fn handle_batch_request(proxy_engine: Arc<ProxyEngine>, payload: Value) ->
         };
 
         // Process each item concurrently
-        let future = process_batch_item(proxy_engine, item, item_id);
+        let future = process_batch_item(proxy_engine, session, item, item_id);
         futures.push(future);
     }
 
@@ -415,7 +487,7 @@ mod tests {
             "id": 1
         });
 
-        let response = handle_rpc(State(proxy_engine), Json(request)).await;
+        let response = handle_rpc(State(proxy_engine), None, Json(request)).await;
         let (parts, body) = response.into_response().into_parts();
 
         assert_eq!(parts.status, StatusCode::BAD_REQUEST);
@@ -441,7 +513,7 @@ mod tests {
             "id": 1
         });
 
-        let response = handle_rpc(State(proxy_engine), Json(request)).await;
+        let response = handle_rpc(State(proxy_engine), None, Json(request)).await;
         let (parts, body) = response.into_response().into_parts();
 
         assert_eq!(parts.status, StatusCode::BAD_REQUEST);
@@ -465,7 +537,7 @@ mod tests {
             "id": 1
         });
 
-        let response = handle_rpc(State(proxy_engine), Json(request)).await;
+        let response = handle_rpc(State(proxy_engine), None, Json(request)).await;
         let (parts, _) = response.into_response().into_parts();
 
         assert!(parts.headers.contains_key("x-cache-status"));
@@ -573,7 +645,7 @@ mod tests {
             }
         ]);
 
-        let response = handle_rpc(State(proxy_engine), Json(batch)).await;
+        let response = handle_rpc(State(proxy_engine), None, Json(batch)).await;
         let (parts, body) = response.into_response().into_parts();
 
         assert_eq!(parts.status, StatusCode::OK);
@@ -603,7 +675,7 @@ mod tests {
             }
         ]);
 
-        let response = handle_rpc(State(proxy_engine), Json(batch)).await;
+        let response = handle_rpc(State(proxy_engine), None, Json(batch)).await;
         let (_, body) = response.into_response().into_parts();
 
         let responses: Vec<Value> = body_to_json(body).await.as_array().unwrap().clone();
@@ -628,7 +700,7 @@ mod tests {
             }
         ]);
 
-        let response = handle_rpc(State(proxy_engine), Json(batch)).await;
+        let response = handle_rpc(State(proxy_engine), None, Json(batch)).await;
         let (parts, body) = response.into_response().into_parts();
 
         assert_eq!(parts.status, StatusCode::OK);
@@ -652,7 +724,7 @@ mod tests {
             "id": 1
         }]);
 
-        let response = handle_rpc(State(proxy_engine), Json(batch)).await;
+        let response = handle_rpc(State(proxy_engine), None, Json(batch)).await;
         let (parts, _) = response.into_response().into_parts();
 
         let cache_header =
@@ -667,7 +739,7 @@ mod tests {
 
         let batch = serde_json::json!([]);
 
-        let response = handle_rpc(State(proxy_engine), Json(batch)).await;
+        let response = handle_rpc(State(proxy_engine), None, Json(batch)).await;
         let (parts, body) = response.into_response().into_parts();
 
         assert_eq!(parts.status, StatusCode::OK);
@@ -685,12 +757,13 @@ mod tests {
         };
         let proxy_engine = create_test_proxy_engine();
 
-        let response = handle_rpc(State(Arc::clone(&proxy_engine)), batch(MAX_BATCH_ITEMS)).await;
+        let response =
+            handle_rpc(State(Arc::clone(&proxy_engine)), None, batch(MAX_BATCH_ITEMS)).await;
         let (parts, body) = response.into_response().into_parts();
         assert_eq!(parts.status, StatusCode::OK);
         assert_eq!(body_to_json(body).await.as_array().map(Vec::len), Some(MAX_BATCH_ITEMS));
 
-        let response = handle_rpc(State(proxy_engine), batch(MAX_BATCH_ITEMS + 1)).await;
+        let response = handle_rpc(State(proxy_engine), None, batch(MAX_BATCH_ITEMS + 1)).await;
         let (parts, body) = response.into_response().into_parts();
         assert_eq!(parts.status, StatusCode::BAD_REQUEST);
         assert_eq!(parts.headers.get("x-cache-status").unwrap(), "MISS");
@@ -713,7 +786,7 @@ mod tests {
             "id": 123
         });
 
-        let response = handle_rpc(State(proxy_engine), Json(request)).await;
+        let response = handle_rpc(State(proxy_engine), None, Json(request)).await;
         let (_, body) = response.into_response().into_parts();
 
         let body_json = body_to_json(body).await;
@@ -721,7 +794,7 @@ mod tests {
         assert_eq!(body_json["jsonrpc"], "2.0");
         assert!(body_json["result"].is_null());
         assert!(body_json["error"].is_object());
-        assert_eq!(body_json["id"], Value::Null);
+        assert_eq!(body_json["id"], 123);
 
         let error = &body_json["error"];
         assert!(error.get("code").is_some());
