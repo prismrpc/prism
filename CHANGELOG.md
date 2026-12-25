@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Behavior changes
+* `admin_token` is enforced. The admin API used to accept every request, also with a wrong token or none
+* The limits of API keys are enforced: allowed methods, rate limit and daily limit. They were stored but never checked. Requests over a limit get HTTP 429 with the JSON-RPC error `-32005`, other methods get HTTP 403 with `-32001`
+* Keys created with `prism-cli auth create` without `--methods` were stored with six allowed methods: `eth_blockNumber`, `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt` and `eth_getLogs`. They are now limited to these. To allow more, change the key with the admin API (`PUT /admin/apikeys/{id}`) or create a new one. New keys without `--methods` may use all methods
+* Keys created with the admin API were stored with a limit of 10,000 requests per day, which now applies. To remove it, use `prism-cli auth update-limits --name <name> --daily-limit unlimited`. New keys have no daily limit unless the request sets `dailyRequestLimit`
+* API keys with the scope `admin` are rejected for RPC requests with HTTP 403
+* Prism checks the configuration at the start and stops if it is invalid, for example without providers or with an empty `admin_token`
+* JSON-RPC error responses contain the `id` of the request. It used to be `null`
+
+### Added
+* `prism-cli auth create --scope` creates keys for the admin API. `auth list` shows scope and methods
+* `prism-cli auth stats` shows the usage of each key. It used to print only a heading
+* `prism-cli auth update-limits` can change the daily limit, and keeps the limits that are not given
+* The admin API can set the limits of a new API key and returns the limits of existing ones
+
+### Fixed
+* `PRISM_ADMIN__ADMIN_TOKEN` and other documented variables with a single underscore after `PRISM` had no effect. Only `PRISM__ADMIN__ADMIN_TOKEN` did
+* Used requests, the time of last use and usage statistics of API keys are recorded
+* Revoking or changing an API key with the admin API applies immediately
+* `prism-cli auth revoke` and `auth update-limits` report an error if the key does not exist
+* A misspelled method name is rejected when a key is created or changed
+* If the key database cannot be read, requests get HTTP 503 instead of 401
+
 ## [Released]
 
 ## [Version 0.1.0-alpha.4](https://github.com/prismrpc/prism/releases/tag/v0.1.0-alpha.4)

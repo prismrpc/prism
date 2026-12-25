@@ -21,7 +21,7 @@ use chrono::Utc;
 use prism_core::auth::{
     api_key::{ApiKey, MethodPermission},
     repository::ApiKeyRepository,
-    ApiKeyScope,
+    ApiKeyScope, AuthError,
 };
 use std::{collections::HashMap, net::SocketAddr};
 
@@ -29,12 +29,17 @@ use std::{collections::HashMap, net::SocketAddr};
 const MAX_API_KEY_NAME_LENGTH: usize = 128;
 /// Minimum length for API key names.
 const MIN_API_KEY_NAME_LENGTH: usize = 1;
+/// Requests that can be made at once with a key, unless the request sets another limit.
+const DEFAULT_RATE_LIMIT_MAX_TOKENS: u32 = 100;
+/// Requests per second for a key, unless the request sets another limit.
+const DEFAULT_RATE_LIMIT_REFILL_RATE: u32 = 10;
 
 /// Error type for API key handler operations.
 #[derive(Debug)]
 pub enum ApiKeyError {
     AuthDisabled,
     NotFound,
+    NameTaken(String),
     DatabaseError(String),
     KeyGenerationError(String),
     ValidationError(String),
@@ -48,12 +53,51 @@ impl IntoResponse for ApiKeyError {
                     .into_response()
             }
             ApiKeyError::NotFound => (StatusCode::NOT_FOUND, "API key not found").into_response(),
+            ApiKeyError::NameTaken(name) => {
+                (StatusCode::CONFLICT, format!("An API key named '{name}' already exists"))
+                    .into_response()
+            }
             ApiKeyError::DatabaseError(msg) | ApiKeyError::KeyGenerationError(msg) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response()
             }
             ApiKeyError::ValidationError(msg) => (StatusCode::BAD_REQUEST, msg).into_response(),
         }
     }
+}
+
+impl From<AuthError> for ApiKeyError {
+    fn from(error: AuthError) -> Self {
+        match error {
+            AuthError::KeyNotFound(_) => Self::NotFound,
+            AuthError::KeyNameTaken(name) => Self::NameTaken(name),
+            AuthError::UnsupportedMethod(_) => Self::ValidationError(error.to_string()),
+            _ => Self::DatabaseError(error.to_string()),
+        }
+    }
+}
+
+/// Makes RPC requests use the changed key immediately instead of the one they remember.
+fn forget_key(state: &AdminState, id: i64) {
+    if let Some(auth) = &state.api_key_auth {
+        auth.forget(id);
+    }
+}
+
+/// Writes the usage counted in memory to the database, so that responses include it.
+async fn save_usage(state: &AdminState) {
+    if let Some(auth) = &state.api_key_auth {
+        auth.flush_usage().await;
+    }
+}
+
+/// Returns the limits for a new key: burst size, requests per second and requests per day.
+fn requested_limits(request: &CreateApiKeyRequest) -> Result<(u32, u32, Option<i64>), String> {
+    let max_tokens = request.rate_limit_max_tokens.unwrap_or(DEFAULT_RATE_LIMIT_MAX_TOKENS);
+    let refill_rate = request.rate_limit_refill_rate.unwrap_or(DEFAULT_RATE_LIMIT_REFILL_RATE);
+    if max_tokens == 0 || refill_rate == 0 || request.daily_request_limit.is_some_and(|l| l < 1) {
+        return Err("Limits must be at least 1".to_string());
+    }
+    Ok((max_tokens, refill_rate, request.daily_request_limit))
 }
 
 /// Validates an API key name.
@@ -106,6 +150,10 @@ fn to_api_key_response(key: &ApiKey, methods: &[MethodPermission]) -> ApiKeyResp
         last_used_at: key.last_used_at.map(|dt| dt.to_rfc3339()),
         revoked: !key.is_active,
         allowed_methods: methods.iter().map(|m| m.method_name.clone()).collect(),
+        scope: key.scope.to_string(),
+        rate_limit_max_tokens: key.rate_limit_max_tokens,
+        rate_limit_refill_rate: key.rate_limit_refill_rate,
+        daily_request_limit: key.daily_request_limit,
     }
 }
 
@@ -124,15 +172,13 @@ pub async fn list_api_keys(
     State(state): State<AdminState>,
 ) -> Result<Json<Vec<ApiKeyResponse>>, ApiKeyError> {
     let repo = state.api_key_repo.as_ref().ok_or(ApiKeyError::AuthDisabled)?;
+    save_usage(&state).await;
 
-    let keys = repo.list_all().await.map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let keys = repo.list_all().await?;
 
     let mut responses = Vec::new();
     for key in &keys {
-        let methods = repo
-            .get_methods(key.id)
-            .await
-            .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+        let methods = repo.get_methods(key.id).await?;
         responses.push(to_api_key_response(key, &methods));
     }
 
@@ -158,16 +204,14 @@ pub async fn get_api_key(
     Path(id): Path<i64>,
 ) -> Result<Json<ApiKeyResponse>, ApiKeyError> {
     let repo = state.api_key_repo.as_ref().ok_or(ApiKeyError::AuthDisabled)?;
+    save_usage(&state).await;
 
     // Find the key by ID
-    let keys = repo.list_all().await.map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let keys = repo.list_all().await?;
 
     let key = keys.iter().find(|k| k.id == id).ok_or(ApiKeyError::NotFound)?;
 
-    let methods = repo
-        .get_methods(key.id)
-        .await
-        .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let methods = repo.get_methods(key.id).await?;
 
     Ok(Json(to_api_key_response(key, &methods)))
 }
@@ -180,7 +224,9 @@ pub async fn get_api_key(
     request_body = CreateApiKeyRequest,
     responses(
         (status = 200, description = "API key created (includes plaintext key - save it!)", body = ApiKeyCreatedResponse),
+        (status = 400, description = "Invalid name, limit or method"),
         (status = 404, description = "API key management not available (auth disabled)"),
+        (status = 409, description = "Another API key has this name"),
         (status = 500, description = "Database error or key generation failed")
     )
 )]
@@ -193,6 +239,9 @@ pub async fn create_api_key(
 
     // Validate API key name
     validate_api_key_name(&request.name).map_err(ApiKeyError::ValidationError)?;
+    let (rate_limit_max_tokens, rate_limit_refill_rate, daily_request_limit) =
+        requested_limits(&request).map_err(ApiKeyError::ValidationError)?;
+    let methods = ApiKey::normalize_methods(request.allowed_methods.unwrap_or_default())?;
 
     // Generate a new API key
     let plaintext_key =
@@ -214,9 +263,9 @@ pub async fn create_api_key(
         blind_index,
         name: request.name.clone(),
         description: None,
-        rate_limit_max_tokens: 100,
-        rate_limit_refill_rate: 10,
-        daily_request_limit: Some(10000),
+        rate_limit_max_tokens,
+        rate_limit_refill_rate,
+        daily_request_limit,
         daily_requests_used: 0,
         quota_reset_at: now + chrono::Duration::days(1),
         created_at: now,
@@ -227,19 +276,13 @@ pub async fn create_api_key(
         scope: ApiKeyScope::default(),
     };
 
-    // Get the methods to allow (default to empty if not specified)
-    let methods = request.allowed_methods.unwrap_or_default();
-
     // Store in database
-    repo.create(api_key.clone(), methods.clone())
-        .await
-        .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    repo.create(api_key, methods).await?;
 
     // Fetch the created key to get its assigned ID
     let created_key = repo
         .find_and_verify_key(&plaintext_key)
-        .await
-        .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?
+        .await?
         .ok_or_else(|| ApiKeyError::DatabaseError("Failed to retrieve created key".to_string()))?;
 
     // Audit log the API key creation (don't log the actual key)
@@ -264,8 +307,10 @@ pub async fn create_api_key(
     request_body = UpdateApiKeyRequest,
     responses(
         (status = 200, description = "API key updated", body = ApiKeyResponse),
+        (status = 400, description = "Invalid name or method"),
         (status = 404, description = "API key not found or auth disabled"),
-        (status = 500, description = "Update not yet implemented or database error")
+        (status = 409, description = "Another API key has this name"),
+        (status = 500, description = "Database error")
     )
 )]
 pub async fn update_api_key(
@@ -280,32 +325,31 @@ pub async fn update_api_key(
     if let Some(ref name) = request.name {
         validate_api_key_name(name).map_err(ApiKeyError::ValidationError)?;
     }
+    let new_methods = request.allowed_methods.map(ApiKey::normalize_methods).transpose()?;
 
     // Find the key by ID
-    let keys = repo.list_all().await.map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let keys = repo.list_all().await?;
 
     let _key = keys.iter().find(|k| k.id == id).ok_or(ApiKeyError::NotFound)?;
 
     // Update name if provided
     if let Some(name) = &request.name {
-        repo.update_name(id, name)
-            .await
-            .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+        repo.update_name(id, name).await?;
     }
 
     // Update allowed methods if provided
-    if let Some(methods) = &request.allowed_methods {
-        repo.update_allowed_methods(id, Some(methods.clone()))
-            .await
-            .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    if let Some(methods) = &new_methods {
+        repo.update_allowed_methods(id, Some(methods.clone())).await?;
     }
+
+    forget_key(&state, id);
 
     // Audit log the update
     let mut changes = serde_json::Map::new();
     if let Some(name) = &request.name {
         changes.insert("name".to_string(), serde_json::json!(name));
     }
-    if let Some(methods) = &request.allowed_methods {
+    if let Some(methods) = &new_methods {
         changes.insert("allowed_methods".to_string(), serde_json::json!(methods));
     }
     if !changes.is_empty() {
@@ -318,13 +362,10 @@ pub async fn update_api_key(
     }
 
     // Fetch the updated key
-    let keys = repo.list_all().await.map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let keys = repo.list_all().await?;
     let updated_key = keys.iter().find(|k| k.id == id).ok_or(ApiKeyError::NotFound)?;
 
-    let methods = repo
-        .get_methods(updated_key.id)
-        .await
-        .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let methods = repo.get_methods(updated_key.id).await?;
 
     Ok(Json(to_api_key_response(updated_key, &methods)))
 }
@@ -351,14 +392,14 @@ pub async fn delete_api_key(
     let repo = state.api_key_repo.as_ref().ok_or(ApiKeyError::AuthDisabled)?;
 
     // Find the key by ID to get its name
-    let keys = repo.list_all().await.map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let keys = repo.list_all().await?;
 
     let key = keys.iter().find(|k| k.id == id).ok_or(ApiKeyError::NotFound)?;
 
     // Revoke the key by name
-    repo.revoke(&key.name)
-        .await
-        .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    repo.revoke(&key.name).await?;
+
+    forget_key(&state, id);
 
     // Audit log the API key deletion
     audit::log_delete("api_key", id.to_string(), Some(addr));
@@ -375,7 +416,7 @@ pub async fn delete_api_key(
         ("id" = i64, Path, description = "API key ID")
     ),
     responses(
-        (status = 204, description = "API key revoked"),
+        (status = 200, description = "API key revoked"),
         (status = 404, description = "API key not found or auth disabled"),
         (status = 500, description = "Database error")
     )
@@ -388,14 +429,14 @@ pub async fn revoke_api_key(
     let repo = state.api_key_repo.as_ref().ok_or(ApiKeyError::AuthDisabled)?;
 
     // Find the key by ID to get its name
-    let keys = repo.list_all().await.map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let keys = repo.list_all().await?;
 
     let key = keys.iter().find(|k| k.id == id).ok_or(ApiKeyError::NotFound)?;
 
     // Revoke the key by name
-    repo.revoke(&key.name)
-        .await
-        .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    repo.revoke(&key.name).await?;
+
+    forget_key(&state, id);
 
     // Audit log the API key revocation
     audit::log_update(
@@ -429,9 +470,10 @@ pub async fn get_api_key_usage(
     Query(query): Query<TimeRangeQuery>,
 ) -> Result<Json<ApiKeyUsageResponse>, ApiKeyError> {
     let repo = state.api_key_repo.as_ref().ok_or(ApiKeyError::AuthDisabled)?;
+    save_usage(&state).await;
 
     // Find the key by ID to ensure it exists
-    let keys = repo.list_all().await.map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let keys = repo.list_all().await?;
 
     let key = keys.iter().find(|k| k.id == id).ok_or(ApiKeyError::NotFound)?;
 
@@ -444,16 +486,13 @@ pub async fn get_api_key_usage(
     };
 
     // Get usage stats from the database
-    let usage_stats = repo
-        .get_usage_stats(key.id, days)
-        .await
-        .map_err(|e| ApiKeyError::DatabaseError(e.to_string()))?;
+    let usage_stats = repo.get_usage_stats(key.id, days).await?;
 
     // Calculate total requests across all time in the usage stats
     let total_requests: u64 = usage_stats.iter().map(|stat| stat.request_count as u64).sum();
 
     // Get current day's requests from the ApiKey struct
-    let requests_today = key.daily_requests_used as u64;
+    let requests_today = key.requests_in_window() as u64;
 
     // Build usage by method
     let mut method_totals: HashMap<String, u64> = HashMap::new();

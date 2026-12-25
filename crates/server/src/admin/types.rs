@@ -500,7 +500,16 @@ pub struct ApiKeyResponse {
     pub created_at: String,
     pub last_used_at: Option<String>,
     pub revoked: bool,
+    /// Methods the key may use. Empty means all methods.
     pub allowed_methods: Vec<String>,
+    /// What the key gives access to: `rpc`, `admin` or `full`.
+    pub scope: String,
+    /// Requests that can be made at once.
+    pub rate_limit_max_tokens: u32,
+    /// Requests per second that can be made permanently.
+    pub rate_limit_refill_rate: u32,
+    /// Requests per day. `null` means unlimited.
+    pub daily_request_limit: Option<i64>,
 }
 
 /// API key response with full key (only shown on creation).
@@ -518,7 +527,14 @@ pub struct ApiKeyCreatedResponse {
 #[serde(rename_all = "camelCase")]
 pub struct CreateApiKeyRequest {
     pub name: String,
+    /// Methods the key may use. Missing or empty means all methods.
     pub allowed_methods: Option<Vec<String>>,
+    /// Requests that can be made at once (default: 100).
+    pub rate_limit_max_tokens: Option<u32>,
+    /// Requests per second that can be made permanently (default: 10).
+    pub rate_limit_refill_rate: Option<u32>,
+    /// Requests per day (default: unlimited).
+    pub daily_request_limit: Option<i64>,
 }
 
 /// Request to update an API key.
@@ -526,6 +542,7 @@ pub struct CreateApiKeyRequest {
 #[serde(rename_all = "camelCase")]
 pub struct UpdateApiKeyRequest {
     pub name: Option<String>,
+    /// Methods the key may use. Empty means all methods.
     pub allowed_methods: Option<Vec<String>>,
 }
 

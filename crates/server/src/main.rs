@@ -187,6 +187,8 @@ async fn main() -> Result<()> {
         "Configuration loaded"
     );
 
+    config.validate().map_err(|e| anyhow::anyhow!("Invalid configuration: {e}"))?;
+
     let services = init_core_services(&config, &shutdown_tx)?;
     let health_handle = services.health_checker.start_with_shutdown(shutdown_tx.subscribe());
 
@@ -208,7 +210,12 @@ async fn main() -> Result<()> {
         .await;
     });
 
-    let app = create_app_with_security(services.proxy_engine.clone(), &config).await?;
+    // Both servers share one key service, because it counts the usage of each key
+    let api_keys = open_api_keys(&config).await?;
+    let usage_flush_handle = api_keys.as_ref().map(|(_, auth)| auth.clone().start_usage_flush());
+    let api_key_auth = api_keys.as_ref().map(|(_, auth)| auth.clone());
+
+    let app = create_app_with_security(&services.proxy_engine, &config, api_key_auth.clone());
     let listener = bind_rpc_listener(&config).await?;
     info!(address = %listener.local_addr()?, "RPC server listening");
 
@@ -216,25 +223,12 @@ async fn main() -> Result<()> {
 
     // Start admin server if enabled
     if config.admin.enabled {
-        // Initialize API key repository and auth system if auth is enabled
-        let (api_key_repo, api_key_auth) = if config.auth.enabled {
-            let repo = Arc::new(
-                SqliteRepository::new(&config.auth.database_url)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("Auth repo init failed: {e}"))?,
-            );
-            let auth = Arc::new(ApiKeyAuth::new(repo.clone()));
-            (Some(repo), Some(auth))
-        } else {
-            (None, None)
-        };
-
         // Use the log_buffer created earlier (shared with tracing layer)
         let admin_state = admin::AdminState::new(
             services.proxy_engine,
             Arc::new(config.clone()),
             services.chain_state,
-            api_key_repo,
+            api_keys.as_ref().map(|(repo, _)| repo.clone()),
             api_key_auth,
             log_buffer,
         );
@@ -269,6 +263,12 @@ async fn main() -> Result<()> {
     let _ = shutdown_tx.send(());
     health_handle.abort();
     alert_evaluator_handle.abort();
+    if let Some(handle) = usage_flush_handle {
+        handle.abort();
+    }
+    if let Some((_, auth)) = api_keys {
+        auth.flush_usage().await;
+    }
     info!("Server shutdown complete");
 
     Ok(())
@@ -319,10 +319,27 @@ async fn shutdown_signal() {
     );
 }
 
-async fn create_app_with_security(
-    proxy_engine: Arc<ProxyEngine>,
+/// Opens the API key database and creates the service that checks keys, if API keys are enabled.
+async fn open_api_keys(
     config: &AppConfig,
-) -> Result<Router> {
+) -> Result<Option<(Arc<SqliteRepository>, Arc<ApiKeyAuth>)>> {
+    if !config.auth.enabled {
+        return Ok(None);
+    }
+
+    let repo = SqliteRepository::new(&config.auth.database_url)
+        .await
+        .map_err(|e| anyhow::anyhow!("Auth repo init failed: {e}"))?;
+    let repo = Arc::new(repo);
+    let auth = Arc::new(ApiKeyAuth::new(repo.clone()));
+    Ok(Some((repo, auth)))
+}
+
+fn create_app_with_security(
+    proxy_engine: &Arc<ProxyEngine>,
+    config: &AppConfig,
+    api_key_auth: Option<Arc<ApiKeyAuth>>,
+) -> Router {
     // Create request ID layers for distributed tracing
     let (set_request_id, propagate_request_id) = middleware::create_request_id_layers();
     let (set_request_id_public, propagate_request_id_public) =
@@ -339,13 +356,7 @@ async fn create_app_with_security(
         .route("/", post(router::handle_rpc))
         .with_state(proxy_engine.clone());
 
-    if config.auth.enabled {
-        let repo = SqliteRepository::new(&config.auth.database_url)
-            .await
-            .map_err(|e| anyhow::anyhow!("Auth repo init failed: {e}"))?;
-
-        let repo = Arc::new(repo);
-        let api_auth = Arc::new(ApiKeyAuth::new(repo));
+    if let Some(api_auth) = api_key_auth {
         rpc = rpc
             .layer(axum_middleware::from_fn_with_state(api_auth, middleware::api_key_middleware));
     }
@@ -361,8 +372,7 @@ async fn create_app_with_security(
     // Layers are applied in reverse order, so propagate runs after set
     rpc = rpc.layer(propagate_request_id).layer(set_request_id);
 
-    let app = public.merge(rpc);
-    Ok(app)
+    public.merge(rpc)
 }
 
 async fn subscribe_to_all_upstreams(
@@ -478,6 +488,8 @@ async fn subscribe_to_all_upstreams(
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
+    mod access;
+
     use super::*;
     use axum::{
         body::Body,
@@ -554,6 +566,11 @@ mod tests {
         ))
     }
 
+    async fn create_app(proxy_engine: Arc<ProxyEngine>, config: &AppConfig) -> Result<Router> {
+        let auth = open_api_keys(config).await?.map(|(_, auth)| auth);
+        Ok(create_app_with_security(&proxy_engine, config, auth))
+    }
+
     #[tokio::test]
     async fn test_rpc_listener_uses_configured_bind_address() {
         let mut config = create_test_config_no_auth();
@@ -578,7 +595,7 @@ mod tests {
 
         assert!(!config.upstreams.providers.is_empty());
         assert_eq!(config.server.bind_address, "127.0.0.1");
-        assert!(create_app_with_security(create_test_proxy_engine(), &config).await.is_ok());
+        assert!(create_app(create_test_proxy_engine(), &config).await.is_ok());
     }
 
     #[tokio::test]
@@ -586,7 +603,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_no_auth();
 
-        let result = create_app_with_security(proxy_engine, &config).await;
+        let result = create_app(proxy_engine, &config).await;
 
         assert!(result.is_ok());
     }
@@ -596,7 +613,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_with_auth();
 
-        let result = create_app_with_security(proxy_engine, &config).await;
+        let result = create_app(proxy_engine, &config).await;
 
         assert!(result.is_ok());
     }
@@ -606,9 +623,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_no_auth();
 
-        let app = create_app_with_security(proxy_engine, &config)
-            .await
-            .expect("Failed to create app");
+        let app = create_app(proxy_engine, &config).await.expect("Failed to create app");
 
         let request = Request::builder().uri("/health").method("GET").body(Body::empty()).unwrap();
 
@@ -625,9 +640,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_no_auth();
 
-        let app = create_app_with_security(proxy_engine, &config)
-            .await
-            .expect("Failed to create app");
+        let app = create_app(proxy_engine, &config).await.expect("Failed to create app");
 
         let request = Request::builder().uri("/metrics").method("GET").body(Body::empty()).unwrap();
 
@@ -641,9 +654,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_no_auth();
 
-        let app = create_app_with_security(proxy_engine, &config)
-            .await
-            .expect("Failed to create app");
+        let app = create_app(proxy_engine, &config).await.expect("Failed to create app");
 
         let request = Request::builder()
             .uri("/")
@@ -662,9 +673,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_no_auth();
 
-        let app = create_app_with_security(proxy_engine, &config)
-            .await
-            .expect("Failed to create app");
+        let app = create_app(proxy_engine, &config).await.expect("Failed to create app");
 
         // Batch requests are handled through the same "/" endpoint by detecting arrays
         let request = Request::builder()
@@ -686,7 +695,7 @@ mod tests {
         let mut config = create_test_config_no_auth();
         config.server.max_concurrent_requests = 50;
 
-        let result = create_app_with_security(proxy_engine, &config).await;
+        let result = create_app(proxy_engine, &config).await;
 
         assert!(result.is_ok());
     }
@@ -696,9 +705,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_no_auth();
 
-        let app = create_app_with_security(proxy_engine, &config)
-            .await
-            .expect("Failed to create app");
+        let app = create_app(proxy_engine, &config).await.expect("Failed to create app");
 
         let request = Request::builder()
             .uri("/health")
@@ -720,9 +727,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_with_auth();
 
-        let app = create_app_with_security(proxy_engine, &config)
-            .await
-            .expect("Failed to create app");
+        let app = create_app(proxy_engine, &config).await.expect("Failed to create app");
 
         let health_request =
             Request::builder().uri("/health").method("GET").body(Body::empty()).unwrap();
@@ -742,9 +747,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_with_auth();
 
-        let app = create_app_with_security(proxy_engine, &config)
-            .await
-            .expect("Failed to create app");
+        let app = create_app(proxy_engine, &config).await.expect("Failed to create app");
 
         let request = Request::builder()
             .uri("/")
@@ -767,7 +770,7 @@ mod tests {
             let mut config = create_test_config_no_auth();
             config.server.max_concurrent_requests = max_concurrent;
 
-            let result = create_app_with_security(proxy_engine, &config).await;
+            let result = create_app(proxy_engine, &config).await;
 
             assert!(result.is_ok());
         }
@@ -778,9 +781,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_no_auth();
 
-        let app = create_app_with_security(proxy_engine, &config)
-            .await
-            .expect("Failed to create app");
+        let app = create_app(proxy_engine, &config).await.expect("Failed to create app");
 
         let request = Request::builder().uri("/health").method("GET").body(Body::empty()).unwrap();
 
@@ -800,9 +801,7 @@ mod tests {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_no_auth();
 
-        let app = create_app_with_security(proxy_engine, &config)
-            .await
-            .expect("Failed to create app");
+        let app = create_app(proxy_engine, &config).await.expect("Failed to create app");
 
         let custom_id = "my-custom-request-id-12345";
         let request = Request::builder()

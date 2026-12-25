@@ -192,11 +192,41 @@ cargo run --bin cli -- auth create \
   --methods "eth_getLogs,eth_getBlockByNumber"
 ```
 
+| Option | Meaning | Default |
+|--------|---------|---------|
+| `--rate-limit` | Requests that can be made at once | 100 |
+| `--refill-rate` | Requests per second that can be made permanently | 10 |
+| `--daily-limit` | Requests per day | unlimited |
+| `--methods` | Methods the key may use | all |
+| `--scope` | `rpc`, `admin` (admin API) or `full` (both) | `rpc` |
+
+Clients send the key in the `X-API-Key` header. A request over a limit gets HTTP 429 with the JSON-RPC error `-32005`, a method the key may not use gets HTTP 403 with `-32001`. In a batch, every request counts, and only the requests over the limit fail.
+
 ###  List keys
 
 ```bash
 cargo run --bin cli -- auth list
 ```
+
+### Show the usage of keys
+
+```bash
+cargo run --bin cli -- auth stats --name "production-api" --days 30
+```
+
+### Change limits
+
+```bash
+cargo run --bin cli -- auth update-limits --name "production-api" --daily-limit unlimited
+```
+
+### Revoke a key
+
+```bash
+cargo run --bin cli -- auth revoke --name "production-api"
+```
+
+A running server notices changes made with the CLI after up to a minute.
 
 ###  Revoke a key
 
@@ -331,6 +361,8 @@ Include the token in requests:
 curl -H "X-Admin-Token: your-secure-token-here" \
   http://localhost:3031/admin/system/status
 ```
+
+If API key authentication is enabled, an API key created with `--scope admin` or `--scope full` works as well, in the `X-API-Key` header. Without a token and without API keys, the admin API accepts every request.
 
 ### Makefile Tasks
 

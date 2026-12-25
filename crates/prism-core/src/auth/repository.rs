@@ -5,7 +5,7 @@ use super::{
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{sqlite::SqliteConnectOptions, Pool, Row, Sqlite, SqlitePool};
-use std::{path::Path, str::FromStr};
+use std::{collections::HashMap, path::Path, str::FromStr};
 
 /// Tables and indexes of the API key database.
 const SCHEMA: &str = include_str!("../../../../db/init.sql");
@@ -18,6 +18,35 @@ pub struct UsageStats {
     pub request_count: i64,
     pub total_latency_ms: i64,
     pub error_count: i64,
+}
+
+/// Usage of an API key that is not stored yet.
+#[derive(Debug, Clone, Default)]
+pub struct UsageUpdate {
+    /// Set when a new daily quota window started. The stored counters restart from zero.
+    pub new_window_end: Option<DateTime<Utc>>,
+    /// Usage by method name.
+    pub methods: HashMap<String, MethodUsage>,
+}
+
+impl UsageUpdate {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.new_window_end.is_none() && self.methods.is_empty()
+    }
+}
+
+/// Usage of one method, see [`UsageUpdate`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MethodUsage {
+    /// Requests that count towards the current daily quota.
+    pub quota_requests: i64,
+    /// Finished requests.
+    pub finished_requests: i64,
+    /// Finished requests that failed.
+    pub errors: i64,
+    /// Total duration of the finished requests.
+    pub latency_ms: i64,
 }
 
 /// Repository trait for API key database operations.
@@ -49,34 +78,35 @@ pub trait ApiKeyRepository: Send + Sync {
 
     async fn get_methods(&self, api_key_id: i64) -> Result<Vec<MethodPermission>, AuthError>;
 
-    async fn increment_usage(&self, api_key_id: i64) -> Result<(), AuthError>;
+    /// Adds the usage counted since the last call to the stored counters and statistics.
+    async fn record_usage(&self, api_key_id: i64, usage: &UsageUpdate) -> Result<(), AuthError>;
 
-    async fn increment_method_usage(&self, api_key_id: i64, method: &str) -> Result<(), AuthError>;
-
-    async fn reset_daily_quotas(&self, api_key_id: i64) -> Result<(), AuthError>;
-
-    async fn update_last_used(&self, api_key_id: i64) -> Result<(), AuthError>;
-
-    async fn record_usage(
-        &self,
-        api_key_id: i64,
-        method: &str,
-        latency_ms: u64,
-        success: bool,
-    ) -> Result<(), AuthError>;
-
+    /// Stores a new key. An empty `methods` list allows all methods.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::KeyNameTaken`] if another key has the same name.
     async fn create(&self, key: ApiKey, methods: Vec<String>) -> Result<String, AuthError>;
 
     async fn list_all(&self) -> Result<Vec<ApiKey>, AuthError>;
 
+    /// # Errors
+    /// Returns [`AuthError::KeyNotFound`] if there is no key with this name.
     async fn revoke(&self, name: &str) -> Result<(), AuthError>;
 
+    /// # Errors
+    /// Returns [`AuthError::KeyNotFound`] if there is no key with this name.
     async fn update_rate_limits(
         &self,
         name: &str,
         max_tokens: u32,
         refill_rate: u32,
     ) -> Result<(), AuthError>;
+
+    /// Changes the requests per day, `None` means unlimited.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::KeyNotFound`] if there is no key with this name.
+    async fn update_daily_limit(&self, name: &str, limit: Option<i64>) -> Result<(), AuthError>;
 
     async fn get_usage_stats(
         &self,
@@ -152,7 +182,31 @@ impl SqliteRepository {
             }
         }
 
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(pool).await?;
+        if version < 1 {
+            // Older versions stored this limit for every method without showing or enforcing it
+            let mut tx = pool.begin().await?;
+            sqlx::raw_sql(
+                "UPDATE api_key_methods SET max_requests_per_day = NULL
+                 WHERE max_requests_per_day = 1000;
+                 PRAGMA user_version = 1;",
+            )
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+        }
+
         Ok(())
+    }
+
+    /// Names the key in the error if the database rejected it because of a duplicate name.
+    fn name_taken_or(error: sqlx::Error, name: &str) -> AuthError {
+        match error.as_database_error() {
+            Some(e) if e.is_unique_violation() && e.message().contains("api_keys.name") => {
+                AuthError::KeyNameTaken(name.to_string())
+            }
+            _ => error.into(),
+        }
     }
 
     /// Extracts a non-nullable field from a database row.
@@ -227,7 +281,16 @@ impl ApiKeyRepository for SqliteRepository {
 
         match api_key {
             Some(key) => {
-                if ApiKey::verify_key(plaintext_key, &key.key_hash) {
+                // Argon2 is slow on purpose, so keep it off the threads that serve requests
+                let (plaintext_key, hash) = (plaintext_key.to_string(), key.key_hash.clone());
+                let verified =
+                    tokio::task::spawn_blocking(move || ApiKey::verify_key(&plaintext_key, &hash))
+                        .await
+                        .map_err(|e| {
+                            AuthError::DatabaseError(format!("key verification failed: {e}"))
+                        })?;
+
+                if verified {
                     Ok(Some(key))
                 } else {
                     // Blind index matched but Argon2 verification failed
@@ -305,85 +368,75 @@ impl ApiKeyRepository for SqliteRepository {
             .collect()
     }
 
-    async fn increment_usage(&self, api_key_id: i64) -> Result<(), AuthError> {
-        sqlx::query(
-            r"
-            UPDATE api_keys 
-            SET daily_requests_used = daily_requests_used + 1,
-                last_used_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            ",
-        )
-        .bind(api_key_id)
-        .execute(&self.pool)
-        .await?;
+    async fn record_usage(&self, api_key_id: i64, usage: &UsageUpdate) -> Result<(), AuthError> {
+        let mut tx = self.pool.begin().await?;
 
-        Ok(())
-    }
+        if let Some(window_end) = usage.new_window_end {
+            sqlx::query(
+                "UPDATE api_keys SET daily_requests_used = 0, quota_reset_at = ? WHERE id = ?",
+            )
+            .bind(window_end.naive_utc())
+            .bind(api_key_id)
+            .execute(&mut *tx)
+            .await?;
 
-    async fn increment_method_usage(&self, api_key_id: i64, method: &str) -> Result<(), AuthError> {
-        sqlx::query(
-            r"
-            UPDATE api_key_methods 
-            SET requests_today = requests_today + 1
-            WHERE api_key_id = ? AND method_name = ?
-            ",
-        )
-        .bind(api_key_id)
-        .bind(method)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
+            sqlx::query("UPDATE api_key_methods SET requests_today = 0 WHERE api_key_id = ?")
+                .bind(api_key_id)
+                .execute(&mut *tx)
+                .await?;
+        }
 
-    async fn reset_daily_quotas(&self, api_key_id: i64) -> Result<(), AuthError> {
-        sqlx::query(
-            r"
-            UPDATE api_keys 
-            SET daily_requests_used = 0, quota_reset_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            ",
-        )
-        .bind(api_key_id)
-        .execute(&self.pool)
-        .await?;
+        let requests: i64 = usage.methods.values().map(|m| m.quota_requests).sum();
+        if requests > 0 {
+            sqlx::query(
+                r"
+                UPDATE api_keys
+                SET daily_requests_used = daily_requests_used + ?,
+                    last_used_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                ",
+            )
+            .bind(requests)
+            .bind(api_key_id)
+            .execute(&mut *tx)
+            .await?;
+        }
 
-        sqlx::query(
-            r"
-            UPDATE api_key_methods
-            SET requests_today = 0
-            WHERE api_key_id = ?
-            ",
-        )
-        .bind(api_key_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
+        for (method, usage) in &usage.methods {
+            sqlx::query(
+                r"
+                UPDATE api_key_methods
+                SET requests_today = requests_today + ?
+                WHERE api_key_id = ? AND method_name = ?
+                ",
+            )
+            .bind(usage.quota_requests)
+            .bind(api_key_id)
+            .bind(method)
+            .execute(&mut *tx)
+            .await?;
 
-    async fn update_last_used(&self, api_key_id: i64) -> Result<(), AuthError> {
-        sqlx::query(
-            r"
-            UPDATE api_keys 
-            SET last_used_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            ",
-        )
-        .bind(api_key_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
+            sqlx::query(
+                r"
+                INSERT INTO api_key_usage (api_key_id, date, method_name, request_count,
+                                           total_latency_ms, error_count)
+                VALUES (?, date('now'), ?, ?, ?, ?)
+                ON CONFLICT (api_key_id, date, method_name) DO UPDATE SET
+                    request_count = request_count + excluded.request_count,
+                    total_latency_ms = total_latency_ms + excluded.total_latency_ms,
+                    error_count = error_count + excluded.error_count
+                ",
+            )
+            .bind(api_key_id)
+            .bind(method)
+            .bind(usage.finished_requests)
+            .bind(usage.latency_ms)
+            .bind(usage.errors)
+            .execute(&mut *tx)
+            .await?;
+        }
 
-    async fn record_usage(
-        &self,
-        api_key_id: i64,
-        method: &str,
-        _latency_ms: u64,
-        _success: bool,
-    ) -> Result<(), AuthError> {
-        self.increment_usage(api_key_id).await?;
-        self.increment_method_usage(api_key_id, method).await?;
+        tx.commit().await?;
         Ok(())
     }
 
@@ -413,14 +466,15 @@ impl ApiKeyRepository for SqliteRepository {
         .bind(key.expires_at.map(|dt| dt.naive_utc()))
         .bind(key.scope.as_str())
         .execute(&mut *tx)
-        .await?
+        .await
+        .map_err(|e| Self::name_taken_or(e, &key.name))?
         .last_insert_rowid();
 
         for method in methods {
             sqlx::query(
                 r"
-                INSERT INTO api_key_methods (api_key_id, method_name, max_requests_per_day)
-                VALUES (?, ?, 1000)
+                INSERT INTO api_key_methods (api_key_id, method_name)
+                VALUES (?, ?)
                 ",
             )
             .bind(key_id)
@@ -452,7 +506,7 @@ impl ApiKeyRepository for SqliteRepository {
     }
 
     async fn revoke(&self, name: &str) -> Result<(), AuthError> {
-        sqlx::query(
+        let result = sqlx::query(
             r"
             UPDATE api_keys
             SET is_active = 0
@@ -462,6 +516,10 @@ impl ApiKeyRepository for SqliteRepository {
         .bind(name)
         .execute(&self.pool)
         .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(AuthError::KeyNotFound(name.to_string()));
+        }
 
         tracing::info!(
             key_name = name,
@@ -476,7 +534,7 @@ impl ApiKeyRepository for SqliteRepository {
         max_tokens: u32,
         refill_rate: u32,
     ) -> Result<(), AuthError> {
-        sqlx::query(
+        let result = sqlx::query(
             r"
             UPDATE api_keys
             SET rate_limit_max_tokens = ?, rate_limit_refill_rate = ?
@@ -489,12 +547,31 @@ impl ApiKeyRepository for SqliteRepository {
         .execute(&self.pool)
         .await?;
 
+        if result.rows_affected() == 0 {
+            return Err(AuthError::KeyNotFound(name.to_string()));
+        }
+
         tracing::info!(
             key_name = name,
             max_tokens = max_tokens,
             refill_rate = refill_rate,
             "rate limits updated - cache remains valid as it contains immutable blockchain data"
         );
+        Ok(())
+    }
+
+    async fn update_daily_limit(&self, name: &str, limit: Option<i64>) -> Result<(), AuthError> {
+        let result = sqlx::query("UPDATE api_keys SET daily_request_limit = ? WHERE name = ?")
+            .bind(limit)
+            .bind(name)
+            .execute(&self.pool)
+            .await?;
+
+        if result.rows_affected() == 0 {
+            return Err(AuthError::KeyNotFound(name.to_string()));
+        }
+
+        tracing::info!(key_name = name, limit = ?limit, "daily limit updated");
         Ok(())
     }
 
@@ -541,7 +618,8 @@ impl ApiKeyRepository for SqliteRepository {
         .bind(name)
         .bind(id)
         .execute(&self.pool)
-        .await?;
+        .await
+        .map_err(|e| Self::name_taken_or(e, name))?;
 
         tracing::info!(key_id = id, new_name = name, "api key name updated");
         Ok(())
@@ -570,8 +648,8 @@ impl ApiKeyRepository for SqliteRepository {
             for method in method_list {
                 sqlx::query(
                     r"
-                    INSERT INTO api_key_methods (api_key_id, method_name, max_requests_per_day)
-                    VALUES (?, ?, 1000)
+                    INSERT INTO api_key_methods (api_key_id, method_name)
+                    VALUES (?, ?)
                     ",
                 )
                 .bind(id)
@@ -709,6 +787,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_update_daily_limit() {
+        let repo = create_test_repo().await;
+        let (key, _) = create_test_api_key("daily");
+        repo.create(key, vec![]).await.expect("key can be stored");
+
+        for limit in [Some(5), None] {
+            repo.update_daily_limit("daily", limit).await.expect("key exists");
+            assert_eq!(repo.list_all().await.expect("keys")[0].daily_request_limit, limit);
+        }
+        assert!(matches!(
+            repo.update_daily_limit("other", None).await,
+            Err(AuthError::KeyNotFound(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn test_create_api_key_duplicate_name_fails() {
         let repo = create_test_repo().await;
         let (api_key1, _plaintext1) = create_test_api_key("duplicate-name");
@@ -718,7 +812,10 @@ mod tests {
         assert!(result1.is_ok(), "First create should succeed");
 
         let result2 = repo.create(api_key2, vec![]).await;
-        assert!(result2.is_err(), "Duplicate name should fail");
+        assert!(
+            matches!(result2, Err(AuthError::KeyNameTaken(name)) if name == "duplicate-name"),
+            "Duplicate name should fail"
+        );
     }
 
     #[tokio::test]
@@ -897,158 +994,90 @@ mod tests {
         assert!(result.unwrap().is_empty(), "Should return empty for nonexistent key");
     }
 
-    #[tokio::test]
-    async fn test_increment_usage() {
-        let repo = create_test_repo().await;
-        let (api_key, plaintext) = create_test_api_key("usage-test");
-        repo.create(api_key, vec![]).await.expect("Create should succeed");
-
-        let found_key = repo
-            .find_and_verify_key(&plaintext)
-            .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
-
-        assert_eq!(found_key.daily_requests_used, 0, "Initial usage should be 0");
-
-        repo.increment_usage(found_key.id).await.expect("Increment should succeed");
-        repo.increment_usage(found_key.id).await.expect("Increment should succeed");
-        repo.increment_usage(found_key.id).await.expect("Increment should succeed");
-
-        let updated_key = repo
-            .find_and_verify_key(&plaintext)
-            .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
-
-        assert_eq!(updated_key.daily_requests_used, 3, "Usage should be 3");
-        assert!(updated_key.last_used_at.is_some(), "Last used should be set");
-    }
-
-    #[tokio::test]
-    async fn test_increment_method_usage() {
-        let repo = create_test_repo().await;
-        let (api_key, plaintext) = create_test_api_key("method-usage-test");
-        repo.create(api_key, vec!["eth_blockNumber".to_string()])
-            .await
-            .expect("Create should succeed");
-
-        let found_key = repo
-            .find_and_verify_key(&plaintext)
-            .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
-
-        let methods = repo.get_methods(found_key.id).await.expect("Get methods should succeed");
-        let method = methods.iter().find(|m| m.method_name == "eth_blockNumber").unwrap();
-        assert_eq!(method.requests_today, 0, "Initial requests should be 0");
-
-        repo.increment_method_usage(found_key.id, "eth_blockNumber")
-            .await
-            .expect("Increment should succeed");
-        repo.increment_method_usage(found_key.id, "eth_blockNumber")
-            .await
-            .expect("Increment should succeed");
-
-        let methods = repo.get_methods(found_key.id).await.expect("Get methods should succeed");
-        let method = methods.iter().find(|m| m.method_name == "eth_blockNumber").unwrap();
-        assert_eq!(method.requests_today, 2, "Requests should be 2");
-    }
-
-    #[tokio::test]
-    async fn test_reset_daily_quotas() {
-        let repo = create_test_repo().await;
-        let (api_key, plaintext) = create_test_api_key("quota-reset-test");
-        repo.create(api_key, vec!["eth_blockNumber".to_string()])
-            .await
-            .expect("Create should succeed");
-
-        let found_key = repo
-            .find_and_verify_key(&plaintext)
-            .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
-
-        repo.increment_usage(found_key.id).await.expect("Increment should succeed");
-        repo.increment_usage(found_key.id).await.expect("Increment should succeed");
-        repo.increment_method_usage(found_key.id, "eth_blockNumber")
-            .await
-            .expect("Increment should succeed");
-
-        let key_before = repo
-            .find_and_verify_key(&plaintext)
-            .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
-        assert_eq!(key_before.daily_requests_used, 2, "Usage should be 2 before reset");
-
-        repo.reset_daily_quotas(found_key.id).await.expect("Reset should succeed");
-
-        let key_after = repo
-            .find_and_verify_key(&plaintext)
-            .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
-        assert_eq!(key_after.daily_requests_used, 0, "Usage should be 0 after reset");
-
-        let methods = repo.get_methods(found_key.id).await.expect("Get methods should succeed");
-        let method = methods.iter().find(|m| m.method_name == "eth_blockNumber").unwrap();
-        assert_eq!(method.requests_today, 0, "Method requests should be 0 after reset");
-    }
-
-    #[tokio::test]
-    async fn test_update_last_used() {
-        let repo = create_test_repo().await;
-        let (api_key, plaintext) = create_test_api_key("last-used-test");
-        repo.create(api_key, vec![]).await.expect("Create should succeed");
-
-        let found_key = repo
-            .find_and_verify_key(&plaintext)
-            .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
-
-        assert!(found_key.last_used_at.is_none(), "Initial last_used_at should be None");
-
-        repo.update_last_used(found_key.id).await.expect("Update should succeed");
-
-        let updated_key = repo
-            .find_and_verify_key(&plaintext)
-            .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
-
-        assert!(updated_key.last_used_at.is_some(), "last_used_at should be set");
+    fn usage(method: &str, requests: i64, errors: i64) -> UsageUpdate {
+        let usage = MethodUsage {
+            quota_requests: requests,
+            finished_requests: requests,
+            errors,
+            latency_ms: requests * 12,
+        };
+        UsageUpdate { new_window_end: None, methods: HashMap::from([(method.to_string(), usage)]) }
     }
 
     #[tokio::test]
     async fn test_record_usage() {
         let repo = create_test_repo().await;
-        let (api_key, plaintext) = create_test_api_key("record-usage-test");
+        let (api_key, plaintext) = create_test_api_key("usage-key");
         repo.create(api_key, vec!["eth_getLogs".to_string()])
             .await
-            .expect("Create should succeed");
+            .expect("Should create key");
+        let id = repo.find_and_verify_key(&plaintext).await.unwrap().unwrap().id;
 
-        let found_key = repo
-            .find_and_verify_key(&plaintext)
+        repo.record_usage(id, &usage("eth_getLogs", 2, 1)).await.expect("Should record");
+        repo.record_usage(id, &usage("eth_getLogs", 3, 0)).await.expect("Should record");
+
+        let key = repo.find_and_verify_key(&plaintext).await.unwrap().unwrap();
+        assert_eq!(key.daily_requests_used, 5);
+        assert!(key.last_used_at.is_some());
+        let methods = repo.get_methods(id).await.unwrap();
+        assert_eq!(methods[0].requests_today, 5);
+        assert_eq!(methods[0].max_requests_per_day, None, "there is no hidden limit");
+
+        let stats = repo.get_usage_stats(id, 1).await.unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].method_name, "eth_getLogs");
+        assert_eq!(
+            (stats[0].request_count, stats[0].total_latency_ms, stats[0].error_count),
+            (5, 60, 1)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_record_usage_starts_new_window() {
+        let repo = create_test_repo().await;
+        let (api_key, plaintext) = create_test_api_key("window-key");
+        repo.create(api_key, vec!["eth_getLogs".to_string()])
             .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
+            .expect("Should create key");
+        let id = repo.find_and_verify_key(&plaintext).await.unwrap().unwrap().id;
+        repo.record_usage(id, &usage("eth_getLogs", 7, 0)).await.expect("Should record");
 
-        repo.record_usage(found_key.id, "eth_getLogs", 50, true)
+        let window_end = Utc::now() + Duration::hours(24);
+        let update = UsageUpdate { new_window_end: Some(window_end), ..usage("eth_getLogs", 1, 0) };
+        repo.record_usage(id, &update).await.expect("Should record");
+
+        let key = repo.find_and_verify_key(&plaintext).await.unwrap().unwrap();
+        assert_eq!(key.daily_requests_used, 1);
+        assert_eq!(key.quota_reset_at, window_end);
+        assert_eq!(repo.get_methods(id).await.unwrap()[0].requests_today, 1);
+        assert_eq!(repo.get_usage_stats(id, 1).await.unwrap()[0].request_count, 8);
+    }
+
+    #[tokio::test]
+    async fn test_hidden_method_limit_is_removed_once() {
+        let dir = tempfile::tempdir().expect("Should create directory");
+        let url = format!("sqlite://{}/auth.db", dir.path().display());
+        let set_limit = "UPDATE api_key_methods SET max_requests_per_day = 1000";
+        let (api_key, plaintext) = create_test_api_key("old-key");
+
+        let repo = SqliteRepository::new(&url).await.expect("Should create database");
+        repo.create(api_key, vec!["eth_getLogs".to_string()])
             .await
-            .expect("Record usage should succeed");
+            .expect("Should create key");
+        let id = repo.find_and_verify_key(&plaintext).await.unwrap().unwrap().id;
+        for sql in [set_limit, "PRAGMA user_version = 0"] {
+            sqlx::raw_sql(sql).execute(&repo.pool).await.unwrap();
+        }
+        repo.pool.close().await;
 
-        let updated_key = repo
-            .find_and_verify_key(&plaintext)
-            .await
-            .expect("Find should succeed")
-            .expect("Key should exist");
-        assert_eq!(updated_key.daily_requests_used, 1, "API key usage should be 1");
+        let repo = SqliteRepository::new(&url).await.expect("Should open old database");
+        assert_eq!(repo.get_methods(id).await.unwrap()[0].max_requests_per_day, None);
 
-        let methods = repo.get_methods(found_key.id).await.expect("Get methods should succeed");
-        let method = methods.iter().find(|m| m.method_name == "eth_getLogs").unwrap();
-        assert_eq!(method.requests_today, 1, "Method requests should be 1");
+        // A limit that was set on purpose later stays
+        sqlx::raw_sql(set_limit).execute(&repo.pool).await.unwrap();
+        repo.pool.close().await;
+        let repo = SqliteRepository::new(&url).await.expect("Should open database");
+        assert_eq!(repo.get_methods(id).await.unwrap()[0].max_requests_per_day, Some(1000));
     }
 
     #[tokio::test]
@@ -1146,7 +1175,7 @@ mod tests {
         let repo = create_test_repo().await;
 
         let result = repo.revoke("nonexistent-key").await;
-        assert!(result.is_ok(), "Revoke nonexistent key should succeed");
+        assert!(matches!(result, Err(AuthError::KeyNotFound(name)) if name == "nonexistent-key"));
     }
 
     #[tokio::test]
@@ -1181,7 +1210,7 @@ mod tests {
         let repo = create_test_repo().await;
 
         let result = repo.update_rate_limits("nonexistent-key", 500, 50).await;
-        assert!(result.is_ok(), "Update nonexistent key should succeed");
+        assert!(matches!(result, Err(AuthError::KeyNotFound(name)) if name == "nonexistent-key"));
     }
 
     #[tokio::test]
@@ -1202,7 +1231,9 @@ mod tests {
         let mut handles = vec![];
         for _ in 0..10 {
             let repo_clone = std::sync::Arc::clone(&repo);
-            handles.push(tokio::spawn(async move { repo_clone.increment_usage(key_id).await }));
+            handles.push(tokio::spawn(async move {
+                repo_clone.record_usage(key_id, &usage("eth_blockNumber", 1, 0)).await
+            }));
         }
 
         for handle in handles {
@@ -1315,6 +1346,6 @@ mod tests {
         let methods = repo.get_methods(found_key.id).await.expect("Get methods should succeed");
         let method = methods.iter().find(|m| m.method_name == "eth_blockNumber").unwrap();
 
-        assert_eq!(method.max_requests_per_day, Some(1000));
+        assert_eq!(method.max_requests_per_day, None);
     }
 }

@@ -1,4 +1,4 @@
-use crate::auth::AuthError;
+use crate::{auth::AuthError, types::is_method_allowed};
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2, Params,
@@ -298,13 +298,36 @@ impl ApiKey {
         Utc::now() > self.quota_reset_at
     }
 
+    /// Requests counted in the current daily quota window. The stored counter stays unchanged until
+    /// the first request of a new window.
     #[must_use]
-    pub fn is_within_quota(&self) -> bool {
-        if let Some(limit) = self.daily_request_limit {
-            self.daily_requests_used < limit
+    pub fn requests_in_window(&self) -> i64 {
+        if self.needs_quota_reset() {
+            0
         } else {
-            true
+            self.daily_requests_used
         }
+    }
+
+    /// Prepares a list of methods for a key: trims the names and removes duplicates.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::UnsupportedMethod`] for a name that Prism does not support. With a
+    /// misspelled name, the key would not work as intended.
+    pub fn normalize_methods<S: AsRef<str>>(
+        methods: impl IntoIterator<Item = S>,
+    ) -> Result<Vec<String>, AuthError> {
+        let mut normalized: Vec<String> = Vec::new();
+        for method in methods {
+            let method = method.as_ref().trim();
+            if !is_method_allowed(method) {
+                return Err(AuthError::UnsupportedMethod(method.to_string()));
+            }
+            if !normalized.iter().any(|m| m == method) {
+                normalized.push(method.to_string());
+            }
+        }
+        Ok(normalized)
     }
 }
 
@@ -476,52 +499,6 @@ mod tests {
             !key_no_reset.needs_quota_reset(),
             "Key with future reset time should not need reset"
         );
-    }
-
-    #[test]
-    fn test_is_within_quota() {
-        let now = Utc::now();
-
-        let key_no_limit = ApiKey {
-            id: 1,
-            key_hash: "hash".to_string(),
-            blind_index: "blind".to_string(),
-            name: "test".to_string(),
-            description: None,
-            rate_limit_max_tokens: 100,
-            rate_limit_refill_rate: 10,
-            daily_request_limit: None,
-            daily_requests_used: 1_000_000,
-            quota_reset_at: now + Duration::hours(24),
-            created_at: now,
-            updated_at: now,
-            last_used_at: None,
-            is_active: true,
-            expires_at: None,
-            scope: ApiKeyScope::default(),
-        };
-        assert!(key_no_limit.is_within_quota(), "Key without limit should always be within quota");
-
-        let key_under_quota = ApiKey {
-            daily_request_limit: Some(1000),
-            daily_requests_used: 500,
-            ..key_no_limit.clone()
-        };
-        assert!(key_under_quota.is_within_quota(), "Key under limit should be within quota");
-
-        let key_at_limit = ApiKey {
-            daily_request_limit: Some(1000),
-            daily_requests_used: 1000,
-            ..key_no_limit.clone()
-        };
-        assert!(!key_at_limit.is_within_quota(), "Key at limit should not be within quota");
-
-        let key_over_quota = ApiKey {
-            daily_request_limit: Some(1000),
-            daily_requests_used: 1500,
-            ..key_no_limit.clone()
-        };
-        assert!(!key_over_quota.is_within_quota(), "Key over limit should not be within quota");
     }
 
     #[test]

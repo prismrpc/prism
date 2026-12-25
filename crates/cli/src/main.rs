@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 use prism_core::auth::repository::SqliteRepository;
+use std::process::ExitCode;
 
 mod commands;
 use commands::{
@@ -81,9 +82,17 @@ enum Commands {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let cli = Cli::parse();
+async fn main() -> ExitCode {
+    match run(Cli::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("[ERROR] {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
 
+async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Auth(auth_command) => {
             let database_url = cli

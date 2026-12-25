@@ -73,8 +73,8 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Type**: String (optional)
 - **Default**: `None` (no authentication)
 - **Required**: No
-- **Description**: Authentication token required for all Admin API requests. When set, clients must include the `X-Admin-Token: <token>` header with every request. When not set, the Admin API accepts all requests without authentication.
-- **Security Warning**: If not set in production, a warning is logged at startup. Always set this in production environments.
+- **Description**: Authentication token required for all Admin API requests. When set, clients must include the `X-Admin-Token: <token>` header with every request. If API key authentication is enabled (`auth.enabled`), an API key with the scope `admin` or `full` in the `X-API-Key` header is accepted as well. The Admin API accepts all requests only when no token is set and API key authentication is disabled.
+- **Security Warning**: If neither is set in production, a warning is logged at startup. Always set this in production environments.
 - **Validation**:
   - Must not be empty or whitespace-only
   - Should be at least 16 characters (warning logged if shorter)
@@ -139,6 +139,8 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 All configuration settings can be overridden using environment variables with the `PRISM_` prefix. Use double underscores (`__`) as separators for nested fields.
 
 ### Admin API Environment Variables
+
+The name can start with `PRISM_` or `PRISM__`. If both are set, `PRISM__` wins.
 
 | Environment Variable | Config Field | Type | Example |
 |---------------------|--------------|------|---------|

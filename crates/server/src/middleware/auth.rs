@@ -5,19 +5,26 @@ use axum::{
     middleware::Next,
     response::Response,
 };
-use prism_core::middleware::ApiKeyAuth;
+use prism_core::{
+    auth::AuthError,
+    middleware::{ApiKeyAuth, KeySession},
+};
 use std::sync::Arc;
+use subtle::ConstantTimeEq;
 use url::form_urlencoded;
 
 /// Axum middleware function that validates API keys from request headers or query parameters.
 ///
 /// Extracts the API key from either the `X-API-Key` header or the `api_key` query parameter
 /// (header takes precedence), then validates it against the authentication system. On success,
-/// inserts the `AuthenticatedKey` into request extensions for downstream handlers.
+/// inserts a [`KeySession`] into request extensions, which the RPC handler uses to check the limits
+/// of the key for every request.
 ///
 /// # Errors
 ///
-/// Returns `StatusCode::UNAUTHORIZED` if the API key is missing or authentication fails.
+/// Returns `StatusCode::UNAUTHORIZED` if the API key is missing or invalid,
+/// `StatusCode::FORBIDDEN` if it is only for the admin API, and `StatusCode::SERVICE_UNAVAILABLE`
+/// if it could not be checked.
 pub async fn api_key_middleware(
     State(auth): State<Arc<ApiKeyAuth>>,
     mut request: Request<Body>,
@@ -39,14 +46,31 @@ pub async fn api_key_middleware(
         .or(api_key_from_query.as_deref())
         .ok_or(StatusCode::UNAUTHORIZED)?;
 
-    let auth_key = auth.authenticate(api_key).await.map_err(|e| {
-        tracing::warn!(error = %e, "authentication failed");
-        StatusCode::UNAUTHORIZED
-    })?;
+    let key = auth.authenticate(api_key).await.map_err(|e| rejection_status(&e))?;
 
-    request.extensions_mut().insert(auth_key);
+    if !key.scope.allows_rpc() {
+        tracing::warn!(key_name = %key.name, scope = %key.scope, "API key is not for RPC requests");
+        return Err(StatusCode::FORBIDDEN);
+    }
+
+    request.extensions_mut().insert(KeySession::new(auth, key));
 
     Ok(next.run(request).await)
+}
+
+/// Status for a request whose API key could not be accepted. A client must not take a problem of
+/// the server for an invalid key.
+fn rejection_status(error: &AuthError) -> StatusCode {
+    match error {
+        AuthError::DatabaseError(_) | AuthError::ConfigError(_) => {
+            tracing::error!(error = %error, "cannot check API key");
+            StatusCode::SERVICE_UNAVAILABLE
+        }
+        _ => {
+            tracing::warn!(error = %error, "authentication failed");
+            StatusCode::UNAUTHORIZED
+        }
+    }
 }
 
 /// State for admin API authentication middleware.
@@ -54,64 +78,58 @@ pub async fn api_key_middleware(
 pub struct AdminAuthState {
     /// API key authentication system (if enabled).
     pub api_key_auth: Option<Arc<ApiKeyAuth>>,
+    /// Value required in the `X-Admin-Token` header (if configured).
+    pub admin_token: Option<Arc<str>>,
 }
 
 impl AdminAuthState {
     /// Creates a new admin auth state.
     #[must_use]
-    pub fn new(api_key_auth: Option<Arc<ApiKeyAuth>>) -> Self {
-        Self { api_key_auth }
+    pub fn new(api_key_auth: Option<Arc<ApiKeyAuth>>, admin_token: Option<&str>) -> Self {
+        Self { api_key_auth, admin_token: admin_token.map(Arc::from) }
     }
 }
 
-/// Admin API authentication middleware with scope-based authorization.
+/// Admin API authentication middleware.
 ///
-/// Uses `X-API-Key` header for authentication via the unified auth system.
-/// Requires the API key to have `admin` or `full` scope.
+/// Accepts a request with either
+/// - the configured `admin_token` in the `X-Admin-Token` header, or
+/// - an API key with `admin` or `full` scope in the `X-API-Key` header, if API keys are enabled.
 ///
-/// # Authentication Flow
-///
-/// 1. Extract API key from `X-API-Key` header
-/// 2. Authenticate via `ApiKeyAuth`
-/// 3. Verify the key has `admin` or `full` scope
-/// 4. Insert `AuthenticatedKey` into request extensions
-///
-/// If no API key auth is configured, all requests are allowed (dev mode).
+/// If neither an admin token nor API keys are configured, all requests are allowed (dev mode).
 ///
 /// # Errors
 ///
-/// Returns `StatusCode::UNAUTHORIZED` if:
-/// - API key is missing or invalid
-/// - Authentication fails
-///
-/// Returns `StatusCode::FORBIDDEN` if:
-/// - API key scope doesn't include `admin` access
+/// Returns `StatusCode::UNAUTHORIZED` if the token or key is missing or invalid,
+/// `StatusCode::FORBIDDEN` if the scope of the key does not include `admin` access, and
+/// `StatusCode::SERVICE_UNAVAILABLE` if the key could not be checked.
 pub async fn admin_auth_middleware(
     State(state): State<AdminAuthState>,
     mut request: Request<Body>,
     next: Next,
 ) -> Result<Response, StatusCode> {
-    // If API key auth is not configured, allow all requests (dev mode)
-    let Some(auth) = &state.api_key_auth else {
+    if state.api_key_auth.is_none() && state.admin_token.is_none() {
         return Ok(next.run(request).await);
+    }
+
+    if let Some(expected) = &state.admin_token {
+        if let Some(token) = request.headers().get("X-Admin-Token") {
+            // Constant time, so that the response time does not tell how much of a guess is right
+            if bool::from(token.as_bytes().ct_eq(expected.as_bytes())) {
+                return Ok(next.run(request).await);
+            }
+            tracing::warn!("wrong X-Admin-Token for admin API");
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+
+    let api_key = request.headers().get("X-API-Key").and_then(|v| v.to_str().ok());
+    let (Some(auth), Some(api_key)) = (&state.api_key_auth, api_key) else {
+        tracing::warn!("admin API request without valid credentials");
+        return Err(StatusCode::UNAUTHORIZED);
     };
 
-    // Extract API key from header
-    let api_key =
-        request
-            .headers()
-            .get("X-API-Key")
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                tracing::warn!("missing X-API-Key header for admin API");
-                StatusCode::UNAUTHORIZED
-            })?;
-
-    // Authenticate the API key
-    let auth_key = auth.authenticate(api_key).await.map_err(|e| {
-        tracing::warn!(error = %e, "admin API authentication failed");
-        StatusCode::UNAUTHORIZED
-    })?;
+    let auth_key = auth.authenticate(api_key).await.map_err(|e| rejection_status(&e))?;
 
     // Check that the key has admin scope
     if !auth_key.scope.allows_admin() {
@@ -141,8 +159,8 @@ mod tests {
     };
     use prism_core::auth::{
         api_key::{ApiKey, MethodPermission},
-        repository::{ApiKeyRepository, UsageStats},
-        ApiKeyScope, AuthError, AuthenticatedKey,
+        repository::{ApiKeyRepository, UsageStats, UsageUpdate},
+        ApiKeyScope, AuthError,
     };
     use std::sync::Arc;
     use tower::ServiceExt;
@@ -166,6 +184,9 @@ mod tests {
             &self,
             plaintext_key: &str,
         ) -> Result<Option<ApiKey>, AuthError> {
+            if plaintext_key == "database_down" {
+                return Err(AuthError::DatabaseError("no connection".to_string()));
+            }
             if ApiKey::verify_key(plaintext_key, &self.valid_key_hash) {
                 Ok(Some(ApiKey {
                     id: 1,
@@ -250,32 +271,10 @@ mod tests {
             Ok(vec![])
         }
 
-        async fn increment_usage(&self, _api_key_id: i64) -> Result<(), AuthError> {
-            Ok(())
-        }
-
-        async fn increment_method_usage(
-            &self,
-            _api_key_id: i64,
-            _method: &str,
-        ) -> Result<(), AuthError> {
-            Ok(())
-        }
-
-        async fn reset_daily_quotas(&self, _api_key_id: i64) -> Result<(), AuthError> {
-            Ok(())
-        }
-
-        async fn update_last_used(&self, _api_key_id: i64) -> Result<(), AuthError> {
-            Ok(())
-        }
-
         async fn record_usage(
             &self,
             _api_key_id: i64,
-            _method: &str,
-            _latency_ms: u64,
-            _success: bool,
+            _usage: &UsageUpdate,
         ) -> Result<(), AuthError> {
             Ok(())
         }
@@ -309,6 +308,14 @@ mod tests {
             Ok(vec![])
         }
 
+        async fn update_daily_limit(
+            &self,
+            _name: &str,
+            _limit: Option<i64>,
+        ) -> Result<(), AuthError> {
+            Ok(())
+        }
+
         async fn update_name(&self, _id: i64, _name: &str) -> Result<(), AuthError> {
             Ok(())
         }
@@ -323,9 +330,9 @@ mod tests {
     }
 
     async fn test_handler(
-        axum::extract::Extension(auth_key): axum::extract::Extension<AuthenticatedKey>,
+        axum::extract::Extension(session): axum::extract::Extension<KeySession>,
     ) -> String {
-        format!("authenticated: {}", auth_key.name)
+        format!("authenticated: {}", session.key().name)
     }
 
     fn create_test_auth() -> Arc<ApiKeyAuth> {
@@ -414,6 +421,31 @@ mod tests {
 
         let response = app.oneshot(request).await.unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn test_database_problem_is_not_reported_as_invalid_key() {
+        let auth = create_test_auth();
+        let rpc = Router::new()
+            .route("/test", get(test_handler))
+            .layer(middleware::from_fn_with_state(auth.clone(), api_key_middleware));
+        let admin =
+            Router::new()
+                .route("/test", get(|| async {}))
+                .layer(middleware::from_fn_with_state(
+                    AdminAuthState::new(Some(auth), None),
+                    admin_auth_middleware,
+                ));
+
+        for app in [rpc, admin] {
+            let request = Request::builder()
+                .uri("/test")
+                .header("X-API-Key", "database_down")
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
     }
 
     #[tokio::test]
