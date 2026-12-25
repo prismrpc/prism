@@ -82,7 +82,8 @@ reorg_detection_threshold = 3
 interval_seconds = 60
 
 
-# API keys. The server only starts with this enabled if the database exists.
+# API keys. Prism creates the database on the first start with this enabled. Add a key with
+# `prism-cli auth create --name <name>`, every request needs one then.
 [auth]
 enabled = false
 database_url = "sqlite://db/auth.db"
