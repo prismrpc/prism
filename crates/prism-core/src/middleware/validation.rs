@@ -75,8 +75,11 @@ impl JsonRpcRequest {
                 let from_block = Self::parse_block_number(from)?;
                 let to_block = Self::parse_block_number(to)?;
 
-                if to_block - from_block > MAX_BLOCK_RANGE {
-                    return Err(ValidationError::BlockRangeTooLarge(to_block - from_block));
+                let range = to_block
+                    .checked_sub(from_block)
+                    .ok_or(ValidationError::InvalidBlockRange { from_block, to_block })?;
+                if range > MAX_BLOCK_RANGE {
+                    return Err(ValidationError::BlockRangeTooLarge(range));
                 }
             }
 
@@ -154,6 +157,10 @@ pub enum ValidationError {
     /// Block parameter is not a valid block tag or hex number.
     #[error("Invalid block parameter: {0}")]
     InvalidBlockParameter(String),
+
+    /// The range starts after it ends.
+    #[error("Invalid block range: fromBlock {from_block} is after toBlock {to_block}")]
+    InvalidBlockRange { from_block: u64, to_block: u64 },
 
     /// Block range exceeds the maximum allowed range of 10,000 blocks.
     #[error("Block range too large: {0} blocks")]
@@ -330,5 +337,17 @@ mod tests {
             let request = test_req("eth_getBlockByNumber", Some(serde_json::json!([hex, false])));
             assert!(request.validate().is_ok(), "Hex {hex} should be valid");
         }
+    }
+
+    #[test]
+    fn test_reversed_block_range_is_rejected() {
+        let request = test_req(
+            "eth_getLogs",
+            Some(serde_json::json!([{"fromBlock": "0x6e", "toBlock": "0x64"}])),
+        );
+        assert!(matches!(
+            request.validate(),
+            Err(ValidationError::InvalidBlockRange { from_block: 110, to_block: 100 })
+        ));
     }
 }

@@ -8,7 +8,7 @@ use crate::{
     utils::{block_param::BlockTag, BlockParameter},
 };
 
-use super::super::errors::ProxyError;
+use super::super::{errors::ProxyError, utils::parse_hash};
 
 /// Handler for block-related RPC methods.
 ///
@@ -104,15 +104,7 @@ impl BlocksHandler {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ProxyError::InvalidRequest("Invalid block hash parameter".into()))?;
 
-        let block_hash_bytes = hex::decode(&block_hash[2..])
-            .map_err(|_| ProxyError::InvalidRequest("Invalid hex block hash".into()))?;
-
-        if block_hash_bytes.len() != 32 {
-            return Err(ProxyError::InvalidRequest("Invalid block hash length".into()));
-        }
-
-        let block_hash_array: [u8; 32] = <[u8; 32]>::try_from(block_hash_bytes)
-            .map_err(|_| ProxyError::InvalidRequest("Invalid block hash length".into()))?;
+        let block_hash_array = parse_hash(block_hash)?;
 
         if let Some((header, body)) = self.ctx.cache_manager.get_block_by_hash(&block_hash_array) {
             debug!(block_hash = block_hash, "block cache hit");

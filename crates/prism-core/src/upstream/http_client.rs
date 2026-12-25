@@ -225,7 +225,9 @@ impl HttpClient {
                     let status = response.status().as_u16();
                     let raw_text = response.text().await.unwrap_or_default();
                     let sanitized_text = if raw_text.len() > 256 {
-                        format!("{}... (truncated)", &raw_text[..256])
+                        let end =
+                            (0..=256).rev().find(|&i| raw_text.is_char_boundary(i)).unwrap_or(0);
+                        format!("{}... (truncated)", &raw_text[..end])
                     } else {
                         raw_text
                     };
@@ -611,5 +613,22 @@ mod tests {
             initial_permits,
             "All permits should be released in mixed success/failure scenario"
         );
+    }
+
+    #[tokio::test]
+    async fn test_long_error_body_is_cut_between_characters() {
+        let mut server = mockito::Server::new_async().await;
+        let body = format!("{}\u{20ac}{}", "a".repeat(255), "x".repeat(50));
+        server.mock("POST", "/").with_status(400).with_body(body).create_async().await;
+
+        let client = HttpClient::new().expect("valid test client");
+        let result = client
+            .send_request(&server.url(), bytes::Bytes::from("{}"), Duration::from_secs(5))
+            .await;
+
+        let Err(UpstreamError::HttpError(400, text)) = result else {
+            panic!("expected an HTTP 400 error, got {result:?}");
+        };
+        assert_eq!(text, format!("{}... (truncated)", "a".repeat(255)));
     }
 }

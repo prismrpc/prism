@@ -284,34 +284,21 @@ impl LogCache {
         effective_to_block: u64,
         covered_blocks: &HashSet<u64>,
     ) -> Vec<(u64, u64)> {
-        let mut missing_ranges = Vec::with_capacity(10);
-        let mut current = filter.from_block;
+        let mut missing_ranges: Vec<(u64, u64)> = Vec::with_capacity(10);
+        let mut extends_last = false;
 
-        while current <= filter.to_block {
-            let is_covered = current <= effective_to_block && covered_blocks.contains(&current);
-            if is_covered {
-                current += 1;
+        // An inclusive range also ends at `u64::MAX`, where a counter would wrap around.
+        for block in filter.from_block..=filter.to_block {
+            if block <= effective_to_block && covered_blocks.contains(&block) {
+                extends_last = false;
                 continue;
             }
 
-            let start = current;
-            while current <= filter.to_block {
-                let within_safe = current <= effective_to_block;
-                let covered = within_safe && covered_blocks.contains(&current);
-                if covered {
-                    break;
-                }
-                current += 1;
+            match missing_ranges.last_mut() {
+                Some((_, end)) if extends_last => *end = block,
+                _ => missing_ranges.push((block, block)),
             }
-            // Clamp end to filter.to_block to prevent overshooting the query range
-            // Use saturating_sub to handle the edge case where start == current (shouldn't happen
-            // but defensive)
-            let end = current.saturating_sub(1).min(filter.to_block);
-            debug_assert!(
-                start <= end,
-                "Missing range invariant violated: start={start} > end={end}"
-            );
-            missing_ranges.push((start, end));
+            extends_last = true;
         }
 
         missing_ranges
