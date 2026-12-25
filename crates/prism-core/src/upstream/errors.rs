@@ -7,6 +7,7 @@ use thiserror::Error;
 /// - Provider errors trigger circuit breakers and retries
 /// - Rate limits trigger backoff without penalties
 /// - Execution errors are forwarded to clients without upstream penalties
+/// - Request errors are forwarded to clients without upstream penalties
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RpcErrorCategory {
     /// Client errors: invalid request, method not found, invalid params.
@@ -22,7 +23,51 @@ pub enum RpcErrorCategory {
     ParseError,
     /// Execution errors (reverts, out of gas, etc.) - client's transaction issue.
     ExecutionError,
+    /// Errors that depend on what was requested: a block or state the upstream does not have, a
+    /// range or result that is too large, and server errors that Prism does not recognize.
+    /// Clients can cause them at will, so they must not penalize the upstream.
+    RequestError,
 }
+
+/// Parts of messages of transactions and calls that failed in the EVM or were rejected.
+const EXECUTION_MESSAGES: &[&str] =
+    &["revert", "out of gas", "gas too low", "insufficient funds", "nonce too low"];
+
+/// Parts of messages about data that the upstream does not have, and about its limits for a
+/// single request.
+const REQUEST_MESSAGES: &[&str] = &[
+    "missing trie node",
+    "header not found",
+    "block not found",
+    "unknown block",
+    "not available",
+    "historical state",
+    "pruned",
+    "block range",
+    "range is too",
+    "range too",
+    "more than",
+    "too many results",
+    "too many logs",
+    "too large",
+    "response size",
+    "execution aborted",
+];
+
+/// Parts of messages of upstreams that limit the number of requests.
+const RATE_LIMIT_MESSAGES: &[&str] =
+    &["rate limit", "too many requests", "request count exceeded", "compute units per second"];
+
+/// Parts of messages about a failure of the upstream itself.
+const PROVIDER_MESSAGES: &[&str] = &[
+    "internal error",
+    "server error",
+    "unavailable",
+    "overloaded",
+    "bad gateway",
+    "gateway timeout",
+    "no backend",
+];
 
 impl RpcErrorCategory {
     /// Classifies a JSON-RPC error code into a category.
@@ -52,31 +97,44 @@ impl RpcErrorCategory {
 
     /// Classifies a JSON-RPC error code and message into a category.
     ///
-    /// This variant inspects the error message for execution-related errors in the
-    /// -32000 range, providing more accurate classification.
+    /// Providers use the server error range (-32000 to -32099) and codes of their own for very
+    /// different errors, so the message decides. Errors that are not recognized count as
+    /// [`Self::RequestError`]: many of them can be caused by a client on purpose, which must not
+    /// take an upstream out of rotation. An upstream that only returns errors is still noticed by
+    /// its health checks.
     #[must_use]
     pub fn from_code_and_message(code: i32, message: &str) -> Self {
+        Self::recognize(code, message).unwrap_or(Self::RequestError)
+    }
+
+    /// Classifies an error, or returns `None` if neither code nor message are known.
+    pub(super) fn recognize(code: i32, message: &str) -> Option<Self> {
         match code {
-            -32700 => Self::ParseError,
-            -32602..=-32600 => Self::ClientError,
-            -32603 => Self::ProviderError,
-            -32005 => Self::RateLimit,
-            // Server error range: check message for execution reverts
-            -32099..=-32000 => {
-                let message_lower = message.to_lowercase();
-                if message_lower.contains("execution reverted") ||
-                    message_lower.contains("out of gas") ||
-                    message_lower.contains("revert") ||
-                    message_lower.contains("insufficient funds") ||
-                    message_lower.contains("nonce too low") ||
-                    message_lower.contains("gas too low")
-                {
-                    Self::ExecutionError
-                } else {
-                    Self::ProviderError
-                }
-            }
-            _ => Self::ProviderError, // Unknown errors treated as provider errors
+            -32700 => return Some(Self::ParseError),
+            -32602..=-32600 => return Some(Self::ClientError),
+            // Geth uses code 3 for reverts that contain data
+            3 => return Some(Self::ExecutionError),
+            429 => return Some(Self::RateLimit),
+            _ => {}
+        }
+
+        let message = message.to_lowercase();
+        let contains = |parts: &[&str]| parts.iter().any(|part| message.contains(part));
+
+        // The order matters: the reason of a revert is chosen by the contract, and some
+        // providers use the code for rate limits (-32005) also for results that are too large
+        if contains(EXECUTION_MESSAGES) {
+            Some(Self::ExecutionError)
+        } else if contains(RATE_LIMIT_MESSAGES) {
+            Some(Self::RateLimit)
+        } else if contains(REQUEST_MESSAGES) {
+            Some(Self::RequestError)
+        } else if code == -32005 {
+            Some(Self::RateLimit)
+        } else if code == -32603 || contains(PROVIDER_MESSAGES) {
+            Some(Self::ProviderError)
+        } else {
+            None
         }
     }
 
@@ -114,6 +172,7 @@ impl RpcErrorCategory {
             Self::RateLimit => "rate_limit",
             Self::ParseError => "parse_error",
             Self::ExecutionError => "execution_error",
+            Self::RequestError => "request_error",
         }
     }
 }
@@ -237,19 +296,47 @@ impl UpstreamError {
         }
     }
 
-    /// Returns `true` if this error should penalize the upstream's health score.
+    /// Returns `true` if the upstream refused the request because of a rate limit.
+    #[must_use]
+    pub fn is_rate_limit(&self) -> bool {
+        matches!(self, Self::HttpError(429, _)) ||
+            self.rpc_category() == Some(RpcErrorCategory::RateLimit)
+    }
+
+    /// Returns `true` if the upstream, or a gateway in front of it, took too long to answer.
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout | Self::HttpError(408 | 504 | 524, _))
+    }
+
+    /// Returns `true` if another upstream can probably answer the request.
+    ///
+    /// This is the case if the upstream failed, limits the requests or is blocked by its circuit
+    /// breaker. Errors caused by the request itself are the same everywhere, and
+    /// [`Self::ConcurrencyLimit`] is a limit of Prism that all upstreams share.
+    #[must_use]
+    pub fn should_try_next_upstream(&self) -> bool {
+        self.should_penalize_upstream() ||
+            self.is_rate_limit() ||
+            matches!(self, Self::CircuitBreakerOpen)
+    }
+
+    /// Returns `true` if this error is the upstream's fault. Such errors lower its score and
+    /// count towards opening its circuit breaker.
     ///
     /// Errors that indicate upstream issues (not client issues) should penalize:
     /// - Timeouts (upstream is slow or unresponsive)
     /// - Network/connection errors (upstream unreachable)
-    /// - HTTP 5xx server errors (upstream has issues)
+    /// - HTTP errors, also 401, 403 and 404 (wrong API key or URL)
     /// - Invalid responses (upstream returning malformed data)
     /// - RPC provider errors and parse errors (upstream issues)
     ///
     /// Errors that should NOT penalize:
-    /// - Client errors (bad request from client)
+    /// - Client errors (bad request from client, also HTTP 400, 413 and 422)
     /// - Execution errors (transaction issues from client)
+    /// - Request errors (block, state or range that the upstream cannot serve)
     /// - Rate limits (expected behavior, not an error)
+    /// - Prism's own concurrency limit
     #[must_use]
     pub fn should_penalize_upstream(&self) -> bool {
         match self {
@@ -258,8 +345,8 @@ impl UpstreamError {
             Self::ConnectionFailed(_) |
             Self::InvalidResponse(_) => true,
             Self::HttpError(status, _) => {
-                // Only 5xx server errors should penalize
-                (500..=599).contains(status)
+                // These depend on the request or on the number of requests
+                !matches!(status, 400 | 413 | 422 | 429)
             }
             // Check RPC error category
             Self::RpcError(_, _) => {
@@ -371,6 +458,67 @@ mod tests {
     }
 
     #[test]
+    fn test_rpc_error_category_from_code_and_message_request_errors() {
+        for (code, message) in [
+            (-32000, "header not found"),
+            (-32000, "Missing trie node 0f1c"),
+            (-32000, "Block range is too large"),
+            (-32005, "query returned more than 10000 results"),
+            (-32603, "state is not available"),
+            // Not recognized
+            (-32000, "invalid opcode: INVALID"),
+            (-32000, "invalid jump destination"),
+            (1234, "something else"),
+        ] {
+            let category = RpcErrorCategory::from_code_and_message(code, message);
+            assert_eq!(category, RpcErrorCategory::RequestError, "{code} {message}");
+            assert!(!category.should_penalize_upstream());
+            assert!(!category.should_trigger_circuit_breaker());
+            assert!(!UpstreamError::RpcError(code, message.into()).should_try_next_upstream());
+        }
+
+        // The contract chooses the reason of a revert
+        for (code, message) in [
+            (3, "execution reverted"),
+            (-32000, "execution reverted: rate limit"),
+            (-32603, "execution reverted: internal error"),
+        ] {
+            assert_eq!(
+                RpcErrorCategory::from_code_and_message(code, message),
+                RpcErrorCategory::ExecutionError
+            );
+        }
+    }
+
+    #[test]
+    fn test_should_try_next_upstream() {
+        for error in [
+            UpstreamError::Timeout,
+            UpstreamError::ConnectionFailed("test".into()),
+            UpstreamError::InvalidResponse("bad".into()),
+            UpstreamError::CircuitBreakerOpen,
+            UpstreamError::HttpError(503, String::new()),
+            UpstreamError::HttpError(429, String::new()),
+            UpstreamError::HttpError(401, String::new()),
+            UpstreamError::RpcError(-32603, "Internal error".into()),
+            UpstreamError::RpcError(-32005, "limit exceeded".into()),
+            UpstreamError::RpcError(-32016, "over rate limit".into()),
+        ] {
+            assert!(error.should_try_next_upstream(), "{error:?}");
+        }
+        for error in [
+            UpstreamError::InvalidRequest("bad".into()),
+            UpstreamError::ConcurrencyLimit("limit".into()),
+            UpstreamError::NoHealthyUpstreams,
+            UpstreamError::HttpError(400, String::new()),
+            UpstreamError::RpcError(-32601, "method not found".into()),
+            UpstreamError::RpcError(3, "execution reverted".into()),
+        ] {
+            assert!(!error.should_try_next_upstream(), "{error:?}");
+        }
+    }
+
+    #[test]
     fn test_rpc_error_category_is_transient() {
         // Transient categories
         assert!(RpcErrorCategory::RateLimit.is_transient());
@@ -413,6 +561,7 @@ mod tests {
         assert_eq!(RpcErrorCategory::RateLimit.as_str(), "rate_limit");
         assert_eq!(RpcErrorCategory::ParseError.as_str(), "parse_error");
         assert_eq!(RpcErrorCategory::ExecutionError.as_str(), "execution_error");
+        assert_eq!(RpcErrorCategory::RequestError.as_str(), "request_error");
     }
 
     #[test]

@@ -19,6 +19,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `prism-cli config show` hides API keys in provider URLs. Use `--show-sensitive` to print them
 * The limit of 10,000 blocks for `eth_getLogs` also applies to ranges such as `0x0` to `latest`, as soon as the chain tip is known
 * `eth_getLogs` requests for a range with many small gaps in the cache fetch neighboring gaps together. Such answers can have the cache status `MISS` instead of `PARTIAL`
+* A failed request is sent to up to two more providers, so it can take longer until a client gets an error
+* `timeout_seconds` of a provider applies as configured, and requests for logs can take 30 seconds. Both used to end after 15 seconds. The timeout includes all retries for the same provider
+* The library no longer has `UpstreamManagerConfig::max_retries` and `retry_delay_ms`, which had no effect
 * Prism does not start with `admin_token = "***"`, which is what a configuration export without secrets contains
 
 ### Added
@@ -52,6 +55,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `eth_getLogs` sent one provider request for each gap in the cache, up to thousands. It now sends at most 6
 * Requests for a certain block go to a provider that has reached it, if there is one
 * Hedged answers name the provider that sent them. They used to be credited to the first one
+* A request that failed at one provider was never sent to another one
+* A provider that stopped answering kept getting requests for minutes, because timeouts were not counted as failures
+* Ordinary errors such as "header not found", "missing trie node", reverts with data or HTTP 400 counted as failures of the provider. A single client could take all providers out of rotation with them
+* Clients get the JSON-RPC error of the provider if it was sent with HTTP 400 or 500, instead of "HTTP error: 400"
+* A provider that reported a rate limit remained the first choice. It is now avoided for 5 seconds if there are others
+* Reaching Prism's own limit for concurrent requests counted as a failure of the provider
+* A cancelled health check stopped all further health checks of that provider
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
 ## [Released]

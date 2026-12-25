@@ -1,0 +1,389 @@
+//! Integration tests for failover between providers.
+//!
+//! They check that a request reaches another provider when the first one fails, that a failing
+//! provider is taken out of rotation, and that errors caused by the request itself do not count
+//! against the provider.
+
+use axum::{http::StatusCode, routing::post, Json, Router};
+use prism_core::{
+    chain::ChainState,
+    types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
+    upstream::{
+        circuit_breaker::CircuitBreakerState,
+        errors::UpstreamError,
+        http_client::{HttpClient, HttpClientConfig},
+        scoring::ScoringConfig,
+        UpstreamEndpoint, UpstreamManager, UpstreamManagerBuilder,
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+/// How a [`Provider`] answers.
+#[derive(Clone)]
+enum Answer {
+    /// A successful JSON-RPC response.
+    Result(Value),
+    /// A JSON-RPC error with this HTTP status.
+    RpcError(u16, i32, &'static str),
+    /// Only an HTTP status, without a JSON-RPC body.
+    Status(u16),
+    /// Never answers.
+    Hang,
+    /// Answers everything but `eth_call`.
+    HangOnCalls,
+}
+
+/// A provider that always answers in the same way, and counts the requests it gets.
+struct Provider {
+    url: String,
+    requests: Arc<AtomicUsize>,
+}
+
+impl Provider {
+    async fn start(answer: Answer) -> Self {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let app = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let answer = answer.clone();
+                async move {
+                    let id = request["id"].clone();
+                    let (status, body) = match answer {
+                        Answer::Result(result) => {
+                            (200, json!({"jsonrpc": "2.0", "id": id, "result": result}))
+                        }
+                        Answer::RpcError(status, code, message) => (
+                            status,
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "error": {"code": code, "message": message}
+                            }),
+                        ),
+                        Answer::Status(status) => (status, json!("no JSON-RPC response")),
+                        Answer::HangOnCalls if request["method"] != "eth_call" => {
+                            (200, json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}))
+                        }
+                        Answer::Hang | Answer::HangOnCalls => std::future::pending().await,
+                    };
+                    (StatusCode::from_u16(status).unwrap(), Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { url, requests }
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+
+    fn config(&self, name: &str) -> UpstreamConfig {
+        UpstreamConfig {
+            url: self.url.clone(),
+            name: Arc::from(name),
+            chain_id: 1,
+            weight: 1,
+            timeout_seconds: 1,
+            supports_websocket: false,
+            ws_url: None,
+            circuit_breaker_threshold: 2,
+            circuit_breaker_timeout_seconds: 60,
+        }
+    }
+
+    fn endpoint(&self) -> UpstreamEndpoint {
+        UpstreamEndpoint::new(self.config("provider"), Arc::new(HttpClient::new().unwrap()))
+    }
+}
+
+/// Creates a manager with these providers, named `a`, `b`, `c` and so on. As long as nothing is
+/// known about their speed, the first one is preferred.
+fn manager(providers: &[&Provider]) -> UpstreamManager {
+    let manager = UpstreamManagerBuilder::new()
+        .chain_state(Arc::new(ChainState::new()))
+        .concurrency_limit(100)
+        .build()
+        .unwrap();
+    for (provider, name) in providers.iter().zip('a'..) {
+        manager.add_upstream(provider.config(&name.to_string()));
+    }
+    manager
+}
+
+/// A request that uses the timeout from the provider's configuration (1 second in these tests).
+fn call() -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        "eth_call",
+        Some(json!([{"to": "0x0000000000000000000000000000000000000001"}, "latest"])),
+        json!(7),
+    )
+}
+
+fn served_by(result: &Result<JsonRpcResponse, UpstreamError>) -> &str {
+    match result {
+        Ok(response) => response.serving_upstream.as_deref().expect("serving provider"),
+        Err(e) => panic!("the request should have been answered by another provider: {e}"),
+    }
+}
+
+async fn breaker_state(manager: &UpstreamManager, name: &str) -> CircuitBreakerState {
+    let upstreams = manager.get_all_upstreams();
+    let upstream = upstreams.iter().find(|u| &*u.config().name == name).unwrap();
+    upstream.get_circuit_breaker_state().await
+}
+
+fn ok() -> Answer {
+    Answer::Result(json!("0x1"))
+}
+
+#[tokio::test]
+async fn failed_request_goes_to_the_next_provider() {
+    for failure in [
+        Answer::Status(503),
+        Answer::Status(401),
+        Answer::Status(404),
+        Answer::RpcError(200, -32603, "Internal error"),
+    ] {
+        let (a, b) = (Provider::start(failure).await, Provider::start(ok()).await);
+        let manager = manager(&[&a, &b]);
+
+        assert_eq!(served_by(&manager.send_request_auto(&call()).await), "b");
+        assert!(a.requests() > 0, "the first provider should have been tried first");
+    }
+}
+
+#[tokio::test]
+async fn unreachable_provider_is_replaced() {
+    let mut a = Provider::start(ok()).await;
+    let closed_port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    a.url = format!("http://{}/", closed_port.local_addr().unwrap());
+    drop(closed_port);
+    let b = Provider::start(ok()).await;
+
+    assert_eq!(served_by(&manager(&[&a, &b]).send_request_auto(&call()).await), "b");
+}
+
+#[tokio::test]
+async fn failed_request_goes_to_the_next_provider_with_scoring() {
+    let (a, b) = (Provider::start(Answer::Status(503)).await, Provider::start(ok()).await);
+    let manager = manager(&[&a, &b]);
+    manager.update_scoring_config(ScoringConfig { enabled: true, ..ScoringConfig::default() });
+
+    assert_eq!(served_by(&manager.send_request_auto(&call()).await), "b");
+    assert_eq!(a.requests(), 3, "the first provider should have been tried first");
+}
+
+#[tokio::test]
+async fn at_most_three_providers_are_tried() {
+    let mut failing = Vec::new();
+    for _ in 0..4 {
+        failing.push(Provider::start(Answer::RpcError(200, -32603, "Internal error")).await);
+    }
+    let last = Provider::start(ok()).await;
+    let manager = manager(&[&failing[0], &failing[1], &failing[2], &failing[3], &last]);
+
+    let result = manager.send_request_auto(&call()).await;
+
+    assert!(matches!(result, Err(UpstreamError::RpcError(-32603, _))), "{result:?}");
+    let tried: usize = failing.iter().map(Provider::requests).sum();
+    assert_eq!((tried, last.requests()), (3, 0));
+}
+
+#[tokio::test]
+async fn hanging_provider_is_replaced_and_taken_out_of_rotation() {
+    let (a, b) = (Provider::start(Answer::Hang).await, Provider::start(ok()).await);
+    let manager = manager(&[&a, &b]);
+
+    // The first provider gets the configured second, and only once
+    let start = Instant::now();
+    assert_eq!(served_by(&manager.send_request_auto(&call()).await), "b");
+    assert!(start.elapsed() < Duration::from_millis(1900), "took {:?}", start.elapsed());
+
+    // It is avoided until the health check, which was started by the timeout, has finished
+    let start = Instant::now();
+    assert_eq!(served_by(&manager.send_request_auto(&call()).await), "b");
+    assert!(start.elapsed() < Duration::from_millis(500), "took {:?}", start.elapsed());
+
+    // Both this health check and the next one time out
+    assert!(!manager.get_all_upstreams()[0].health_check().await);
+    assert!(!manager.get_all_upstreams()[0].health_check().await);
+    assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Open);
+    assert_eq!(a.requests(), 3, "one call and two health checks");
+}
+
+#[tokio::test]
+async fn expensive_requests_do_not_block_providers() {
+    let (a, b) =
+        (Provider::start(Answer::HangOnCalls).await, Provider::start(Answer::HangOnCalls).await);
+    let manager = manager(&[&a, &b]);
+
+    for _ in 0..3 {
+        let result = manager.send_request_auto(&call()).await;
+        assert!(matches!(result, Err(UpstreamError::Timeout)), "{result:?}");
+    }
+
+    for name in ["a", "b"] {
+        assert_eq!(breaker_state(&manager, name).await, CircuitBreakerState::Closed);
+    }
+    let cheap = JsonRpcRequest::new("eth_blockNumber", None, json!(1));
+    assert!(manager.send_request_auto(&cheap).await.is_ok());
+}
+
+#[tokio::test]
+async fn timeouts_of_cheap_requests_open_the_breaker() {
+    let a = Provider::start(Answer::Status(504)).await;
+    let endpoint = a.endpoint();
+    let cheap = JsonRpcRequest::new("eth_chainId", None, json!(1));
+
+    for _ in 0..2 {
+        assert!(endpoint.send_request(&cheap).await.is_err());
+    }
+
+    assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Open);
+}
+
+#[tokio::test]
+async fn errors_caused_by_the_request_do_not_count_against_the_provider() {
+    for (status, code, message) in [
+        (200, -32000, "header not found"),
+        (200, -32000, "missing trie node 0f1c (path ) state 0x0f1c is not available"),
+        (200, -32000, "invalid opcode: INVALID"),
+        (200, -32000, "execution aborted (timeout = 5s)"),
+        (200, -32005, "query returned more than 10000 results"),
+        (200, -32603, "execution reverted: internal server error"),
+        (200, 3, "execution reverted: not the owner"),
+        (400, -32602, "invalid argument 0: hex string without 0x prefix"),
+        (400, -32000, "block range is too large"),
+        (500, -32000, "execution reverted"),
+    ] {
+        let a = Provider::start(Answer::RpcError(status, code, message)).await;
+        let b = Provider::start(ok()).await;
+        let manager = manager(&[&a, &b]);
+
+        for _ in 0..3 {
+            match manager.send_request_auto(&call()).await {
+                Err(UpstreamError::RpcError(got_code, got_message)) => {
+                    assert_eq!((got_code, got_message.as_str()), (code, message));
+                }
+                other => panic!("{message}: the client should get this error, got {other:?}"),
+            }
+        }
+        assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Closed, "{message}");
+        assert_eq!((a.requests(), b.requests()), (3, 0), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn errors_of_the_provider_open_its_breaker() {
+    for failure in [
+        Answer::Status(503),
+        Answer::Status(401),
+        Answer::RpcError(200, -32603, "Internal error"),
+        Answer::RpcError(200, -32000, "internal server error"),
+    ] {
+        let a = Provider::start(failure).await;
+        let endpoint = a.endpoint();
+        for _ in 0..2 {
+            assert!(endpoint.send_request(&call()).await.is_err());
+        }
+        assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Open);
+        assert!(!endpoint.is_healthy().await, "an open breaker should apply immediately");
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_provider_is_avoided_while_there_are_others() {
+    for limit in [
+        Answer::Status(429),
+        Answer::RpcError(429, -32005, "rate limit exceeded"),
+        Answer::RpcError(200, -32005, "daily request count exceeded, request rate limited"),
+        Answer::RpcError(200, 429, "Your app has exceeded its compute units per second capacity"),
+    ] {
+        let (a, b) = (Provider::start(limit).await, Provider::start(ok()).await);
+        let manager = manager(&[&a, &b]);
+        for _ in 0..3 {
+            assert_eq!(served_by(&manager.send_request_auto(&call()).await), "b");
+        }
+        assert_eq!(a.requests(), 1, "a rate-limited provider should get a pause");
+        assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Closed);
+    }
+}
+
+#[tokio::test]
+async fn rate_limited_provider_is_used_if_it_is_the_only_one() {
+    let a = Provider::start(Answer::Status(429)).await;
+    let manager = manager(&[&a]);
+    let upstream = Arc::clone(&manager.get_all_upstreams()[0]);
+
+    for _ in 0..3 {
+        upstream.health_check().await;
+        let result = manager.send_request_auto(&call()).await;
+        assert!(matches!(result, Err(UpstreamError::HttpError(429, _))), "{result:?}");
+    }
+}
+
+#[tokio::test]
+async fn cancelled_health_check_does_not_block_the_next_one() {
+    let a = Provider::start(Answer::Hang).await;
+    let endpoint = a.endpoint();
+
+    let cancelled = tokio::time::timeout(Duration::from_millis(100), endpoint.health_check()).await;
+    assert!(cancelled.is_err());
+
+    let next = tokio::time::timeout(Duration::from_secs(8), endpoint.health_check()).await;
+    assert_eq!(next, Ok(false), "the next health check should run and report the timeout");
+}
+
+#[tokio::test]
+async fn simultaneous_health_checks_share_one_request() {
+    let a = Provider::start(ok()).await;
+    let endpoint = a.endpoint();
+
+    let results = futures::future::join_all((0..10).map(|_| endpoint.health_check())).await;
+
+    assert!(results.into_iter().all(|healthy| healthy));
+    assert_eq!(a.requests(), 2, "one for the latest and one for the finalized block");
+}
+
+#[tokio::test]
+async fn own_connection_limit_does_not_count_against_the_provider() {
+    let a = Provider::start(Answer::Hang).await;
+    let client = Arc::new(
+        HttpClient::with_config(HttpClientConfig {
+            concurrent_limit: 1,
+            permit_timeout_ms: 20,
+            permit_timeout_scarce_ms: 20,
+            scarce_permit_threshold: 0,
+        })
+        .unwrap(),
+    );
+    let endpoint = Arc::new(UpstreamEndpoint::new(a.config("a"), client));
+    let holding = tokio::spawn({
+        let endpoint = Arc::clone(&endpoint);
+        async move { endpoint.send_request(&call()).await }
+    });
+    while a.requests() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    for _ in 0..3 {
+        let result = endpoint.send_request(&call()).await;
+        assert!(matches!(result, Err(UpstreamError::ConcurrencyLimit(_))), "{result:?}");
+        assert!(endpoint.health_check().await, "the health is not known to have changed");
+    }
+    assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Closed);
+    assert!(endpoint.is_healthy().await);
+    holding.abort();
+}

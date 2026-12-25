@@ -97,11 +97,13 @@ impl RoutingContext {
     /// that have synced to that block. During reorgs, block-specific filtering
     /// may temporarily return empty even when upstreams are healthy. This method
     /// falls back to all healthy upstreams in that case to prevent spurious errors.
+    ///
+    /// Upstreams that should be avoided at the moment come last.
     pub async fn get_capable_upstreams(
         &self,
         request: &JsonRpcRequest,
     ) -> Vec<Arc<UpstreamEndpoint>> {
-        if let Some(block_number) = extract_requested_block(request) {
+        let mut upstreams = if let Some(block_number) = extract_requested_block(request) {
             let block_specific =
                 self.load_balancer.get_healthy_upstreams_for_block(block_number).await;
 
@@ -116,7 +118,9 @@ impl RoutingContext {
             }
         } else {
             self.load_balancer.get_healthy_upstreams().await
-        }
+        };
+        upstreams.sort_by_key(|upstream| upstream.should_be_avoided());
+        upstreams
     }
 
     /// Checks if any healthy upstreams are available.

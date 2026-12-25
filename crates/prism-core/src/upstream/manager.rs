@@ -60,10 +60,6 @@ pub struct UpstreamManager {
 /// Configuration for the `UpstreamManager`.
 #[derive(Debug, Clone)]
 pub struct UpstreamManagerConfig {
-    /// Maximum number of retry attempts for failed requests
-    pub max_retries: u32,
-    /// Delay in milliseconds between retry attempts
-    pub retry_delay_ms: u64,
     /// Number of failures before opening circuit breaker
     pub circuit_breaker_threshold: u32,
     /// Seconds to wait before attempting to close an open circuit breaker
@@ -102,8 +98,6 @@ impl Default for UnhealthyBehaviorConfig {
 impl Default for UpstreamManagerConfig {
     fn default() -> Self {
         Self {
-            max_retries: 1,
-            retry_delay_ms: 1000,
             circuit_breaker_threshold: 2,
             circuit_breaker_timeout_seconds: 60,
             unhealthy_behavior: UnhealthyBehaviorConfig::default(),
@@ -772,8 +766,6 @@ mod tests {
     #[tokio::test]
     async fn test_upstream_manager_with_custom_config() {
         let config = UpstreamManagerConfig {
-            max_retries: 3,
-            retry_delay_ms: 500,
             circuit_breaker_threshold: 5,
             circuit_breaker_timeout_seconds: 120,
             unhealthy_behavior: UnhealthyBehaviorConfig::default(),
@@ -788,8 +780,8 @@ mod tests {
 
         let retrieved_config = manager.get_config().await;
 
-        assert_eq!(retrieved_config.max_retries, 3);
-        assert_eq!(retrieved_config.retry_delay_ms, 500);
+        assert_eq!(retrieved_config.circuit_breaker_threshold, 5);
+        assert_eq!(retrieved_config.circuit_breaker_timeout_seconds, 120);
     }
 
     #[tokio::test]
@@ -798,13 +790,13 @@ mod tests {
         let manager = UpstreamManagerBuilder::new().chain_state(chain_state).build().unwrap();
 
         let initial_config = manager.get_config().await;
-        assert_eq!(initial_config.max_retries, 1);
+        assert_eq!(initial_config.circuit_breaker_threshold, 2);
 
-        let new_config = UpstreamManagerConfig { max_retries: 5, ..initial_config };
+        let new_config = UpstreamManagerConfig { circuit_breaker_threshold: 5, ..initial_config };
 
         manager.update_config(new_config).await;
 
         let updated_config = manager.get_config().await;
-        assert_eq!(updated_config.max_retries, 5);
+        assert_eq!(updated_config.circuit_breaker_threshold, 5);
     }
 }

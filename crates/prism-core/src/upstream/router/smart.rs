@@ -3,10 +3,19 @@
 use super::{extract_block_number, RoutingContext};
 use crate::{
     types::{JsonRpcRequest, JsonRpcResponse},
-    upstream::{consensus::ConsensusEngine, errors::UpstreamError},
+    upstream::{consensus::ConsensusEngine, endpoint::UpstreamEndpoint, errors::UpstreamError},
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tracing::warn;
+
+/// How many upstreams are tried for one request.
+const MAX_ATTEMPTS: usize = 3;
+
+/// After this time no further upstream is tried. Attempts that are running can still finish.
+const FAILOVER_WINDOW: Duration = Duration::from_secs(45);
 
 /// Smart router that automatically selects the best routing strategy.
 ///
@@ -15,6 +24,9 @@ use tracing::warn;
 /// 2. Scoring-based selection (if enabled)
 /// 3. Hedged requests (if enabled and scoring disabled)
 /// 4. Response-time-aware selection (fallback)
+///
+/// With scoring and with response-time-aware selection, a request that fails because of the
+/// upstream is sent to the next one.
 pub struct SmartRouter;
 
 impl SmartRouter {
@@ -78,75 +90,128 @@ impl SmartRouter {
         Ok(response)
     }
 
-    /// Routes using score-based selection.
-    async fn route_with_scoring(
+    /// Sends the request to one upstream after the other until one of them answers.
+    ///
+    /// The next upstream is only tried if the previous one failed or limits its requests. Errors
+    /// caused by the request are returned, because they are the same everywhere. The upstream is
+    /// selected by score if scoring is enabled, and by response time otherwise.
+    async fn route_with_failover(
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        let capable_upstreams = ctx.get_capable_upstreams(request).await;
+        let start = Instant::now();
+        let mut candidates = ctx.get_capable_upstreams(request).await;
+        let mut attempts = 0;
+        let mut last_error = None;
 
-        if capable_upstreams.is_empty() {
-            return Err(UpstreamError::NoHealthyUpstreams);
+        while attempts < MAX_ATTEMPTS && start.elapsed() < FAILOVER_WINDOW {
+            let Some(upstream) = Self::select_upstream(&candidates, ctx).await else {
+                break;
+            };
+            candidates.retain(|candidate| !Arc::ptr_eq(candidate, &upstream));
+
+            match Self::send_to_upstream(&upstream, request, ctx).await {
+                Ok(response) => return Ok(response),
+                // Nothing was sent, so this is not an attempt and says less than earlier errors
+                Err(UpstreamError::CircuitBreakerOpen) => {
+                    last_error.get_or_insert(UpstreamError::CircuitBreakerOpen);
+                }
+                Err(e) if e.should_try_next_upstream() => {
+                    warn!(
+                        upstream = %upstream.config().name,
+                        method = %request.method,
+                        error = %e,
+                        other_upstreams = candidates.len(),
+                        "request to upstream failed"
+                    );
+                    attempts += 1;
+                    last_error = Some(e);
+                }
+                Err(e) => return Err(e),
+            }
         }
 
-        let scoring_config = ctx.scoring_engine.get_config();
-        let top_n = scoring_config.top_n;
+        Err(last_error.unwrap_or(UpstreamError::NoHealthyUpstreams))
+    }
 
-        let upstream = ctx
-            .load_balancer
-            .get_next_by_score_from(&ctx.scoring_engine, top_n, &capable_upstreams)
-            .await
-            .ok_or(UpstreamError::NoHealthyUpstreams)?;
+    /// Selects the best of the given upstreams. One that should be avoided at the moment is only
+    /// selected if there is no other.
+    async fn select_upstream(
+        candidates: &[Arc<UpstreamEndpoint>],
+        ctx: &RoutingContext,
+    ) -> Option<Arc<UpstreamEndpoint>> {
+        let (avoided, preferred): (Vec<_>, Vec<_>) =
+            candidates.iter().cloned().partition(|upstream| upstream.should_be_avoided());
 
-        let start = std::time::Instant::now();
-        let upstream_name = upstream.config().name.clone();
-        let request_timeout = Duration::from_secs(15);
+        for upstreams in [preferred, avoided] {
+            let selected = if ctx.scoring_engine.is_enabled() {
+                let top_n = ctx.scoring_engine.get_config().top_n;
+                ctx.load_balancer
+                    .get_next_by_score_from(&ctx.scoring_engine, top_n, &upstreams)
+                    .await
+            } else {
+                ctx.load_balancer.get_next_by_response_time_from(&upstreams).await
+            };
+            if selected.is_some() {
+                return selected;
+            }
+        }
+        None
+    }
 
-        let mut result = tokio::time::timeout(request_timeout, upstream.send_request(request))
-            .await
-            .map_err(|_| {
-                warn!(timeout_secs = request_timeout.as_secs(), "scored request timed out");
-                UpstreamError::Timeout
-            })?;
+    /// Sends the request to this upstream and records the outcome for scoring.
+    ///
+    /// The upstream applies its own timeout for the method. A second, shorter timeout here would
+    /// cancel the request before the failure is recorded. After a timeout, a health check finds
+    /// out if the upstream still works or if only this request was too expensive.
+    async fn send_to_upstream(
+        upstream: &Arc<UpstreamEndpoint>,
+        request: &JsonRpcRequest,
+        ctx: &RoutingContext,
+    ) -> Result<JsonRpcResponse, UpstreamError> {
+        let upstream_name = &upstream.config().name;
+        let start = Instant::now();
 
-        let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let mut result = upstream.send_request(request).await;
+        Self::record_outcome(upstream_name, request, start.elapsed(), &result, ctx).await;
 
-        match &result {
+        match &mut result {
+            // Set the serving upstream name in the response for metrics tracking
+            Ok(response) => response.serving_upstream = Some(Arc::clone(upstream_name)),
+            Err(e) if e.is_timeout() => {
+                let upstream = Arc::clone(upstream);
+                tokio::spawn(async move { upstream.health_check().await });
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Records the outcome of a request for the score of the upstream.
+    ///
+    /// Errors that are not the upstream's fault do not affect its score.
+    async fn record_outcome(
+        upstream_name: &str,
+        request: &JsonRpcRequest,
+        latency: Duration,
+        result: &Result<JsonRpcResponse, UpstreamError>,
+        ctx: &RoutingContext,
+    ) {
+        match result {
             Ok(response) => {
-                ctx.scoring_engine.record_success(&upstream_name, latency_ms);
+                let latency_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
+                ctx.scoring_engine.record_success(upstream_name, latency_ms);
 
                 if let Some(block_number) = extract_block_number(request, response) {
-                    ctx.scoring_engine.record_block_number(&upstream_name, block_number).await;
+                    ctx.scoring_engine.record_block_number(upstream_name, block_number).await;
                 }
             }
-            Err(e) => {
-                match e {
-                    UpstreamError::HttpError(429, _) => {
-                        ctx.scoring_engine.record_throttle(&upstream_name);
-                    }
-                    UpstreamError::RpcError(code, message) => {
-                        use crate::upstream::errors::RpcErrorCategory;
-                        let category = RpcErrorCategory::from_code_and_message(*code, message);
-                        if matches!(category, RpcErrorCategory::RateLimit) {
-                            ctx.scoring_engine.record_throttle(&upstream_name);
-                        } else if category.should_penalize_upstream() {
-                            ctx.scoring_engine.record_error(&upstream_name);
-                        }
-                        // Client errors and execution errors don't affect scoring
-                    }
-                    _ => {
-                        ctx.scoring_engine.record_error(&upstream_name);
-                    }
-                }
+            Err(e) if e.is_rate_limit() => ctx.scoring_engine.record_throttle(upstream_name),
+            Err(e) if e.should_penalize_upstream() => {
+                ctx.scoring_engine.record_error(upstream_name);
             }
+            Err(_) => {}
         }
-
-        // Set the serving upstream name in the response for metrics tracking
-        if let Ok(ref mut response) = result {
-            response.serving_upstream = Some(upstream_name);
-        }
-
-        result
     }
 
     /// Routes using hedging for tail latency reduction.
@@ -161,110 +226,20 @@ impl SmartRouter {
         }
 
         let primary_name = capable_upstreams[0].config().name.clone();
-        let start = std::time::Instant::now();
+        let start = Instant::now();
 
         let mut result =
             ctx.hedger.execute_hedged(Arc::new(request.clone()), capable_upstreams).await;
 
-        let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        match &result {
-            Ok(response) => {
-                let serving_name = response.serving_upstream.as_ref().unwrap_or(&primary_name);
-                ctx.scoring_engine.record_success(serving_name, latency_ms);
-
-                if let Some(block_number) = extract_block_number(request, response) {
-                    ctx.scoring_engine.record_block_number(serving_name, block_number).await;
-                }
-            }
-            Err(e) => {
-                match e {
-                    UpstreamError::HttpError(429, _) => {
-                        ctx.scoring_engine.record_throttle(&primary_name);
-                    }
-                    UpstreamError::RpcError(code, message) => {
-                        use crate::upstream::errors::RpcErrorCategory;
-                        let category = RpcErrorCategory::from_code_and_message(*code, message);
-                        if matches!(category, RpcErrorCategory::RateLimit) {
-                            ctx.scoring_engine.record_throttle(&primary_name);
-                        } else if category.should_penalize_upstream() {
-                            ctx.scoring_engine.record_error(&primary_name);
-                        }
-                        // Client errors and execution errors don't affect scoring
-                    }
-                    _ => {
-                        ctx.scoring_engine.record_error(&primary_name);
-                    }
-                }
-            }
-        }
+        let serving_name = match &result {
+            Ok(response) => response.serving_upstream.as_ref().unwrap_or(&primary_name),
+            Err(_) => &primary_name,
+        };
+        Self::record_outcome(serving_name, request, start.elapsed(), &result, ctx).await;
 
         // The executor sets the upstream that answered, which can be a backup
         if let Ok(ref mut response) = result {
             response.serving_upstream.get_or_insert(primary_name);
-        }
-
-        result
-    }
-
-    /// Routes using simple response-time selection.
-    async fn route_simple(
-        request: &JsonRpcRequest,
-        ctx: &RoutingContext,
-    ) -> Result<JsonRpcResponse, UpstreamError> {
-        let capable_upstreams = ctx.get_capable_upstreams(request).await;
-        let upstream = ctx
-            .load_balancer
-            .get_next_by_response_time_from(&capable_upstreams)
-            .await
-            .ok_or(UpstreamError::NoHealthyUpstreams)?;
-
-        let upstream_name = upstream.config().name.clone();
-        let start = std::time::Instant::now();
-        let request_timeout = Duration::from_secs(15);
-
-        let mut result = tokio::time::timeout(request_timeout, upstream.send_request(request))
-            .await
-            .map_err(|_| {
-                warn!(timeout_secs = request_timeout.as_secs(), "response-time request timed out");
-                UpstreamError::Timeout
-            })?;
-
-        let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        match &result {
-            Ok(response) => {
-                ctx.scoring_engine.record_success(&upstream_name, latency_ms);
-
-                if let Some(block_number) = extract_block_number(request, response) {
-                    ctx.scoring_engine.record_block_number(&upstream_name, block_number).await;
-                }
-            }
-            Err(e) => {
-                match e {
-                    UpstreamError::HttpError(429, _) => {
-                        ctx.scoring_engine.record_throttle(&upstream_name);
-                    }
-                    UpstreamError::RpcError(code, message) => {
-                        use crate::upstream::errors::RpcErrorCategory;
-                        let category = RpcErrorCategory::from_code_and_message(*code, message);
-                        if matches!(category, RpcErrorCategory::RateLimit) {
-                            ctx.scoring_engine.record_throttle(&upstream_name);
-                        } else if category.should_penalize_upstream() {
-                            ctx.scoring_engine.record_error(&upstream_name);
-                        }
-                        // Client errors and execution errors don't affect scoring
-                    }
-                    _ => {
-                        ctx.scoring_engine.record_error(&upstream_name);
-                    }
-                }
-            }
-        }
-
-        // Set the serving upstream name in the response for metrics tracking
-        if let Ok(ref mut response) = result {
-            response.serving_upstream = Some(upstream_name);
         }
 
         result
@@ -297,7 +272,7 @@ impl SmartRouter {
 
         // Priority 2: Check if scoring is enabled
         if ctx.scoring_engine.is_enabled() {
-            return Self::route_with_scoring(request, ctx).await;
+            return Self::route_with_failover(request, ctx).await;
         }
 
         // Priority 3: Check if hedging is enabled
@@ -307,7 +282,7 @@ impl SmartRouter {
         }
 
         // Priority 4: Fallback to simple response-time selection
-        Self::route_simple(request, ctx).await
+        Self::route_with_failover(request, ctx).await
     }
 }
 
