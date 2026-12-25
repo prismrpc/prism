@@ -1072,6 +1072,55 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[tokio::test]
+    async fn test_caching_logs_refreshes_outdated_stats() {
+        use crate::{
+            alerts::AlertManager,
+            cache::{CacheManager, CacheManagerConfig},
+            chain::ChainState,
+            metrics::MetricsCollector,
+            upstream::UpstreamManagerBuilder,
+        };
+        use std::time::{Duration, Instant};
+
+        let chain_state = Arc::new(ChainState::new());
+        let cache_manager = Arc::new(
+            CacheManager::new(&CacheManagerConfig::default(), Arc::clone(&chain_state))
+                .expect("valid test cache config"),
+        );
+        let handler = LogsHandler::new(Arc::new(SharedContext {
+            cache_manager: Arc::clone(&cache_manager),
+            upstream_manager: Arc::new(
+                UpstreamManagerBuilder::new()
+                    .chain_state(chain_state)
+                    .build()
+                    .expect("valid test upstream config"),
+            ),
+            metrics_collector: Arc::new(MetricsCollector::new().expect("valid test metrics")),
+            alert_manager: Arc::new(AlertManager::new()),
+        }));
+
+        let ten_minutes_ago = Instant::now()
+            .checked_sub(Duration::from_secs(600))
+            .expect("the clock should reach back ten minutes");
+        *cache_manager.log_cache.last_stats_update.write().await = ten_minutes_ago;
+
+        let log = json!({
+            "address": format!("0x{:040x}", 1),
+            "blockNumber": "0x64",
+            "blockHash": format!("0x{:064x}", 2),
+            "logIndex": "0x0",
+            "transactionHash": format!("0x{:064x}", 3),
+            "transactionIndex": "0x0",
+            "topics": [],
+            "data": "0x"
+        });
+        handler.cache_logs_from_response(&[log], &LogFilter::new(100, 100), 1000).await;
+
+        assert!(!cache_manager.should_update_stats().await, "the stats were just refreshed");
+        assert_eq!(cache_manager.log_cache.get_stats().await.log_store_size, 1);
+    }
+
     #[test]
     fn test_is_in_ranges() {
         let ranges = [(100, 104), (110, 110), (115, 119)];

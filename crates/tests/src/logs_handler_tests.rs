@@ -7,11 +7,11 @@ use crate::mock_infrastructure::{
     create_log_filter, create_test_logs, LogResponseBuilder, RpcMockBuilder,
 };
 use prism_core::{
-    cache::CacheManagerConfig,
+    cache::{types::LogFilter, CacheManagerConfig},
     chain::ChainState,
     metrics::MetricsCollector,
     proxy::{engine::SharedContext, handlers::LogsHandler},
-    types::{JsonRpcRequest, UpstreamConfig},
+    types::{CacheStatus, JsonRpcRequest, UpstreamConfig},
     upstream::UpstreamManagerBuilder,
 };
 use serde_json::json;
@@ -423,5 +423,32 @@ async fn test_logs_handler_concurrent_requests() {
     for handle in handles {
         let result = handle.await.expect("Task should not panic");
         assert!(result.is_ok(), "Concurrent request should succeed");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn test_graceful_partial_hit_reports_failed_ranges() {
+    let request = create_logs_request(100, 119);
+    let filter = LogFilter::new(100, 119);
+
+    for (missing_ranges, expected_status) in [
+        (vec![(100, 104)], CacheStatus::Partial),
+        (vec![(100, 104), (110, 119)], CacheStatus::PartialWithFailures),
+    ] {
+        // Only 100-104 can be fetched.
+        let mut mock = RpcMockBuilder::new().await;
+        mock.mock_get_logs_for_range(100, 104, &create_test_logs(100, 104, 1));
+        mock.mock_server_error();
+        let handler = LogsHandler::new(create_test_context(&mock.url()));
+
+        let response = handler
+            .handle_partial_cache_hit_graceful(vec![], missing_ranges, &request, &filter)
+            .await
+            .expect("Graceful handling returns what could be fetched");
+
+        assert_eq!(response.cache_status, Some(expected_status));
+        let logs = response.result.expect("Response should have a result");
+        assert_eq!(logs.as_array().map(Vec::len), Some(5));
     }
 }

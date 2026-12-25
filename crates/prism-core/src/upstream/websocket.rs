@@ -1047,6 +1047,73 @@ mod tests {
         assert!(!WebSocketHandler::is_complete_log_set(&[], 0));
     }
 
+    /// Fetches the receipts of block 100 from a mock provider into a new cache.
+    async fn cache_receipts(receipts: serde_json::Value) -> Arc<CacheManager> {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "method": "eth_getBlockReceipts",
+                "params": ["0x64"]
+            })))
+            .with_body(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": receipts}).to_string(),
+            )
+            .create_async()
+            .await;
+
+        let cache_manager = Arc::new(
+            CacheManager::new(
+                &crate::cache::CacheManagerConfig::default(),
+                Arc::new(crate::chain::ChainState::new()),
+            )
+            .expect("valid test cache config"),
+        );
+        WebSocketHandler::fetch_and_cache_receipts_for_block(
+            &Arc::new(HttpClient::new().expect("valid test client")),
+            &server.url(),
+            100,
+            "test-upstream",
+            &cache_manager,
+        )
+        .await;
+        mock.assert_async().await;
+        cache_manager
+    }
+
+    fn receipt_log(log_index: u32) -> serde_json::Value {
+        serde_json::json!({
+            "address": format!("0x{:040x}", 1),
+            "blockNumber": "0x64",
+            "blockHash": format!("0x{:064x}", 2),
+            "logIndex": format!("0x{log_index:x}"),
+            "transactionHash": format!("0x{:064x}", 3),
+            "transactionIndex": "0x0",
+            "topics": [],
+            "data": "0x"
+        })
+    }
+
+    #[tokio::test]
+    async fn test_receipts_cover_a_block_only_if_every_log_was_read() {
+        let filter = crate::cache::types::LogFilter::new(100, 100);
+
+        let cache = cache_receipts(serde_json::json!([
+            {"logs": [receipt_log(0), receipt_log(1)]},
+            {"logs": []}
+        ]))
+        .await;
+        let (logs, missing) = cache.log_cache.query_logs(&filter, 1000).await;
+        assert_eq!((logs.len(), missing), (2, vec![]));
+
+        let mut unreadable = receipt_log(1);
+        unreadable["data"] = serde_json::Value::Null;
+        let cache =
+            cache_receipts(serde_json::json!([{"logs": [receipt_log(0), unreadable]}])).await;
+        let (_, missing) = cache.log_cache.query_logs(&filter, 1000).await;
+        assert_eq!(missing, vec![(100, 100)], "a missing log must not be hidden");
+    }
+
     #[test]
     fn test_failure_tracker_default() {
         let tracker = WebSocketFailureTracker::default();

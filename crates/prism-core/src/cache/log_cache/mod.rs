@@ -1806,9 +1806,72 @@ mod tests {
         let (logs, missing) = cache.query_logs(&filter, 5000).await;
         assert_eq!((logs.len(), missing.len()), (1, 0));
 
+        assert!(cache.is_address_overflowed(&address));
+        assert!(!cache.is_address_overflowed(&[2u8; 20]));
+        assert!(cache.is_topic_overflowed(0, &topic));
+        assert!(!cache.is_topic_overflowed(1, &topic), "the topic is at another position");
+
         cache.clear_cache().await;
         assert!(!cache.is_address_overflowed(&address));
         assert!(!cache.is_topic_overflowed(0, &topic));
+    }
+
+    #[tokio::test]
+    async fn test_pruning_drops_filter_coverage_and_overflow_marks_of_old_chunks() {
+        let config =
+            LogCacheConfig { safety_depth: 0, max_bitmap_entries: 2, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        let (address, topic) = ([1u8; 20], [7u8; 32]);
+        for first_block in [100, 5100] {
+            let blocks = [first_block, first_block + 1, first_block + 2];
+            insert_logs_for_blocks(&cache, &blocks, address, Some(topic)).await;
+        }
+        assert_eq!((cache.overflow_address_count(), cache.overflow_topic_count()), (2, 2));
+
+        let old = LogFilter::new(200, 210).with_address([2u8; 20]);
+        let recent = LogFilter::new(5200, 5210).with_address([2u8; 20]);
+        cache.mark_filter_covered(&old);
+        cache.mark_filter_covered(&recent);
+
+        cache.prune_old_chunks(5500, 1000).await;
+
+        assert_eq!((cache.overflow_address_count(), cache.overflow_topic_count()), (1, 1));
+        let (_, missing) = cache.query_logs(&old, 9000).await;
+        assert_eq!(missing, vec![(200, 210)], "pruned blocks have to be fetched again");
+        let (_, missing) = cache.query_logs(&recent, 9000).await;
+        assert!(missing.is_empty(), "recent blocks stay covered");
+    }
+
+    #[tokio::test]
+    async fn test_topics_anywhere_filter_covers_nothing() {
+        let config = LogCacheConfig { safety_depth: 0, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+
+        let mut fetched = LogFilter::new(100, 110);
+        fetched.topics_anywhere.push([7u8; 32]);
+        cache.mark_filter_covered(&fetched);
+
+        let (_, missing) = cache.query_logs(&LogFilter::new(100, 110), 1000).await;
+        assert_eq!(missing, vec![(100, 110)]);
+    }
+
+    #[tokio::test]
+    async fn test_invalidating_a_block_keeps_filter_coverage_of_other_chunks() {
+        let config = LogCacheConfig { safety_depth: 0, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        // Block 5 has the same offset in its chunk as the invalidated block.
+        let filters = [LogFilter::new(0, 10), LogFilter::new(995, 1010)]
+            .map(|filter| filter.with_address([1u8; 20]));
+        for filter in &filters {
+            cache.mark_filter_covered(filter);
+        }
+
+        cache.invalidate_block(1005);
+
+        let (_, missing) = cache.query_logs(&filters[0], 5000).await;
+        assert!(missing.is_empty(), "block 5 was not invalidated");
+        let (_, missing) = cache.query_logs(&filters[1], 5000).await;
+        assert_eq!(missing, vec![(1005, 1005)]);
     }
 
     #[tokio::test]

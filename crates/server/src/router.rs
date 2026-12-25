@@ -677,6 +677,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_handle_rpc_batch_size_limit() {
+        // Unsupported methods, so that no item needs an upstream.
+        let batch = |size: usize| {
+            let item = serde_json::json!({"jsonrpc": "2.0", "method": "unsupported", "id": 1});
+            Json(Value::Array(vec![item; size]))
+        };
+        let proxy_engine = create_test_proxy_engine();
+
+        let response = handle_rpc(State(Arc::clone(&proxy_engine)), batch(MAX_BATCH_ITEMS)).await;
+        let (parts, body) = response.into_response().into_parts();
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(body_to_json(body).await.as_array().map(Vec::len), Some(MAX_BATCH_ITEMS));
+
+        let response = handle_rpc(State(proxy_engine), batch(MAX_BATCH_ITEMS + 1)).await;
+        let (parts, body) = response.into_response().into_parts();
+        assert_eq!(parts.status, StatusCode::BAD_REQUEST);
+        assert_eq!(parts.headers.get("x-cache-status").unwrap(), "MISS");
+        let error = body_to_json(body).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(
+            error["error"]["message"],
+            "Invalid Request: batch size 1001 exceeds maximum of 1000"
+        );
+        assert_eq!(error["id"], Value::Null);
+    }
+
+    #[tokio::test]
     async fn test_error_response_json_structure() {
         let proxy_engine = create_test_proxy_engine();
 
