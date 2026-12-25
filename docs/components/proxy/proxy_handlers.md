@@ -212,17 +212,15 @@ Main entry point for `eth_getLogs` requests with advanced partial-range cache su
 
 ---
 
-### LogsHandler::parse_log_filter_from_request (private)
-**Location**: `logs.rs:93-100` (`parse_log_filter_from_request`)
+### LogsHandler::log_filter_params, parse_log_filter (private)
 
-Validates and parses log filter parameters from request.
+`log_filter_params` returns `InvalidRequest` if the request has no filter object. Filters that the cache does not support, such as those with block tags or a `blockHash`, are then forwarded unchanged. `parse_log_filter` turns all others into a `LogFilter`.
 
-**Parameters**:
-- `request: &JsonRpcRequest` - The request to parse
+---
 
-**Returns**: `Result<LogFilter, ProxyError>`
+### LogsHandler::merge_ranges (private)
 
-**Validation**: Returns `InvalidRequest` if params are missing or malformed
+Merges missing ranges with at most 4 cached blocks between them, and then the closest ones until at most 6 remain. Scattered gaps would otherwise cause an upstream request each. Cached logs in merged ranges are fetched again.
 
 ---
 
@@ -381,7 +379,8 @@ Caches logs received from upstream with batch processing.
 **Parameters**:
 - `logs_array: &[serde_json::Value]` - Array of log JSON objects
 - `filter: &LogFilter` - Filter used for the query
-- `current_tip: u64` - Chain tip from before the upstream request
+- `limits: FetchLimits` - The latest block of the provider that answered, and the newest block that may be marked as covered
+- `snapshot: CacheSnapshot` - State of the log cache from before the upstream request
 
 **Performance Optimization** (`logs.rs:388-405`):
 - For arrays > 1000 logs: Uses `spawn_blocking` with rayon parallel processing
@@ -395,7 +394,7 @@ Caches logs received from upstream with batch processing.
 5. **Conditional Stats Update**: Update statistics only if needed (rate-limited)
 6. **Mark Coverage**: Mark the blocks below the reorg safety window as fetched for this filter
 
-Steps 2, 4 and 6 are skipped if a log in the response could not be parsed.
+Steps 2, 4 and 6 are skipped if a log in the response could not be parsed. Nothing is cached if blocks were invalidated since the snapshot, or if it is unknown which blocks the provider has.
 
 **Note**: Defers stats updates to avoid performance penalty on every cache operation
 

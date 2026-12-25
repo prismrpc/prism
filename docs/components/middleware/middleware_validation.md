@@ -185,23 +185,24 @@ fn validate_log_filter(filter: &serde_json::Value) -> Result<(), ValidationError
 
 1. **Block Range Limit**: Maximum 10,000 blocks between `fromBlock` and `toBlock`
    - Prevents DoS via expensive queries
-   - Applies to both hex numbers and block tags
-   - Tags like `"latest"` treated as `u64::MAX` for comparison
+   - A range that starts after it ends is rejected
+   - Block tags, missing bounds and `blockHash` are accepted. If a range depends on the chain tip, `validate_log_range_at` checks it, see below
 
 2. **Topics Array Limit**: Maximum 4 topics in topics array
    - Ethereum specification limit
    - Prevents excessive filter complexity
 
 **Error Conditions:**
+- `ValidationError::InvalidBlockRange`: `fromBlock` is after `toBlock`
 - `ValidationError::BlockRangeTooLarge(u64)`: Range exceeds MAX_BLOCK_RANGE (10,000 blocks)
 - `ValidationError::TooManyTopics(usize)`: More than 4 topics specified
 
 **Configuration:**
 ```rust
-const MAX_BLOCK_RANGE: u64 = 10000;  // Line 70
+const MAX_BLOCK_RANGE: u64 = 10000;
 ```
 
-**File Reference:** Lines 67-89 in `crates/prism-core/src/middleware/validation.rs`
+**File Reference:** `validate_log_filter` in `crates/prism-core/src/middleware/validation.rs`
 
 **Valid Filter Example:**
 ```json
@@ -277,30 +278,31 @@ fn validate_block_parameter(param: &serde_json::Value) -> Result<(), ValidationE
 "0x" + ("f" * 67)  // Too long (>66 chars)
 ```
 
-#### `parse_block_number` (private)
+#### `parse_block_bound` (private)
 
 ```rust
-fn parse_block_number(value: &serde_json::Value) -> Result<u64, ValidationError>
+fn parse_block_bound(filter: &serde_json::Value, name: &str) -> Result<Option<BlockRef>, ValidationError>
 ```
 
-**Purpose:** Converts block parameter (tag or hex) to numeric block number for range validation.
-
-**Conversion Rules:**
-- `"latest"` → `u64::MAX` (treated as current chain tip)
-- `"pending"` → `u64::MAX` (treated as current chain tip)
-- `"earliest"` → `0` (genesis block)
-- `"safe"` → Must provide hex number (tag not converted)
-- `"finalized"` → Must provide hex number (tag not converted)
-- `"0x..."` → Parse as hexadecimal number
-- Decimal strings → Parse as decimal number (legacy support)
+**Purpose:** Reads `fromBlock` or `toBlock` of a log filter as a block number or tag. Returns `None` if the bound is missing or `null`.
 
 **Error Conditions:**
-- `ValidationError::InvalidBlockParameter`: Parse failure or invalid format
+- `ValidationError::InvalidBlockParameter`: Not a string, or neither a number nor a standard block tag
 
-**File Reference:** Lines 121-138 in `crates/prism-core/src/middleware/validation.rs`
+#### `validate_log_range_at`
 
-**Implementation Note:**
-This method is used internally by `validate_log_filter` to compute block ranges. It treats dynamic tags like `"latest"` as `u64::MAX` to ensure range validation works correctly without knowing the current block height.
+```rust
+pub fn validate_log_range_at(&self, latest_block: u64, finalized_block: u64) -> Result<(), ValidationError>
+```
+
+**Purpose:** Applies the block range limit to `eth_getLogs` filters with block tags or missing bounds. `ProxyEngine` calls it after `validate()` with the blocks from `ChainState`.
+
+**Resolution Rules:**
+- `"latest"`, `"pending"` and a missing bound → `latest_block`
+- `"safe"` and `"finalized"` → `finalized_block`
+- `"earliest"` → `0`
+
+If a block is not known yet (0), the range is not checked and the provider applies its own limit. The order of the bounds is not checked either, because the known blocks can be slightly outdated.
 
 ## Error Types
 
@@ -415,7 +417,7 @@ pub enum ValidationError {
    ├─ eth_getLogs
    │  ├─ Validate block range ≤ 10,000
    │  ├─ Validate topics array ≤ 4
-   │  └─ [FAIL] → BlockRangeTooLarge | TooManyTopics
+   │  └─ [FAIL] → InvalidBlockRange | BlockRangeTooLarge | TooManyTopics
    ├─ eth_getBlockByNumber
    │  ├─ Validate block parameter format
    │  └─ [FAIL] → InvalidBlockParameter

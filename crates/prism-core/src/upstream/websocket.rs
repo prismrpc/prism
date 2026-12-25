@@ -8,7 +8,7 @@ use crate::{
             json_block_to_records, json_log_to_log_record, json_receipt_to_receipt_record,
         },
         reorg_manager::ReorgManager,
-        types::{LogId, LogRecord},
+        types::{LogFilter, LogId, LogRecord},
         CacheManager, FetchGuard,
     },
     types::UpstreamConfig,
@@ -814,6 +814,9 @@ impl WebSocketHandler {
             "params": [with_hex_u64(block_number, std::string::ToString::to_string)]
         });
 
+        // The block can be replaced while its receipts are fetched.
+        let snapshot = cache_manager.log_cache.snapshot();
+
         let Some(receipts_response) = Self::send_json_request(
             http_client,
             url,
@@ -867,13 +870,11 @@ impl WebSocketHandler {
                     cache_manager.insert_logs_bulk_no_stats(log_records).await;
                     let insert_ms = t_insert.elapsed().as_millis();
 
-                    let mut stats_ms: u128 = 0;
+                    let t_stats = Instant::now();
                     if cache_manager.should_update_stats().await {
-                        let t_stats = Instant::now();
                         cache_manager.update_stats_on_demand().await;
-                        stats_ms = t_stats.elapsed().as_millis();
                     }
-                    Some((insert_ms, stats_ms))
+                    Some((insert_ms, t_stats.elapsed().as_millis()))
                 }
             };
 
@@ -896,7 +897,10 @@ impl WebSocketHandler {
             let (logs_result, receipts_result) = tokio::join!(logs_fut, receipts_fut);
 
             if has_all_logs {
-                cache_manager.log_cache.mark_range_covered(block_number, block_number);
+                cache_manager.log_cache.mark_filter_covered_since(
+                    &LogFilter::new(block_number, block_number),
+                    snapshot,
+                );
             }
 
             if let Some((insert_ms, stats_ms)) = logs_result {

@@ -662,7 +662,8 @@ pub fn json_params_to_log_filter(params: &Value) -> Option<LogFilter> {
     Some(log_filter)
 }
 
-/// Checks whether [`json_params_to_log_filter`] keeps every condition of an `eth_getLogs` filter.
+/// Checks whether [`json_params_to_log_filter`] can read an `eth_getLogs` filter and keeps every
+/// condition of it. It needs two block numbers, so filters with block tags are not exact.
 ///
 /// It drops what [`LogFilter`] cannot hold: lists of addresses, lists of alternatives for a topic,
 /// trailing `null` topics (which require a log to have at least that many topics) and `blockHash`.
@@ -696,7 +697,19 @@ pub fn is_exact_log_filter(params: &Value) -> bool {
     };
     let has_block_hash = filter.get("blockHash").is_some_and(|hash| !hash.is_null());
 
-    address_is_exact && topics_are_exact && !has_topics_anywhere && !has_block_hash
+    let has_block_numbers = ["fromBlock", "toBlock"].iter().all(|bound| {
+        filter
+            .get(bound)
+            .and_then(Value::as_str)
+            .and_then(parse_hex_or_decimal_u64)
+            .is_some()
+    });
+
+    has_block_numbers &&
+        address_is_exact &&
+        topics_are_exact &&
+        !has_topics_anywhere &&
+        !has_block_hash
 }
 
 #[cfg(test)]
@@ -2185,6 +2198,12 @@ mod tests {
         let address = format!("0x{}", "11".repeat(20));
         let topic = format!("0x{}", "22".repeat(32));
 
+        let with_blocks = |mut filter: Value| {
+            filter["fromBlock"] = json!("0x1");
+            filter["toBlock"] = json!("0x2");
+            json!([filter])
+        };
+
         for filter in [
             json!({}),
             json!({"address": null, "topics": null, "topicsAnywhere": null}),
@@ -2193,7 +2212,7 @@ mod tests {
             json!({"address": address, "topics": [topic, null, topic]}),
             json!({"topicsAnywhere": []}),
         ] {
-            assert!(is_exact_log_filter(&json!([filter])), "should be exact: {filter}");
+            assert!(is_exact_log_filter(&with_blocks(filter.clone())), "should be exact: {filter}");
         }
 
         for filter in [
@@ -2208,7 +2227,21 @@ mod tests {
             json!({"topicsAnywhere": [topic]}),
             json!({"blockHash": topic}),
         ] {
-            assert!(!is_exact_log_filter(&json!([filter])), "should not be exact: {filter}");
+            assert!(
+                !is_exact_log_filter(&with_blocks(filter.clone())),
+                "should not be exact: {filter}"
+            );
+        }
+
+        for filter in [
+            json!({}),
+            json!({"fromBlock": "0x1"}),
+            json!({"toBlock": "0x1"}),
+            json!({"fromBlock": "0x1", "toBlock": null}),
+            json!({"fromBlock": "0x1", "toBlock": "latest"}),
+            json!({"fromBlock": "earliest", "toBlock": "0x1"}),
+        ] {
+            assert!(!is_exact_log_filter(&json!([filter])), "needs two block numbers: {filter}");
         }
 
         assert!(!is_exact_log_filter(&json!([])));

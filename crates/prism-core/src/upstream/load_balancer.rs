@@ -160,8 +160,14 @@ impl LoadBalancer {
     /// all upstreams concurrently. Falls back to any healthy upstream if response time
     /// data is unavailable.
     pub async fn get_next_healthy_by_response_time(&self) -> Option<Arc<UpstreamEndpoint>> {
-        let upstreams = self.upstreams.load();
+        self.get_next_by_response_time_from(&self.upstreams.load()).await
+    }
 
+    /// Same as [`Self::get_next_healthy_by_response_time`], but selects from the given upstreams.
+    pub async fn get_next_by_response_time_from(
+        &self,
+        upstreams: &[Arc<UpstreamEndpoint>],
+    ) -> Option<Arc<UpstreamEndpoint>> {
         if upstreams.is_empty() {
             return None;
         }

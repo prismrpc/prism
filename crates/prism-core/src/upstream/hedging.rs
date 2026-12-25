@@ -199,7 +199,8 @@ impl HedgeExecutor {
         let upstream_name = Arc::clone(&upstream.config().name);
 
         match upstream.send_request(&request).await {
-            Ok(response) => {
+            Ok(mut response) => {
+                response.serving_upstream = Some(Arc::clone(&upstream_name));
                 if let Ok(latency_ms) = u64::try_from(start.elapsed().as_millis()) {
                     self.record_latency(&upstream_name, latency_ms);
                 }
@@ -233,7 +234,8 @@ impl HedgeExecutor {
             result = primary_future => {
                 let latency_ms = u64::try_from(start.elapsed().as_millis()).ok();
                 match result {
-                    Ok(response) => {
+                    Ok(mut response) => {
+                        response.serving_upstream = Some(Arc::clone(&primary_name));
                         if let Some(ms) = latency_ms {
                             self.record_latency(&primary_name, ms);
                             debug!(
@@ -281,7 +283,10 @@ impl HedgeExecutor {
 
             let task = async move {
                 match up.send_request(&req).await {
-                    Ok(resp) => Some((name, Ok(resp))),
+                    Ok(mut resp) => {
+                        resp.serving_upstream = Some(Arc::clone(&name));
+                        Some((name, Ok(resp)))
+                    }
                     Err(e) => Some((name, Err(e))),
                 }
             };
@@ -345,7 +350,10 @@ impl HedgeExecutor {
 
             let task = async move {
                 match up.send_request(&req).await {
-                    Ok(resp) => Some((name, Ok(resp))),
+                    Ok(mut resp) => {
+                        resp.serving_upstream = Some(Arc::clone(&name));
+                        Some((name, Ok(resp)))
+                    }
                     Err(e) => Some((name, Err(e))),
                 }
             };
