@@ -25,8 +25,7 @@ const FAILOVER_WINDOW: Duration = Duration::from_secs(45);
 /// 3. Hedged requests (if enabled and scoring disabled)
 /// 4. Response-time-aware selection (fallback)
 ///
-/// With scoring and with response-time-aware selection, a request that fails because of the
-/// upstream is sent to the next one.
+/// Without consensus, a request that fails because of the upstream is sent to the next one.
 pub struct SmartRouter;
 
 impl SmartRouter {
@@ -219,29 +218,26 @@ impl SmartRouter {
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        let capable_upstreams = ctx.get_capable_upstreams(request).await;
-
-        if capable_upstreams.is_empty() {
-            return Err(UpstreamError::NoHealthyUpstreams);
+        // The best upstream is asked first, and the others are its backups in this order
+        let mut candidates = ctx.get_capable_upstreams(request).await;
+        let mut upstreams = Vec::with_capacity(candidates.len());
+        while let Some(upstream) = Self::select_upstream(&candidates, ctx).await {
+            candidates.retain(|candidate| !Arc::ptr_eq(candidate, &upstream));
+            upstreams.push(upstream);
         }
+        let Some(primary) = upstreams.first() else {
+            return Err(UpstreamError::NoHealthyUpstreams);
+        };
 
-        let primary_name = capable_upstreams[0].config().name.clone();
+        let primary_name = Arc::clone(&primary.config().name);
         let start = Instant::now();
-
-        let mut result =
-            ctx.hedger.execute_hedged(Arc::new(request.clone()), capable_upstreams).await;
+        let result = ctx.hedger.execute_hedged(Arc::new(request.clone()), upstreams).await;
 
         let serving_name = match &result {
             Ok(response) => response.serving_upstream.as_ref().unwrap_or(&primary_name),
             Err(_) => &primary_name,
         };
         Self::record_outcome(serving_name, request, start.elapsed(), &result, ctx).await;
-
-        // The executor sets the upstream that answered, which can be a backup
-        if let Ok(ref mut response) = result {
-            response.serving_upstream.get_or_insert(primary_name);
-        }
-
         result
     }
 
