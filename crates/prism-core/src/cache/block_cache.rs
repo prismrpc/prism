@@ -306,7 +306,8 @@ impl BlockCache {
     ///
     /// Pass `canonical = true` only if the provider returned the block for its number. A block
     /// that was requested by hash can belong to an abandoned fork. It is then found by its hash,
-    /// but not by its number.
+    /// but not by its number, until a block above it proves that it is part of the chain: the
+    /// parent of a canonical block is canonical too.
     pub async fn insert_block(&self, header: BlockHeader, body: BlockBody, canonical: bool) {
         trace!(block = header.number, hash = ?header.hash, canonical, "inserting block");
         let body = Arc::new(body);
@@ -320,11 +321,18 @@ impl BlockCache {
         body: Option<Arc<BlockBody>>,
         canonical: bool,
     ) {
+        let mut canonical_blocks = Vec::new();
         {
             let mut lru = self.header_lru.write().await;
             self.headers_by_hash.insert(header.hash, Arc::clone(&header));
-            if canonical {
+            if canonical || self.has_canonical_child(&header) {
                 self.headers_by_number.insert(header.number, header.hash);
+                let ancestors = self.link_ancestors(&header);
+                canonical_blocks.push((Arc::clone(&header), body));
+                canonical_blocks.extend(ancestors.into_iter().map(|ancestor| {
+                    let body = self.bodies_by_hash.get(&ancestor.hash).map(|b| Arc::clone(&b));
+                    (ancestor, body)
+                }));
             }
             if let Some((hash, evicted)) = lru.push(header.hash, Arc::clone(&header)) {
                 if hash != header.hash {
@@ -334,10 +342,42 @@ impl BlockCache {
             }
         }
 
-        if canonical {
-            self.hot_window.write().await.insert(header.number, header, body);
+        if !canonical_blocks.is_empty() {
+            let mut hot_window = self.hot_window.write().await;
+            for (header, body) in canonical_blocks {
+                hot_window.insert(header.number, header, body);
+            }
         }
         self.stats_dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Checks whether the cached canonical block of the next height names this block as its parent.
+    fn has_canonical_child(&self, header: &BlockHeader) -> bool {
+        let child_hash = header
+            .number
+            .checked_add(1)
+            .and_then(|number| self.headers_by_number.get(&number).map(|hash| *hash));
+        child_hash
+            .and_then(|hash| self.get_header_by_hash(&hash))
+            .is_some_and(|child| child.parent_hash == header.hash)
+    }
+
+    /// Maps the numbers of the cached ancestors of a canonical block to their hashes.
+    ///
+    /// Stops at the first ancestor that is not cached or already mapped, and returns the others.
+    fn link_ancestors(&self, header: &BlockHeader) -> Vec<Arc<BlockHeader>> {
+        let mut linked = Vec::new();
+        let (mut number, mut hash) = (header.number, header.parent_hash);
+        while let Some(parent) = self.get_header_by_hash(&hash) {
+            let is_mapped = self.headers_by_number.get(&parent.number).is_some_and(|h| *h == hash);
+            if is_mapped || parent.number.checked_add(1) != Some(number) {
+                break;
+            }
+            self.headers_by_number.insert(parent.number, hash);
+            (number, hash) = (parent.number, parent.parent_hash);
+            linked.push(parent);
+        }
+        linked
     }
 
     async fn store_body(&self, body: Arc<BlockBody>) {
@@ -1121,6 +1161,60 @@ mod tests {
             .insert_block(create_test_header(1001, 3), create_test_body(3, 1), false)
             .await;
         assert!(cache.get_block_by_number(1001).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_block_above_proves_that_its_parents_are_canonical() {
+        let block = |number: u8| {
+            (create_test_header(u64::from(number), number), create_test_body(number, 1))
+        };
+        let hash_of = |cache: &BlockCache, number| {
+            cache.get_block_by_number(number).map(|(header, _)| header.hash)
+        };
+
+        // The parents were requested by hash before the block above them arrived
+        let cache = BlockCache::new(&BlockCacheConfig::default()).expect("valid config");
+        for number in [100, 99, 97] {
+            let (header, body) = block(number);
+            cache.insert_block(header, body, false).await;
+        }
+        assert_eq!(hash_of(&cache, 100), None);
+        let (header, body) = block(101);
+        cache.insert_block(header, body, true).await;
+        assert_eq!(hash_of(&cache, 100), Some([100; 32]));
+        assert_eq!(hash_of(&cache, 99), Some([99; 32]));
+        assert_eq!(hash_of(&cache, 97), None, "98 is missing in between");
+
+        // Requested by hash afterwards, like an indexer that walks the chain backwards. This
+        // also connects block 97
+        let (header, body) = block(98);
+        cache.insert_block(header, body, false).await;
+        assert_eq!(hash_of(&cache, 98), Some([98; 32]));
+        assert_eq!(hash_of(&cache, 97), Some([97; 32]));
+
+        // Another block of that height is not the parent of the canonical block
+        cache
+            .insert_block(create_test_header(98, 200), create_test_body(200, 1), false)
+            .await;
+        assert_eq!(hash_of(&cache, 98), Some([98; 32]));
+    }
+
+    #[tokio::test]
+    async fn test_block_above_replaces_a_parent_of_an_abandoned_fork() {
+        let cache = BlockCache::new(&BlockCacheConfig::default()).expect("valid config");
+        cache
+            .insert_block(create_test_header(100, 200), create_test_body(200, 1), true)
+            .await;
+        cache
+            .insert_block(create_test_header(100, 100), create_test_body(100, 2), false)
+            .await;
+
+        cache
+            .insert_block(create_test_header(101, 101), create_test_body(101, 1), true)
+            .await;
+
+        let (header, body) = cache.get_block_by_number(100).expect("canonical block");
+        assert_eq!((header.hash, body.transactions.len()), ([100; 32], 2));
     }
 
     #[tokio::test]

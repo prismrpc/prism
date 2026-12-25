@@ -223,7 +223,7 @@ async fn mock_provider_with_block() -> (mockito::ServerGuard, serde_json::Value,
     for (full, block) in [(false, &with_hashes), (true, &block)] {
         server
             .mock("POST", "/")
-            .match_body(mockito::Matcher::Regex(format!(r#"eth_getBlockBy.*{full}\]"#)))
+            .match_body(mockito::Matcher::Regex(format!(r"eth_getBlockBy.*{full}\]")))
             .with_header("content-type", "application/json")
             .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": block}).to_string())
             .create();

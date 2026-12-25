@@ -208,7 +208,7 @@ let cache = BlockCache::new(&config);
 Inserts a complete block. This is what the handlers and the WebSocket path use.
 
 - `canonical = true`: the provider returned the block for its number. It is found by number and hash and becomes part of the hot window.
-- `canonical = false`: the block was requested by hash and can belong to an abandoned fork. It is found by its hash only.
+- `canonical = false`: the block was requested by hash and can belong to an abandoned fork. It is found by its hash only, until it is known to be the parent of a canonical block. That is checked when either of the two is inserted, and needs no request.
 
 When `max_headers` or `max_bodies` is reached, the oldest entry is removed from the LRU cache and from the maps.
 
@@ -806,7 +806,7 @@ async fn handle_reorg(
 
 ### Canonical Chain Updates
 
-`insert_block(header, body, true)` replaces the number→hash mapping of that height. The replaced block can still be found by its hash until it is evicted or invalidated. Blocks inserted with `canonical = false` never change the mapping.
+`insert_block(header, body, true)` replaces the number→hash mapping of that height. The replaced block can still be found by its hash until it is evicted or invalidated. A block inserted with `canonical = false` changes the mapping only if the cached canonical block above it names it as its parent. Finality alone is no proof, because providers can return abandoned blocks by hash long after their height is final.
 
 ## Testing
 

@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * API keys with the scope `admin` are rejected for RPC requests with HTTP 403
 * Prism checks the configuration at the start and stops if it is invalid, for example without providers or with an empty `admin_token`
 * JSON-RPC error responses contain the `id` of the request. It used to be `null`
-* A block that was requested by hash is no longer used to answer requests for its number, because it can belong to an abandoned fork
+* A block that was requested by hash can belong to an abandoned fork. It is used to answer requests for its number only once a cached block above it names it as its parent
 
 ### Added
 * `prism-cli auth create --scope` creates keys for the admin API. `auth list` shows scope and methods
