@@ -422,7 +422,7 @@ impl From<ProxyError> for RangeError {
 
         match err {
             ProxyError::RateLimited => RangeError::RateLimited,
-            ProxyError::InvalidRequest(msg) | ProxyError::MethodNotSupported(msg) => {
+            ProxyError::InvalidParams(msg) | ProxyError::MethodNotSupported(msg) => {
                 RangeError::InvalidRequest(msg)
             }
             ProxyError::Validation(val_err) => RangeError::InvalidRequest(val_err.to_string()),
@@ -435,7 +435,7 @@ impl From<ProxyError> for RangeError {
                 UpstreamError::HttpError(code, msg) => {
                     RangeError::UpstreamError { code: Some(i32::from(code)), message: msg }
                 }
-                UpstreamError::RpcError(code, msg) => {
+                UpstreamError::RpcError(code, msg, _) => {
                     RangeError::UpstreamError { code: Some(code), message: msg }
                 }
                 UpstreamError::Network(req_err) => RangeError::NetworkError(req_err.to_string()),
@@ -615,7 +615,7 @@ mod tests {
     fn test_retryable_ranges() {
         let failures = vec![
             RangeFailure::new(100, 110, timeout_error()),
-            RangeFailure::new(200, 210, ProxyError::InvalidRequest("bad".into())),
+            RangeFailure::new(200, 210, ProxyError::InvalidParams("bad".into())),
             RangeFailure::new(300, 310, no_upstreams_error()),
         ];
 
@@ -648,12 +648,15 @@ mod tests {
         assert!(matches!(rate_limited, RangeError::RateLimited));
 
         // Test invalid request conversion
-        let invalid = RangeError::from(ProxyError::InvalidRequest("test".into()));
+        let invalid = RangeError::from(ProxyError::InvalidParams("test".into()));
         assert!(matches!(invalid, RangeError::InvalidRequest(_)));
 
         // Test RPC error conversion
-        let rpc_err =
-            RangeError::from(ProxyError::Upstream(UpstreamError::RpcError(-32000, "limit".into())));
+        let rpc_err = RangeError::from(ProxyError::Upstream(UpstreamError::RpcError(
+            -32000,
+            "limit".into(),
+            None,
+        )));
         assert!(matches!(rpc_err, RangeError::UpstreamError { code: Some(-32000), .. }));
     }
 

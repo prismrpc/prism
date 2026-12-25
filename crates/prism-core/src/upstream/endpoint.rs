@@ -217,8 +217,8 @@ impl UpstreamEndpoint {
             }
         };
 
-        if let Some(error) = &json_response.error {
-            let rpc_error = UpstreamError::RpcError(error.code, error.message.clone());
+        if let Some(error) = json_response.error {
+            let rpc_error = UpstreamError::RpcError(error.code, error.message, error.data);
             self.record_error(&rpc_error, is_cheap).await;
             return Err(rpc_error);
         }
@@ -432,7 +432,7 @@ impl UpstreamEndpoint {
                 }
 
                 let error_msg = match &e {
-                    UpstreamError::RpcError(code, message) => {
+                    UpstreamError::RpcError(code, message, _) => {
                         tracing::warn!(
                             upstream = %self.config.name,
                             code = code,

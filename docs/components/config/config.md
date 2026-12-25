@@ -117,16 +117,20 @@ Server binding configuration and request handling parameters.
 - `bind_address: String` - IP address to bind the server to (default: "127.0.0.1")
 - `bind_port: u16` - Port number for HTTP server (default: 3030)
 - `max_concurrent_requests: usize` - Maximum simultaneous requests (default: 100)
-- `request_timeout_seconds: u64` - Request timeout in seconds (default: 30)
+- `request_timeout_seconds: u64` - Time until a request is answered with an error, in seconds (default: 90)
 
 **Default Values (Lines 220-228 in `crates/prism-core/src/config/mod.rs`):**
 - `bind_address`: "127.0.0.1" (localhost only)
 - `bind_port`: 3030
 - `max_concurrent_requests`: 100
-- `request_timeout_seconds`: 30 seconds
+- `request_timeout_seconds`: 90 seconds
 
 **Functionality:**
-Controls server socket binding and request concurrency limits. The `bind_address` defaults to localhost for security, requiring explicit configuration for external access. The `max_concurrent_requests` parameter provides backpressure protection against overload.
+Controls server socket binding and request concurrency limits. The `bind_address` defaults to localhost for security, requiring explicit configuration for external access. The `max_concurrent_requests` parameter provides backpressure protection against overload. Further requests wait.
+
+`request_timeout_seconds` covers the whole request, including the wait for other requests and attempts with several providers. It should be longer than `timeout_seconds` of the providers. Otherwise a request that times out at one provider cannot be sent to another one, and Prism logs a warning at the start.
+
+Separately, a client has 10 seconds to send the body of a request.
 
 ### UpstreamProvider
 
@@ -861,7 +865,7 @@ environment = "production"
 bind_address = "0.0.0.0"  # Listen on all interfaces
 bind_port = 3030
 max_concurrent_requests = 500
-request_timeout_seconds = 60
+request_timeout_seconds = 90
 
 [upstreams]
 [[upstreams.providers]]
@@ -950,7 +954,7 @@ environment = "development"
 bind_address = "127.0.0.1"  # Localhost only
 bind_port = 3030
 max_concurrent_requests = 100
-request_timeout_seconds = 30
+request_timeout_seconds = 90
 
 [[upstreams.providers]]
 name = "infura-dev"
@@ -1239,14 +1243,14 @@ if config.metrics.enabled {
 - `logging.level`: "debug"
 - `logging.format`: "pretty"
 - `auth.enabled`: false
-- `request_timeout_seconds`: 30
+- `request_timeout_seconds`: 90
 
 **Production:**
 - `bind_address`: "0.0.0.0" or specific interface
 - `logging.level`: "info" or "warn"
 - `logging.format`: "json"
 - `auth.enabled`: true
-- `request_timeout_seconds`: 60
+- `request_timeout_seconds`: 90
 - Higher `max_concurrent_requests`
 - More frequent health checks
 
@@ -1275,7 +1279,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 | `server.bind_address` | "127.0.0.1" | String |
 | `server.bind_port` | 3030 | u16 |
 | `server.max_concurrent_requests` | 100 | usize |
-| `server.request_timeout_seconds` | 30 | u64 |
+| `server.request_timeout_seconds` | 90 | u64 |
 | `upstreams.providers[].weight` | 1 | u32 |
 | `upstreams.providers[].timeout_seconds` | 30 | u64 |
 | `upstreams.providers[].circuit_breaker_threshold` | 2 | u32 |

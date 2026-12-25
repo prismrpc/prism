@@ -764,12 +764,13 @@ fn validation_error_to_status_code(error: &ValidationError) -> StatusCode {
 }
 
 fn create_error_response(error: ValidationError) -> JsonRpcResponse {
+    let message = error.to_string();
     JsonRpcResponse {
         jsonrpc: "2.0".to_string(),
         result: None,
         error: Some(JsonRpcError {
-            code: -32600,  // Invalid Request
-            message: error.to_string(),
+            code: ProxyError::from(error).json_rpc_code(),
+            message,
             data: None,
         }),
         id: serde_json::json!(null),

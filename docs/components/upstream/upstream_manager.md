@@ -806,7 +806,7 @@ All errors are represented by the `UpstreamError` enum (`crates/prism-core/src/u
 1. **Timeout**: Request exceeded timeout duration
 2. **ConnectionFailed(String)**: Network connection failed
 3. **HttpError(u16, String)**: HTTP status error with code and message
-4. **RpcError(i32, String)**: JSON-RPC error with code and message
+4. **RpcError(i32, String, Option<Value>)**: JSON-RPC error with code and message
 5. **Network(reqwest::Error)**: Underlying network error
 6. **InvalidResponse(String)**: Response parsing failed
 7. **NoHealthyUpstreams**: No healthy upstreams available
@@ -833,7 +833,7 @@ Errors include contextual information:
 
 ```rust
 // RPC error includes code and message
-UpstreamError::RpcError(-32000, "execution reverted")
+UpstreamError::RpcError(-32000, "execution reverted", None)
 
 // HTTP error includes status code
 UpstreamError::HttpError(503, "Service Unavailable")

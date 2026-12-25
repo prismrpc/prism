@@ -577,7 +577,7 @@ The engine uses the `ProxyError` enum for all error conditions:
 
 ```rust
 pub enum ProxyError {
-    InvalidRequest(String),        // Malformed request
+    InvalidParams(String),         // Missing or malformed parameters
     MethodNotSupported(String),    // Method not in allowed list
     RateLimited,                   // Rate limit exceeded
     Validation(ValidationError),   // Failed validation checks
@@ -656,9 +656,9 @@ match engine.process_request(request).await {
         eprintln!("Rate limited");
         // Return 429 Too Many Requests
     }
-    Err(ProxyError::InvalidRequest(msg)) => {
+    Err(ProxyError::InvalidParams(msg)) => {
         // Client error: malformed request
-        eprintln!("Invalid request: {}", msg);
+        eprintln!("Invalid params: {}", msg);
         // Return 400 Bad Request
     }
 }
@@ -844,8 +844,8 @@ async fn rpc_handler(
         }
         Err(ProxyError::Validation(_)) |
         Err(ProxyError::MethodNotSupported(_)) |
-        Err(ProxyError::InvalidRequest(_)) => {
-            (StatusCode::BAD_REQUEST, "Invalid request").into_response()
+        Err(ProxyError::InvalidParams(_)) => {
+            (StatusCode::BAD_REQUEST, "Invalid params").into_response()
         }
         Err(ProxyError::RateLimited) => {
             (StatusCode::TOO_MANY_REQUESTS, "Rate limited").into_response()

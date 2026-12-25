@@ -162,7 +162,8 @@ impl RpcMockBuilder {
                     "id": 1,
                     "error": {
                         "code": code,
-                        "message": message
+                        "message": message,
+                        "data": {"method": method}
                     }
                 })
                 .to_string(),

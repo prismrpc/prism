@@ -20,7 +20,7 @@ environment = "production"
 bind_address = "0.0.0.0"
 bind_port = 3030
 max_concurrent_requests = 500
-request_timeout_seconds = 30
+request_timeout_seconds = 90
 
 [upstreams]
 

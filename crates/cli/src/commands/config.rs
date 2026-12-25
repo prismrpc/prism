@@ -189,7 +189,7 @@ fn generate_config(output: &str, force: bool) -> CliResult<()> {
 bind_address = "127.0.0.1"
 bind_port = 3030
 max_concurrent_requests = 100
-request_timeout_seconds = 30
+request_timeout_seconds = 90
 
 # Configure your RPC providers
 [[upstreams.providers]]
@@ -359,7 +359,7 @@ mod tests {
 bind_address = "127.0.0.1"
 bind_port = 3030
 max_concurrent_requests = 100
-request_timeout_seconds = 30
+request_timeout_seconds = 90
 
 # Configure your RPC providers
 [[upstreams.providers]]

@@ -20,7 +20,7 @@
 //!   │     - Topic counts      │
 //!   └─────────────────────────┘
 //!        │ ValidationError?
-//!        ├─> JSON-RPC -32600 (Invalid Request)
+//!        ├─> JSON-RPC -32600, -32601 or -32602
 //!        │
 //!        ▼
 //!   ┌─────────────────────────┐
@@ -149,7 +149,9 @@
 //!
 //! | Error Type              | JSON-RPC Code | Description                          |
 //! |-------------------------|---------------|--------------------------------------|
-//! | `ValidationError`       | -32600        | Invalid request format or parameters |
+//! | `ValidationError::InvalidVersion` | -32600 | Not a JSON-RPC 2.0 request       |
+//! | `ValidationError::MethodNotAllowed` | -32601 | Method not supported           |
+//! | Other `ValidationError`s | -32602       | Invalid parameters                   |
 //! | `AuthError::InvalidApiKey` | -32001     | API key not found or invalid         |
 //! | `AuthError::ExpiredApiKey` | -32001     | API key has expired                  |
 //! | `AuthError::MethodNotAllowed` | -32001  | Method not permitted for this key    |

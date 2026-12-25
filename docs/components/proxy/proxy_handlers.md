@@ -36,7 +36,7 @@ pub struct Handler {
 
 **Error Handling**:
 All handlers return `Result<JsonRpcResponse, ProxyError>` where `ProxyError` can be:
-- `InvalidRequest(String)` - Malformed parameters or invalid data
+- `InvalidParams(String)` - Malformed parameters or invalid data
 - `Upstream(Box<dyn Error>)` - Upstream RPC provider error
 - Other variants defined in `crates/prism-core/src/proxy/errors.rs:8-50`
 
@@ -79,7 +79,7 @@ Handles `eth_getBlockByNumber` JSON-RPC requests with intelligent caching for nu
 **Logic Flow**:
 1. **Special Tag Handling** (`blocks.rs:48-61`): Bypasses cache for special block tags (`latest`, `earliest`, `pending`, `safe`, `finalized`) and forwards directly to upstream since these values change over time.
 
-2. **Parameter Parsing** (`blocks.rs:63-68`): Parses hex-prefixed (`0x123`) or decimal block numbers. Returns `InvalidRequest` error for malformed numbers.
+2. **Parameter Parsing** (`blocks.rs:63-68`): Parses hex-prefixed (`0x123`) or decimal block numbers. Returns `InvalidParams` error for malformed numbers.
 
 3. **Cache Lookup** (`blocks.rs:70-83`): Checks `cache_manager.get_block_by_number()` for cached block header and body. On hit, converts to JSON via `block_header_and_body_to_json()` and returns immediately.
 
@@ -113,7 +113,7 @@ Handles `eth_getBlockByHash` JSON-RPC requests with caching based on block hash.
 ```
 
 **Logic Flow**:
-1. **Hash Validation** (`blocks.rs:108-126`): Extracts block hash from parameters, decodes hex string (stripping `0x` prefix), and validates it's exactly 32 bytes. Returns `InvalidRequest` for invalid hashes.
+1. **Hash Validation** (`blocks.rs:108-126`): Extracts block hash from parameters, decodes hex string (stripping `0x` prefix), and validates it's exactly 32 bytes. Returns `InvalidParams` for invalid hashes.
 
 2. **Cache Lookup** (`blocks.rs:127-140`): Uses `cache_manager.get_block_by_hash()` to check for cached block. Returns cached JSON on hit.
 
@@ -214,7 +214,7 @@ Main entry point for `eth_getLogs` requests with advanced partial-range cache su
 
 ### LogsHandler::log_filter_params, parse_log_filter (private)
 
-`log_filter_params` returns `InvalidRequest` if the request has no filter object. Filters that the cache does not support, such as those with block tags or a `blockHash`, are then forwarded unchanged. `parse_log_filter` turns all others into a `LogFilter`.
+`log_filter_params` returns `InvalidParams` if the request has no filter object. Filters that the cache does not support, such as those with block tags or a `blockHash`, are then forwarded unchanged. `parse_log_filter` turns all others into a `LogFilter`.
 
 ---
 
@@ -590,7 +590,7 @@ This pattern (seen in `logs.rs:410-412` and `transactions.rs:189-192`) rate-limi
 
 **From `ProxyError` enum** (`crates/prism-core/src/proxy/errors.rs:8-50`):
 
-1. **InvalidRequest(String)** - Used when:
+1. **InvalidParams(String)** - Used when:
    - Missing parameters (`blocks.rs:48-50`, `logs.rs:94-96`, `transactions.rs:53-57`)
    - Invalid parameter format (`blocks.rs:52-56`, `transactions.rs:59-62`)
    - Invalid block number (`blocks.rs:63-68`)
@@ -610,7 +610,7 @@ This pattern (seen in `logs.rs:410-412` and `transactions.rs:189-192`) rate-limi
 All handlers use the `?` operator to propagate errors up to the `ProxyEngine`, which converts them to appropriate JSON-RPC error responses.
 
 **Example error flow**:
-1. Handler returns `Err(ProxyError::InvalidRequest(...))`
+1. Handler returns `Err(ProxyError::InvalidParams(...))`
 2. Engine catches error in `process_request()`
 3. Converts to `JsonRpcResponse` with error field populated
 4. Returns to HTTP server layer for response serialization

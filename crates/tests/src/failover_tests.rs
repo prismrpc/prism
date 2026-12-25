@@ -196,7 +196,7 @@ async fn at_most_three_providers_are_tried() {
 
     let result = manager.send_request_auto(&call()).await;
 
-    assert!(matches!(result, Err(UpstreamError::RpcError(-32603, _))), "{result:?}");
+    assert!(matches!(result, Err(UpstreamError::RpcError(-32603, ..))), "{result:?}");
     let tried: usize = failing.iter().map(Provider::requests).sum();
     assert_eq!((tried, last.requests()), (3, 0));
 }
@@ -274,7 +274,7 @@ async fn errors_caused_by_the_request_do_not_count_against_the_provider() {
 
         for _ in 0..3 {
             match manager.send_request_auto(&call()).await {
-                Err(UpstreamError::RpcError(got_code, got_message)) => {
+                Err(UpstreamError::RpcError(got_code, got_message, _)) => {
                     assert_eq!((got_code, got_message.as_str()), (code, message));
                 }
                 other => panic!("{message}: the client should get this error, got {other:?}"),

@@ -375,7 +375,7 @@ impl Default for ServerConfig {
             bind_address: "127.0.0.1".to_string(),
             bind_port: 3030,
             max_concurrent_requests: 100,
-            request_timeout_seconds: 30,
+            request_timeout_seconds: default_request_timeout_seconds(),
         }
     }
 }
@@ -498,7 +498,7 @@ impl AppConfig {
             .set_default("server.bind_address", "127.0.0.1")?
             .set_default("server.bind_port", 3030)?
             .set_default("server.max_concurrent_requests", 100)?
-            .set_default("server.request_timeout_seconds", 30)?
+            .set_default("server.request_timeout_seconds", default_request_timeout_seconds())?
             .set_default("health_check.interval_seconds", 60)?
             .set_default("cache.enabled", true)?
             .set_default("cache.cache_ttl_seconds", 300)?
@@ -636,6 +636,18 @@ impl AppConfig {
 
         if self.server.max_concurrent_requests == 0 {
             return Err("Max concurrent requests must be greater than 0".to_string());
+        }
+
+        if self.server.request_timeout_seconds == 0 {
+            return Err("Request timeout must be greater than 0".to_string());
+        }
+        let slowest_provider = self.upstreams.providers.iter().map(|p| p.timeout_seconds).max();
+        if slowest_provider.is_some_and(|timeout| self.server.request_timeout_seconds <= timeout) {
+            warn!(
+                request_timeout_seconds = self.server.request_timeout_seconds,
+                "server.request_timeout_seconds is not longer than timeout_seconds of a provider, \
+                 so a request that times out there cannot be sent to another provider"
+            );
         }
 
         if self.server.bind_port == 0 {
@@ -815,6 +827,10 @@ mod tests {
     fn test_config_validation() {
         let mut config = AppConfig::default();
         assert!(config.validate().is_ok());
+
+        config.server.request_timeout_seconds = 0;
+        assert!(config.validate().is_err());
+        config.server.request_timeout_seconds = 90;
 
         // Test empty providers
         config.upstreams.providers.clear();

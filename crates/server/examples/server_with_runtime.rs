@@ -12,7 +12,7 @@ use prism_core::{
     runtime::{shutdown_signal, PrismRuntime},
 };
 use rustls::crypto::{ring::default_provider, CryptoProvider};
-use server::router;
+use server::router::{self, RpcState};
 use std::net::SocketAddr;
 
 #[tokio::main]
@@ -22,6 +22,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
 
     let config = AppConfig::load().map_err(|e| anyhow!("Invalid configuration: {e}"))?;
+    let limits = (config.server.max_concurrent_requests, config.request_timeout());
     let address = (config.server.bind_address.clone(), config.server.bind_port);
     let runtime = PrismRuntime::builder()
         .with_config(config)
@@ -33,7 +34,7 @@ async fn main() -> Result<()> {
         .route("/", post(router::handle_rpc))
         .route("/health", get(router::handle_health))
         .route("/metrics", get(router::handle_metrics))
-        .with_state(runtime.proxy_engine().clone());
+        .with_state(RpcState::new(runtime.proxy_engine().clone(), limits.0, limits.1));
     let listener = tokio::net::TcpListener::bind(address).await?;
     axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())

@@ -35,14 +35,14 @@ impl TransactionsHandler {
     /// Validates the transaction hash format and length before querying the cache or upstream.
     ///
     /// # Errors
-    /// Returns [`ProxyError::InvalidRequest`] if parameters are malformed or missing.
+    /// Returns [`ProxyError::InvalidParams`] if parameters are malformed or missing.
     /// Returns [`ProxyError::Upstream`] if upstream request fails.
     pub async fn handle_transaction_by_hash_request(
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
         let params = request.params.as_ref().ok_or_else(|| {
-            ProxyError::InvalidRequest("Missing parameters for eth_getTransactionByHash".into())
+            ProxyError::InvalidParams("Missing parameters for eth_getTransactionByHash".into())
         })?;
 
         let tx_hash = params
@@ -50,7 +50,7 @@ impl TransactionsHandler {
             .and_then(|arr| arr.first())
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                ProxyError::InvalidRequest("Invalid transaction hash parameter".into())
+                ProxyError::InvalidParams("Invalid transaction hash parameter".into())
             })?;
 
         let tx_hash_array = parse_hash(tx_hash)?;
@@ -89,14 +89,14 @@ impl TransactionsHandler {
     /// Validates the transaction hash format and length before querying.
     ///
     /// # Errors
-    /// Returns [`ProxyError::InvalidRequest`] if parameters are malformed or missing.
+    /// Returns [`ProxyError::InvalidParams`] if parameters are malformed or missing.
     /// Returns [`ProxyError::Upstream`] if upstream request fails.
     pub async fn handle_transaction_receipt_request(
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
         let params = request.params.as_ref().ok_or_else(|| {
-            ProxyError::InvalidRequest("Missing parameters for eth_getTransactionReceipt".into())
+            ProxyError::InvalidParams("Missing parameters for eth_getTransactionReceipt".into())
         })?;
 
         let tx_hash = params
@@ -104,7 +104,7 @@ impl TransactionsHandler {
             .and_then(|arr| arr.first())
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                ProxyError::InvalidRequest("Invalid transaction hash parameter".into())
+                ProxyError::InvalidParams("Invalid transaction hash parameter".into())
             })?;
 
         let tx_hash_array = parse_hash(tx_hash)?;

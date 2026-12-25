@@ -306,7 +306,7 @@ HttpError(u16, String)
 #### RPC Error
 ```rust
 #[error("RPC error: {0}")]
-RpcError(i32, String)
+RpcError(i32, String, Option<Value>)
 ```
 **Location**: Lines 11-12
 
@@ -519,7 +519,7 @@ fn is_client_error(error: &UpstreamError) -> bool {
     matches!(
         error,
         UpstreamError::InvalidRequest(_)
-        | UpstreamError::RpcError(-32600..=-32602, _)
+        | UpstreamError::RpcError(-32600..=-32602, ..)
     )
 }
 ```
@@ -783,8 +783,8 @@ fn categorize_error(err: &UpstreamError) -> &'static str {
         UpstreamError::ConnectionFailed(_) => "connection_failed",
         UpstreamError::HttpError(status, _) if *status >= 400 && *status < 500 => "client_error",
         UpstreamError::HttpError(status, _) if *status >= 500 => "server_error",
-        UpstreamError::RpcError(code, _) if *code >= -32699 && *code <= -32600 => "rpc_client_error",
-        UpstreamError::RpcError(_, _) => "rpc_server_error",
+        UpstreamError::RpcError(code, ..) if *code >= -32699 && *code <= -32600 => "rpc_client_error",
+        UpstreamError::RpcError(..) => "rpc_server_error",
         UpstreamError::Network(_) => "network_error",
         UpstreamError::InvalidResponse(_) => "invalid_response",
         UpstreamError::NoHealthyUpstreams => "no_upstreams",
@@ -826,7 +826,7 @@ Each `CircuitBreaker` instance consumes minimal memory:
 `UpstreamError` variants containing `String` allocate heap memory:
 - `ConnectionFailed(String)`
 - `HttpError(u16, String)`
-- `RpcError(i32, String)`
+- `RpcError(i32, String, Option<Value>)`
 - `InvalidResponse(String)`
 - `InvalidRequest(String)`
 - `ConcurrencyLimit(String)`

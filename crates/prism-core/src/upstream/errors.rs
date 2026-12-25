@@ -197,9 +197,9 @@ pub enum UpstreamError {
 
     /// JSON-RPC error returned by the upstream provider.
     ///
-    /// First field is the RPC error code, second is the error message.
+    /// The fields are the error code, the message and the optional `data` of the error.
     #[error("RPC error: {0}")]
-    RpcError(i32, String),
+    RpcError(i32, String, Option<serde_json::Value>),
 
     /// Network-level error from the underlying HTTP client.
     #[error("Network error: {0}")]
@@ -237,7 +237,7 @@ impl UpstreamError {
     #[must_use]
     pub fn rpc_category(&self) -> Option<RpcErrorCategory> {
         match self {
-            Self::RpcError(code, message) => {
+            Self::RpcError(code, message, _) => {
                 Some(RpcErrorCategory::from_code_and_message(*code, message))
             }
             _ => None,
@@ -266,7 +266,7 @@ impl UpstreamError {
                 (500..=599).contains(status) || *status == 429
             }
             // Check RPC error category for transient errors
-            Self::RpcError(_, _) => self.rpc_category().is_some_and(|cat| cat.is_transient()),
+            Self::RpcError(..) => self.rpc_category().is_some_and(|cat| cat.is_transient()),
             // All others are not transient
             _ => false,
         }
@@ -289,7 +289,7 @@ impl UpstreamError {
                 (400..=499).contains(status) && *status != 429
             }
             // Check RPC error category - client and execution errors are permanent
-            Self::RpcError(_, _) => self.rpc_category().is_some_and(|cat| !cat.is_transient()),
+            Self::RpcError(..) => self.rpc_category().is_some_and(|cat| !cat.is_transient()),
             // Concurrency limit and consensus failures could be retried
             // NoHealthyUpstreams should trigger fallback, not retry
             _ => false,
@@ -349,7 +349,7 @@ impl UpstreamError {
                 !matches!(status, 400 | 413 | 422 | 429)
             }
             // Check RPC error category
-            Self::RpcError(_, _) => {
+            Self::RpcError(..) => {
                 self.rpc_category().is_some_and(|cat| cat.should_penalize_upstream())
             }
             // Client errors, etc. are not the upstream's fault
@@ -474,7 +474,7 @@ mod tests {
             assert_eq!(category, RpcErrorCategory::RequestError, "{code} {message}");
             assert!(!category.should_penalize_upstream());
             assert!(!category.should_trigger_circuit_breaker());
-            assert!(!UpstreamError::RpcError(code, message.into()).should_try_next_upstream());
+            assert!(!UpstreamError::RpcError(code, message.into(), None).should_try_next_upstream());
         }
 
         // The contract chooses the reason of a revert
@@ -500,9 +500,9 @@ mod tests {
             UpstreamError::HttpError(503, String::new()),
             UpstreamError::HttpError(429, String::new()),
             UpstreamError::HttpError(401, String::new()),
-            UpstreamError::RpcError(-32603, "Internal error".into()),
-            UpstreamError::RpcError(-32005, "limit exceeded".into()),
-            UpstreamError::RpcError(-32016, "over rate limit".into()),
+            UpstreamError::RpcError(-32603, "Internal error".into(), None),
+            UpstreamError::RpcError(-32005, "limit exceeded".into(), None),
+            UpstreamError::RpcError(-32016, "over rate limit".into(), None),
         ] {
             assert!(error.should_try_next_upstream(), "{error:?}");
         }
@@ -511,8 +511,8 @@ mod tests {
             UpstreamError::ConcurrencyLimit("limit".into()),
             UpstreamError::NoHealthyUpstreams,
             UpstreamError::HttpError(400, String::new()),
-            UpstreamError::RpcError(-32601, "method not found".into()),
-            UpstreamError::RpcError(3, "execution reverted".into()),
+            UpstreamError::RpcError(-32601, "method not found".into(), None),
+            UpstreamError::RpcError(3, "execution reverted".into(), None),
         ] {
             assert!(!error.should_try_next_upstream(), "{error:?}");
         }
@@ -567,19 +567,19 @@ mod tests {
     #[test]
     fn test_upstream_error_rpc_category() {
         // Client error
-        let err = UpstreamError::RpcError(-32600, "Invalid Request".to_string());
+        let err = UpstreamError::RpcError(-32600, "Invalid Request".to_string(), None);
         assert_eq!(err.rpc_category(), Some(RpcErrorCategory::ClientError));
 
         // Provider error
-        let err = UpstreamError::RpcError(-32603, "Internal error".to_string());
+        let err = UpstreamError::RpcError(-32603, "Internal error".to_string(), None);
         assert_eq!(err.rpc_category(), Some(RpcErrorCategory::ProviderError));
 
         // Rate limit
-        let err = UpstreamError::RpcError(-32005, "Limit exceeded".to_string());
+        let err = UpstreamError::RpcError(-32005, "Limit exceeded".to_string(), None);
         assert_eq!(err.rpc_category(), Some(RpcErrorCategory::RateLimit));
 
         // Execution error
-        let err = UpstreamError::RpcError(-32000, "execution reverted".to_string());
+        let err = UpstreamError::RpcError(-32000, "execution reverted".to_string(), None);
         assert_eq!(err.rpc_category(), Some(RpcErrorCategory::ExecutionError));
 
         // Non-RPC error
@@ -602,15 +602,15 @@ mod tests {
         assert!(!UpstreamError::InvalidResponse("bad".into()).is_transient());
         assert!(!UpstreamError::HttpError(400, "Bad Request".into()).is_transient());
         assert!(!UpstreamError::HttpError(404, "Not Found".into()).is_transient());
-        assert!(!UpstreamError::RpcError(-32600, "Invalid Request".into()).is_transient());
+        assert!(!UpstreamError::RpcError(-32600, "Invalid Request".into(), None).is_transient());
 
         // RPC errors - transient
-        assert!(UpstreamError::RpcError(-32005, "Limit exceeded".into()).is_transient());
-        assert!(UpstreamError::RpcError(-32603, "Internal error".into()).is_transient());
+        assert!(UpstreamError::RpcError(-32005, "Limit exceeded".into(), None).is_transient());
+        assert!(UpstreamError::RpcError(-32603, "Internal error".into(), None).is_transient());
 
         // RPC errors - non-transient
-        assert!(!UpstreamError::RpcError(-32600, "Invalid Request".into()).is_transient());
-        assert!(!UpstreamError::RpcError(-32000, "execution reverted".into()).is_transient());
+        assert!(!UpstreamError::RpcError(-32600, "Invalid Request".into(), None).is_transient());
+        assert!(!UpstreamError::RpcError(-32000, "execution reverted".into(), None).is_transient());
     }
 
     #[test]
@@ -622,7 +622,7 @@ mod tests {
         assert!(UpstreamError::HttpError(401, "Unauthorized".into()).is_permanent());
         assert!(UpstreamError::HttpError(403, "Forbidden".into()).is_permanent());
         assert!(UpstreamError::HttpError(404, "Not Found".into()).is_permanent());
-        assert!(UpstreamError::RpcError(-32600, "Invalid Request".into()).is_permanent());
+        assert!(UpstreamError::RpcError(-32600, "Invalid Request".into(), None).is_permanent());
 
         // Non-permanent errors
         assert!(!UpstreamError::Timeout.is_permanent());
@@ -631,13 +631,13 @@ mod tests {
         assert!(!UpstreamError::CircuitBreakerOpen.is_permanent());
 
         // RPC errors - permanent
-        assert!(UpstreamError::RpcError(-32600, "Invalid Request".into()).is_permanent());
-        assert!(UpstreamError::RpcError(-32601, "Method not found".into()).is_permanent());
-        assert!(UpstreamError::RpcError(-32000, "execution reverted".into()).is_permanent());
+        assert!(UpstreamError::RpcError(-32600, "Invalid Request".into(), None).is_permanent());
+        assert!(UpstreamError::RpcError(-32601, "Method not found".into(), None).is_permanent());
+        assert!(UpstreamError::RpcError(-32000, "execution reverted".into(), None).is_permanent());
 
         // RPC errors - non-permanent (transient)
-        assert!(!UpstreamError::RpcError(-32005, "Limit exceeded".into()).is_permanent());
-        assert!(!UpstreamError::RpcError(-32603, "Internal error".into()).is_permanent());
+        assert!(!UpstreamError::RpcError(-32005, "Limit exceeded".into(), None).is_permanent());
+        assert!(!UpstreamError::RpcError(-32603, "Internal error".into(), None).is_permanent());
     }
 
     #[test]
@@ -656,22 +656,22 @@ mod tests {
         assert!(
             !UpstreamError::HttpError(429, "Too Many Requests".into()).should_penalize_upstream()
         );
-        assert!(
-            !UpstreamError::RpcError(-32600, "Invalid Request".into()).should_penalize_upstream()
-        );
+        assert!(!UpstreamError::RpcError(-32600, "Invalid Request".into(), None)
+            .should_penalize_upstream());
 
         // RPC errors - should penalize (provider errors)
-        assert!(UpstreamError::RpcError(-32603, "Internal error".into()).should_penalize_upstream());
-        assert!(UpstreamError::RpcError(-32001, "Server error".into()).should_penalize_upstream());
+        assert!(UpstreamError::RpcError(-32603, "Internal error".into(), None)
+            .should_penalize_upstream());
+        assert!(
+            UpstreamError::RpcError(-32001, "Server error".into(), None).should_penalize_upstream()
+        );
 
         // RPC errors - should not penalize (client/execution/rate limit)
-        assert!(
-            !UpstreamError::RpcError(-32600, "Invalid Request".into()).should_penalize_upstream()
-        );
-        assert!(
-            !UpstreamError::RpcError(-32005, "Limit exceeded".into()).should_penalize_upstream()
-        );
-        assert!(!UpstreamError::RpcError(-32000, "execution reverted".into())
+        assert!(!UpstreamError::RpcError(-32600, "Invalid Request".into(), None)
+            .should_penalize_upstream());
+        assert!(!UpstreamError::RpcError(-32005, "Limit exceeded".into(), None)
+            .should_penalize_upstream());
+        assert!(!UpstreamError::RpcError(-32000, "execution reverted".into(), None)
             .should_penalize_upstream());
     }
 }

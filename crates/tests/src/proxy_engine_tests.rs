@@ -771,6 +771,13 @@ async fn test_partial_logs_hit_passes_through_upstream_rpc_error() {
     let error = response.error.expect("Upstream error should reach the client");
     assert_eq!(error.code, -32602);
     assert_eq!(error.message, "query returned more than 10000 results");
+    assert_eq!(error.data, Some(json!({"method": "eth_getLogs"})));
+
+    mock.mock_rpc_error("eth_getCode", -32602, "missing trie node");
+    let request = JsonRpcRequest::new("eth_getCode", Some(json!(["0x0", "0x1"])), json!(1));
+    let response = engine.process_request(request).await.expect("the error is passed through");
+    let error = response.error.expect("the error is passed through");
+    assert_eq!(error.data, Some(json!({"method": "eth_getCode"})));
 }
 
 #[tokio::test]
