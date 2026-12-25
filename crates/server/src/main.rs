@@ -27,7 +27,6 @@ use tokio::{
     sync::{broadcast, watch},
     task::JoinSet,
 };
-use tower::limit::ConcurrencyLimitLayer;
 use tower_http::{compression::CompressionLayer, limit::RequestBodyLimitLayer};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
@@ -345,16 +344,19 @@ fn create_app_with_security(
         .layer(propagate_request_id_public)
         .layer(set_request_id_public);
 
-    let mut rpc = Router::new()
-        .route("/", post(router::handle_rpc))
-        .with_state(proxy_engine.clone());
+    let mut rpc =
+        Router::new()
+            .route("/", post(router::handle_rpc))
+            .with_state(router::RpcState::new(
+                proxy_engine.clone(),
+                config.server.max_concurrent_requests,
+                config.request_timeout(),
+            ));
 
     if let Some(api_auth) = api_key_auth {
         rpc = rpc
             .layer(axum_middleware::from_fn_with_state(api_auth, middleware::api_key_middleware));
     }
-
-    rpc = rpc.layer(ConcurrencyLimitLayer::new(config.server.max_concurrent_requests));
 
     // Limit request body size to 1MB to prevent memory exhaustion attacks
     rpc = rpc.layer(RequestBodyLimitLayer::new(1024 * 1024));

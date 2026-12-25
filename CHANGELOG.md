@@ -29,6 +29,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * If the RPC or the admin server fails, Prism stops with an error code
 * `wsConnected` in the admin API shows whether new blocks are received. It used to show whether a `wss_url` is configured
 * The library function `PrismRuntime::wait_for_shutdown` handles Ctrl+C and SIGTERM
+* `request_timeout_seconds` is enforced. It used to have no effect. A request that takes longer is answered with HTTP 504 and the JSON-RPC error `-32002`. The new default is 90 seconds. **If your configuration sets it to 30, raise it to more than `timeout_seconds` of your providers**, because otherwise a request that times out at one provider cannot be sent to another one
+* Prism does not start with `request_timeout_seconds = 0`
+* A client has 10 seconds to send the body of a request. After that it gets HTTP 408
+* JSON-RPC error codes tell what is wrong: `-32601` for methods that Prism does not support, `-32602` for invalid parameters, `-32600` for invalid requests and `-32700` for invalid JSON. Most of these errors used to have the code `-32603`
+* An empty batch is answered with the error `-32600` instead of an empty list
+* Responses have either `result` or `error`. They used to have both, one of them `null`
+* In the library, `ProxyError::InvalidRequest` is now `InvalidParams`, `UpstreamError::RpcError` has the `data` of the error as a third field, and `handle_rpc` of the server crate needs an `RpcState`
 * Prism does not start with `admin_token = "***"`, which is what a configuration export without secrets contains
 
 ### Added
@@ -84,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Enabling the admin API made a shutdown cut off running RPC requests
 * `PrismRuntime::wait_for_shutdown` never returned
 * The list of blocks that are being fetched was never cleaned up, and a request that gave up waiting for a block could cause it to be fetched twice
+* Current versions of ethers and web3.py rejected every answer, because successful answers contained `"error": null`
+* Clients that did not send the body of their request could block the RPC endpoint for all others, up to forever
+* The `data` of a provider's JSON-RPC error was removed. It can contain, for example, the block range that the provider suggests for `eth_getLogs`
+* Requests without parameters were sent to providers with `"params": null`, which JSON-RPC does not allow
+* A body that is not valid JSON is answered with a JSON-RPC error instead of plain text
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
 ## [Released]

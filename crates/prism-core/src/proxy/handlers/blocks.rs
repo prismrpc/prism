@@ -37,21 +37,21 @@ impl BlocksHandler {
     /// not found.
     ///
     /// # Errors
-    /// Returns [`ProxyError::InvalidRequest`] if parameters are malformed or missing.
+    /// Returns [`ProxyError::InvalidParams`] if parameters are malformed or missing.
     /// Returns [`ProxyError::Upstream`] if upstream request fails.
     pub async fn handle_block_by_number_request(
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
         let params = request.params.as_ref().ok_or_else(|| {
-            ProxyError::InvalidRequest("Missing parameters for eth_getBlockByNumber".into())
+            ProxyError::InvalidParams("Missing parameters for eth_getBlockByNumber".into())
         })?;
 
         let block_param = params
             .as_array()
             .and_then(|arr| arr.first())
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ProxyError::InvalidRequest("Invalid block parameter".into()))?;
+            .ok_or_else(|| ProxyError::InvalidParams("Invalid block parameter".into()))?;
 
         if BlockTag::is_tag(block_param) {
             debug!(block_tag = block_param, "forwarding special block tag to upstream");
@@ -59,7 +59,7 @@ impl BlocksHandler {
         }
 
         let block_number = BlockParameter::parse_number(block_param)
-            .ok_or_else(|| ProxyError::InvalidRequest("Invalid block number".into()))?;
+            .ok_or_else(|| ProxyError::InvalidParams("Invalid block number".into()))?;
 
         let cached = self.ctx.cache_manager.get_block_by_number(block_number);
         if let Some(block_json) = cached.and_then(|block| self.block_from_cache(&block, params)) {
@@ -93,21 +93,21 @@ impl BlocksHandler {
     /// Validates the hash format and length before querying the cache or upstream.
     ///
     /// # Errors
-    /// Returns [`ProxyError::InvalidRequest`] if parameters are malformed or missing.
+    /// Returns [`ProxyError::InvalidParams`] if parameters are malformed or missing.
     /// Returns [`ProxyError::Upstream`] if upstream request fails.
     pub async fn handle_block_by_hash_request(
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
         let params = request.params.as_ref().ok_or_else(|| {
-            ProxyError::InvalidRequest("Missing parameters for eth_getBlockByHash".into())
+            ProxyError::InvalidParams("Missing parameters for eth_getBlockByHash".into())
         })?;
 
         let block_hash = params
             .as_array()
             .and_then(|arr| arr.first())
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ProxyError::InvalidRequest("Invalid block hash parameter".into()))?;
+            .ok_or_else(|| ProxyError::InvalidParams("Invalid block hash parameter".into()))?;
 
         let block_hash_array = parse_hash(block_hash)?;
 

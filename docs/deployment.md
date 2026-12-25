@@ -390,7 +390,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_read_timeout 60s;
+        proxy_read_timeout 100s;  # longer than request_timeout_seconds
     }
 }
 ```

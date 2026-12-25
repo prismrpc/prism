@@ -53,23 +53,19 @@ impl SharedContext {
                 response.cache_status = Some(CacheStatus::Miss);
                 Ok(response)
             }
-            Err(UpstreamError::RpcError(code, message)) => {
-                self.metrics_collector.record_upstream_error_typed(
-                    "upstream",
-                    &UpstreamError::RpcError(code, message.clone()),
-                );
+            Err(e) => {
+                self.metrics_collector.record_upstream_error_typed("upstream", &e);
+                let UpstreamError::RpcError(code, message, data) = e else {
+                    return Err(e.into());
+                };
                 Ok(JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION_COW,
                     result: None,
-                    error: Some(JsonRpcError { code, message, data: None }),
+                    error: Some(JsonRpcError { code, message, data }),
                     id: Arc::clone(&request.id),
                     cache_status: Some(CacheStatus::Miss),
                     serving_upstream: None,
                 })
-            }
-            Err(e) => {
-                self.metrics_collector.record_upstream_error_typed("upstream", &e);
-                Err(e.into())
             }
         }
     }

@@ -741,7 +741,7 @@ pub enum UpstreamError {
     HttpError(u16, String),
 
     #[error("RPC error: {0}")]
-    RpcError(i32, String),
+    RpcError(i32, String, Option<Value>),
 
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
@@ -776,9 +776,9 @@ pub enum UpstreamError {
    - Fields: `(status_code, response_body)`
    - Example: `HttpError(429, "Rate limit exceeded")`
 
-4. **`RpcError(i32, String)`**: JSON-RPC error response
+4. **`RpcError(i32, String, Option<Value>)`**: JSON-RPC error response
    - Fields: `(error_code, error_message)`
-   - Example: `RpcError(-32000, "insufficient funds")`
+   - Example: `RpcError(-32000, "insufficient funds", None)`
 
 5. **`Network(reqwest::Error)`**: Network-level error
    - Automatically converted from `reqwest::Error` via `#[from]`

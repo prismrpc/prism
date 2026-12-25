@@ -123,7 +123,7 @@ impl MetricsState for UpstreamError {
             Self::Timeout => "timeout",
             Self::ConnectionFailed(_) => "connection_failed",
             Self::HttpError(_, _) => "http_error",
-            Self::RpcError(code, message) => {
+            Self::RpcError(code, message, _) => {
                 match RpcErrorCategory::from_code_and_message(*code, message) {
                     RpcErrorCategory::ClientError => "rpc_client_error",
                     RpcErrorCategory::ProviderError => "rpc_provider_error",
@@ -148,7 +148,7 @@ impl MetricsState for UpstreamError {
 
         match self {
             Self::Timeout | Self::Network(_) | Self::ConcurrencyLimit(_) => 0.5,
-            Self::RpcError(code, message) => {
+            Self::RpcError(code, message, _) => {
                 match RpcErrorCategory::from_code_and_message(*code, message) {
                     RpcErrorCategory::ClientError |
                     RpcErrorCategory::ExecutionError |
@@ -226,7 +226,7 @@ impl MetricsState for AuthError {
 impl MetricsState for ProxyError {
     fn as_metric_str(&self) -> &'static str {
         match self {
-            Self::InvalidRequest(_) => "invalid_request",
+            Self::InvalidParams(_) => "invalid_params",
             Self::MethodNotSupported(_) => "method_not_supported",
             Self::RateLimited => "rate_limited",
             Self::Validation(_) => "validation_error",
@@ -237,7 +237,7 @@ impl MetricsState for ProxyError {
 
     fn as_gauge_value(&self) -> f64 {
         match self {
-            Self::InvalidRequest(_) |
+            Self::InvalidParams(_) |
             Self::MethodNotSupported(_) |
             Self::RateLimited |
             Self::Validation(_) => 0.5,
@@ -1262,11 +1262,8 @@ mod tests {
 
     #[test]
     fn test_proxy_error_metrics() {
-        assert_eq!(
-            ProxyError::InvalidRequest("test".to_string()).as_metric_str(),
-            "invalid_request"
-        );
-        assert_eq!(ProxyError::InvalidRequest("test".to_string()).as_gauge_value(), 0.5);
+        assert_eq!(ProxyError::InvalidParams("test".to_string()).as_metric_str(), "invalid_params");
+        assert_eq!(ProxyError::InvalidParams("test".to_string()).as_gauge_value(), 0.5);
 
         assert_eq!(ProxyError::RateLimited.as_metric_str(), "rate_limited");
         assert_eq!(ProxyError::RateLimited.as_gauge_value(), 0.5);

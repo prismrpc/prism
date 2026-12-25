@@ -30,7 +30,7 @@ The `ProxyError` enum represents all error conditions that can occur during prox
 
 ```rust
 pub enum ProxyError {
-    InvalidRequest(String),
+    InvalidParams(String),
     MethodNotSupported(String),
     RateLimited,
     Validation(ValidationError),
@@ -41,21 +41,15 @@ pub enum ProxyError {
 
 ### Error Variants
 
-#### InvalidRequest
+#### InvalidParams
 
-**Purpose**: Indicates malformed or structurally invalid JSON-RPC requests.
+**Purpose**: The parameters of a request are missing or malformed.
 
-**When it occurs**:
-- Invalid JSON-RPC structure
-- Missing required fields
-- Malformed parameters
-
-**Error message format**: `"Invalid request: {details}"`
+**Error message format**: `"Invalid params: {details}"`
 
 **Example scenarios**:
-- Non-array params when array expected
-- Missing `jsonrpc` field
-- Invalid parameter types
+- No parameters for a method that needs them
+- A block or transaction hash that is not `0x` and 32 bytes in hex
 
 #### MethodNotSupported
 
@@ -155,35 +149,39 @@ pub enum ProxyError {
 
 ### Error Code Mapping
 
-| ProxyError Variant | JSON-RPC Code | Description |
-|-------------------|---------------|-------------|
-| `InvalidRequest` | -32600 | Invalid Request |
-| `MethodNotSupported` | -32601 | Method not found |
-| `RateLimited` | -32603 | Internal error |
-| `Validation` | -32603 | Internal error |
-| `Upstream` | -32603 | Internal error |
-| `Internal` | -32603 | Internal error |
+`ProxyError::json_rpc_code` returns the code. It is the same for single requests and in batches.
+
+| Problem | HTTP status | JSON-RPC code |
+|---------|-------------|---------------|
+| The body is not valid JSON | 400 | -32700 |
+| The body is not a JSON-RPC 2.0 request, or an empty or too large batch | 400 | -32600 |
+| Wrong `Content-Type` | 415 | -32600 |
+| The body did not arrive within 10 seconds | 408 | -32600 |
+| `MethodNotSupported`, or `Validation` because of the method | 400 | -32601 |
+| `InvalidParams`, or `Validation` because of the parameters | 400 | -32602 |
+| `Upstream`, `Internal` | 400 | -32603 |
+| The request took longer than `server.request_timeout_seconds` | 504 | -32002 |
+| Limit of the API key reached | 429 | -32005 |
+| Method not allowed for the API key | 403 | -32001 |
+
+The HTTP status applies to single requests. A batch is answered with 200, and each failed request in it has its own error. If a request in a batch takes too long, the answers of the others are still returned.
+
+A JSON-RPC error of the provider is passed on with its code, message and `data`, and with the status 200.
 
 ### JSON-RPC Error Response Structure
 
 ```json
 {
   "jsonrpc": "2.0",
-  "result": null,
   "error": {
-    "code": -32600,
-    "message": "Invalid request: missing params",
-    "data": null
+    "code": -32602,
+    "message": "Invalid params: Missing parameters for eth_getBlockByHash"
   },
-  "id": null,
-  "cache_status": null
+  "id": 1
 }
 ```
 
-### HTTP Status Codes
-
-- All errors return HTTP `400 BAD_REQUEST`
-- All errors set `x-cache-status: MISS` header
+A response has either `result` or `error`, never both. All errors set the header `x-cache-status: MISS`.
 
 ### Standard JSON-RPC Error Codes
 
@@ -403,32 +401,10 @@ pub async fn handle_request(request: JsonRpcRequest) -> Result<JsonRpcResponse, 
 Errors are converted to JSON-RPC responses in the router:
 
 ```rust
-// In router/mod.rs
-match proxy_engine.process_request(request).await {
-    Ok(response) => {
-        // Return success response
-        (StatusCode::OK, Json(response))
-    }
-    Err(e) => {
-        // Convert ProxyError to JSON-RPC error
-        let error_response = JsonRpcResponse {
-            jsonrpc: "2.0".to_string(),
-            result: None,
-            error: Some(JsonRpcError {
-                code: match e {
-                    ProxyError::InvalidRequest(_) => -32600,
-                    ProxyError::MethodNotSupported(_) => -32601,
-                    _ => -32603,
-                },
-                message: e.to_string(),
-                data: None,
-            }),
-            id: serde_json::Value::Null,
-            cache_status: None,
-        };
-        (StatusCode::BAD_REQUEST, Json(error_response))
-    }
-}
+let response = match proxy_engine.process_request(request).await {
+    Ok(response) => response,
+    Err(e) => JsonRpcResponse::error(e.json_rpc_code(), e.to_string(), id),
+};
 ```
 
 ### Validation Error Wrapping

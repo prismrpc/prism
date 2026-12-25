@@ -14,7 +14,7 @@ environment = "development"
 bind_address = "127.0.0.1"
 bind_port = 3030
 max_concurrent_requests = 100
-request_timeout_seconds = 30
+request_timeout_seconds = 90
 
 # Admin API disabled by default for core development
 # Use config/development.admin.toml to enable admin API

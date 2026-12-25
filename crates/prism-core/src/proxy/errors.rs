@@ -2,8 +2,9 @@ use crate::{middleware::validation::ValidationError, upstream::errors::UpstreamE
 
 #[derive(Debug, thiserror::Error)]
 pub enum ProxyError {
-    #[error("Invalid request: {0}")]
-    InvalidRequest(String),
+    /// The parameters are missing or malformed.
+    #[error("Invalid params: {0}")]
+    InvalidParams(String),
 
     #[error("Method not supported: {0}")]
     MethodNotSupported(String),
@@ -20,6 +21,28 @@ pub enum ProxyError {
 
     #[error("Internal error: {0}")]
     Internal(String),
+}
+
+impl ProxyError {
+    /// Returns the JSON-RPC error code that tells a client what went wrong.
+    #[must_use]
+    pub fn json_rpc_code(&self) -> i32 {
+        match self {
+            Self::InvalidParams(_) => -32602,
+            Self::MethodNotSupported(_) => -32601,
+            Self::RateLimited => -32005,
+            Self::Validation(e) => match e {
+                ValidationError::InvalidVersion(_) => -32600,
+                ValidationError::InvalidMethod(_) | ValidationError::MethodNotAllowed(_) => -32601,
+                ValidationError::InvalidBlockParameter(_) |
+                ValidationError::InvalidBlockRange { .. } |
+                ValidationError::BlockRangeTooLarge(_) |
+                ValidationError::TooManyTopics(_) |
+                ValidationError::InvalidBlockHash => -32602,
+            },
+            Self::Upstream(_) | Self::Internal(_) => -32603,
+        }
+    }
 }
 
 impl From<ValidationError> for ProxyError {

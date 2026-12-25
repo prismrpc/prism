@@ -67,7 +67,7 @@ impl LogsHandler {
     /// cache hits, empty results, partial hits, and complete misses.
     ///
     /// # Errors
-    /// Returns [`ProxyError::InvalidRequest`] if filter parameters are invalid.
+    /// Returns [`ProxyError::InvalidParams`] if filter parameters are invalid.
     /// Returns [`ProxyError::Upstream`] if upstream requests fail.
     pub async fn handle_advanced_logs_request(
         &self,
@@ -163,20 +163,20 @@ impl LogsHandler {
     /// Returns the parameters of a request if they contain a filter object.
     fn log_filter_params(request: &JsonRpcRequest) -> Result<&serde_json::Value, ProxyError> {
         let params = request.params.as_ref().ok_or_else(|| {
-            ProxyError::InvalidRequest("Missing parameters for eth_getLogs".into())
+            ProxyError::InvalidParams("Missing parameters for eth_getLogs".into())
         })?;
 
         if params.get(0).is_some_and(serde_json::Value::is_object) {
             Ok(params)
         } else {
-            Err(ProxyError::InvalidRequest("Invalid log filter parameters".into()))
+            Err(ProxyError::InvalidParams("Invalid log filter parameters".into()))
         }
     }
 
     /// Parses a log filter that has two block numbers.
     fn parse_log_filter(params: &serde_json::Value) -> Result<LogFilter, ProxyError> {
         crate::cache::converter::json_params_to_log_filter(params)
-            .ok_or_else(|| ProxyError::InvalidRequest("Invalid log filter parameters".into()))
+            .ok_or_else(|| ProxyError::InvalidParams("Invalid log filter parameters".into()))
     }
 
     fn record_cache_hit(&self) {
@@ -314,11 +314,11 @@ impl LogsHandler {
             .await
         {
             Ok(logs) => logs,
-            Err(ProxyError::Upstream(UpstreamError::RpcError(code, message))) => {
+            Err(ProxyError::Upstream(UpstreamError::RpcError(code, message, data))) => {
                 return Ok(JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION_COW,
                     result: None,
-                    error: Some(JsonRpcError { code, message, data: None }),
+                    error: Some(JsonRpcError { code, message, data }),
                     id: Arc::clone(&request.id),
                     cache_status: Some(CacheStatus::Miss),
                     serving_upstream: None,
@@ -663,7 +663,7 @@ impl LogsHandler {
     /// Extracts the log array from an upstream range response.
     fn into_range_logs(response: JsonRpcResponse) -> Result<Vec<serde_json::Value>, ProxyError> {
         if let Some(error) = response.error {
-            return Err(UpstreamError::RpcError(error.code, error.message).into());
+            return Err(UpstreamError::RpcError(error.code, error.message, error.data).into());
         }
 
         match response.result {
@@ -1411,7 +1411,7 @@ mod tests {
     }
 
     fn invalid_request_error() -> ProxyError {
-        ProxyError::InvalidRequest("bad request".to_string())
+        ProxyError::InvalidParams("bad request".to_string())
     }
 
     #[test]
