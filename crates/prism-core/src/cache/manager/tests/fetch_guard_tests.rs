@@ -131,18 +131,50 @@ async fn test_fetch_guard_multiple_different_blocks() {
 }
 
 #[tokio::test]
-async fn test_cleanup_fetch_state_helper() {
+async fn test_background_worker_cleans_up_finished_fetches() {
     let cache = create_test_cache_manager();
+    let (shutdown_tx, _) = tokio::sync::broadcast::channel(1);
+    cache.start_all_background_tasks(&shutdown_tx);
 
-    // Manually create state
-    cache.inflight.insert(
-        1100,
-        InflightFetch { semaphore: Arc::new(Semaphore::new(1)), started_at: Instant::now() },
-    );
-    cache.blocks_being_fetched.insert(1100);
+    drop(cache.try_begin_fetch(100).expect("first fetch"));
+    let waited = tokio::time::timeout(Duration::from_secs(2), async {
+        while cache.get_fetch_state() != (0, 0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(waited.await.is_ok(), "still there: {:?}", cache.get_fetch_state());
+}
 
-    cache.cleanup_fetch_state(1100);
+#[tokio::test]
+async fn test_giving_up_does_not_release_the_fetch_of_another_task() {
+    let cache = create_test_cache_manager();
+    let running = cache.try_begin_fetch(700).expect("first fetch");
 
-    assert!(!cache.inflight.contains_key(&1100));
-    assert!(!cache.blocks_being_fetched.contains(&1100));
+    assert!(cache.begin_fetch_with_timeout(700, Duration::from_millis(10)).await.is_none());
+    assert!(cache.is_block_being_fetched(700));
+    assert!(cache.try_begin_fetch(700).is_none(), "the block is fetched twice");
+
+    drop(running);
+    cache.flush_pending_cleanups();
+    assert_eq!(cache.get_fetch_state(), (0, 0));
+}
+
+#[tokio::test]
+async fn test_cleanup_keeps_the_state_of_a_waiting_task() {
+    let cache = create_test_cache_manager();
+    let first = cache.try_begin_fetch(700).expect("first fetch");
+    let waiting = tokio::spawn({
+        let cache = Arc::clone(&cache);
+        async move { cache.begin_fetch_with_timeout(700, Duration::from_secs(2)).await }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    drop(first);
+    cache.flush_pending_cleanups();
+    let second = waiting.await.expect("task").expect("second fetch");
+    assert!(cache.try_begin_fetch(700).is_none(), "the block is fetched twice");
+
+    drop(second);
+    cache.flush_pending_cleanups();
+    assert_eq!(cache.get_fetch_state(), (0, 0));
 }

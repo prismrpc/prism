@@ -489,7 +489,8 @@ impl UpstreamEndpoint {
     ///
     /// # Errors
     ///
-    /// Returns an error if the WebSocket connection fails or the subscription request fails.
+    /// Returns an error if the WebSocket connection or the subscription fails, or if the
+    /// connection ends before it was of any use. `Ok(())` means that a working connection ended.
     pub async fn subscribe_to_new_heads(
         &self,
         cache_manager: Arc<CacheManager>,
@@ -498,6 +499,12 @@ impl UpstreamEndpoint {
         self.websocket_handler
             .subscribe_to_new_heads(cache_manager, reorg_manager)
             .await
+    }
+
+    /// Returns whether new blocks are currently received via WebSocket.
+    #[must_use]
+    pub fn is_websocket_connected(&self) -> bool {
+        self.websocket_handler.is_subscribed()
     }
 
     /// Returns whether a WebSocket subscription should be attempted.

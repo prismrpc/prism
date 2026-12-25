@@ -25,9 +25,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The health check sends one more request to the provider with the highest block, or two if there were several new blocks since the last one
 * The chain tip only goes back if a known block was replaced, or if all providers are below it in two health checks. Lower block numbers of slower providers are ignored
 * The library no longer has `ReorgManagerConfig::coalesce_window_ms`, `ChainState::update_head_hash` and `ReorgInfo`
+* On shutdown, running requests are finished also if the admin API is enabled. After 30 seconds they are cut off. There used to be no limit without the admin API
+* If the RPC or the admin server fails, Prism stops with an error code
+* `wsConnected` in the admin API shows whether new blocks are received. It used to show whether a `wss_url` is configured
+* The library function `PrismRuntime::wait_for_shutdown` handles Ctrl+C and SIGTERM
 * Prism does not start with `admin_token = "***"`, which is what a configuration export without secrets contains
 
 ### Added
+* `PrismRuntime::shutdown_handle` stops the runtime from another task, and `start_head_subscriptions` keeps the WebSocket subscriptions of all providers running
 * `prism-cli auth create --scope` creates keys for the admin API. `auth list` shows scope and methods
 * `prism-cli auth stats` shows the usage of each key. It used to print only a heading
 * `prism-cli auth update-limits` can change the daily limit, and keeps the limits that are not given
@@ -71,6 +76,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Several reorganizations within 100 ms could leave replaced blocks in the cache
 * A new block could be cached although it had been replaced while it was fetched, or with the receipts of another block at the same height
 * An impossible block number from a provider could stop the handling of reorganizations until a restart
+* A WebSocket connection that stopped delivering blocks without being closed was never noticed. Prism now checks quiet connections and connects again
+* A rejected `eth_subscribe` was ignored, so no new blocks arrived until a restart
+* A provider that closes WebSocket connections right after opening them got about ten new ones per second
+* The cache was never cleaned up after `cleanup_every_n_blocks`, only by time
+* The `ws_url` of providers added with the admin API was rejected or not used
+* Enabling the admin API made a shutdown cut off running RPC requests
+* `PrismRuntime::wait_for_shutdown` never returned
+* The list of blocks that are being fetched was never cleaned up, and a request that gave up waiting for a block could cause it to be fetched twice
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
 ## [Released]

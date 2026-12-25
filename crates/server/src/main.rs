@@ -4,7 +4,7 @@ use anyhow::Result;
 use axum::{
     middleware as axum_middleware,
     routing::{get, post},
-    serve, Router,
+    Router,
 };
 use prism_core::{
     auth::repository::SqliteRepository,
@@ -14,15 +14,22 @@ use prism_core::{
     metrics::MetricsCollector,
     middleware::ApiKeyAuth,
     proxy::ProxyEngine,
-    upstream::{health::HealthChecker, manager::UpstreamManager},
+    runtime::shutdown_signal,
+    upstream::{
+        health::HealthChecker, manager::UpstreamManager, subscriptions::start_head_subscriptions,
+    },
 };
 use rustls::crypto::{ring::default_provider, CryptoProvider};
 use server::{admin, middleware, router};
-use std::{net::SocketAddr, sync::Arc};
-use tokio::{signal, sync::broadcast};
+use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
+use tokio::{
+    net::TcpListener,
+    sync::{broadcast, watch},
+    task::JoinSet,
+};
 use tower::limit::ConcurrencyLimitLayer;
 use tower_http::{compression::CompressionLayer, limit::RequestBodyLimitLayer};
-use tracing::{debug, error, info};
+use tracing::{debug, error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
 /// Initializes the logging system based on the configuration.
@@ -156,11 +163,11 @@ fn init_core_services(
 /// # Errors
 ///
 /// Returns an error if the address is invalid or already in use.
-async fn bind_rpc_listener(config: &AppConfig) -> Result<tokio::net::TcpListener> {
+async fn bind_rpc_listener(config: &AppConfig) -> Result<TcpListener> {
     let address = config.server.bind_address.as_str();
     let port = config.server.bind_port;
 
-    tokio::net::TcpListener::bind((address, port))
+    TcpListener::bind((address, port))
         .await
         .map_err(|e| anyhow::anyhow!("Failed to bind RPC server to {address}:{port}: {e}"))
 }
@@ -196,19 +203,12 @@ async fn main() -> Result<()> {
     let alert_evaluator_handle = services.alert_evaluator.clone().start();
     info!("Alert evaluator started");
 
-    let websocket_shutdown_rx = shutdown_tx.subscribe();
-    let cache_manager = services.cache_manager.clone();
-    let upstream_manager = services.upstream_manager.clone();
-    let reorg_manager = services.reorg_manager.clone();
-    let _websocket_handle = tokio::spawn(async move {
-        subscribe_to_all_upstreams(
-            cache_manager,
-            upstream_manager,
-            reorg_manager,
-            websocket_shutdown_rx,
-        )
-        .await;
-    });
+    let websocket_handle = start_head_subscriptions(
+        services.cache_manager.clone(),
+        services.upstream_manager.clone(),
+        services.reorg_manager.clone(),
+        shutdown_tx.subscribe(),
+    );
 
     // Both servers share one key service, because it counts the usage of each key
     let api_keys = open_api_keys(&config).await?;
@@ -219,7 +219,7 @@ async fn main() -> Result<()> {
     let listener = bind_rpc_listener(&config).await?;
     info!(address = %listener.local_addr()?, "RPC server listening");
 
-    let rpc_server = serve(listener, app.into_make_service_with_connect_info::<SocketAddr>());
+    let mut servers = vec![("RPC", listener, app)];
 
     // Start admin server if enabled
     if config.admin.enabled {
@@ -239,28 +239,14 @@ async fn main() -> Result<()> {
 
         info!(address = %admin_addr, "Admin server listening");
 
-        let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
-        let admin_server =
-            serve(admin_listener, admin_app.into_make_service_with_connect_info::<SocketAddr>());
-
-        // Run both servers concurrently
-        tokio::select! {
-            result = rpc_server.with_graceful_shutdown(shutdown_signal()) => {
-                if let Err(e) = result {
-                    error!(error = %e, "RPC server error occurred");
-                }
-            }
-            result = admin_server.with_graceful_shutdown(shutdown_signal()) => {
-                if let Err(e) = result {
-                    error!(error = %e, "Admin server error occurred");
-                }
-            }
-        }
-    } else if let Err(e) = rpc_server.with_graceful_shutdown(shutdown_signal()).await {
-        error!(error = %e, "Server error occurred");
+        let admin_listener = TcpListener::bind(admin_addr).await?;
+        servers.push(("Admin", admin_listener, admin_app));
     }
 
+    let result = run_servers(servers, shutdown_signal(), GRACEFUL_SHUTDOWN_TIMEOUT).await;
+
     let _ = shutdown_tx.send(());
+    let _ = websocket_handle.await;
     health_handle.abort();
     alert_evaluator_handle.abort();
     if let Some(handle) = usage_flush_handle {
@@ -271,52 +257,59 @@ async fn main() -> Result<()> {
     }
     info!("Server shutdown complete");
 
-    Ok(())
+    result
 }
 
-/// Graceful shutdown timeout in seconds.
-/// After this timeout, the server will be forcefully terminated.
-const GRACEFUL_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+/// How long running requests may take after the shutdown signal, before they are cut off.
+const GRACEFUL_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
 
-async fn shutdown_signal() {
-    let ctrl_c = async {
-        if let Err(e) = signal::ctrl_c().await {
-            error!(
-                error = %e,
-                "Failed to install Ctrl+C handler"
-            );
-        }
-    };
-
-    #[cfg(unix)]
-    let terminate = async {
-        match signal::unix::signal(signal::unix::SignalKind::terminate()) {
-            Ok(mut s) => {
-                s.recv().await;
-            }
-            Err(e) => {
-                error!(
-                    error = %e,
-                    "Failed to install signal handler"
-                );
-
-                () = std::future::pending::<()>().await;
-            }
-        }
-    };
-
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-
-    tokio::select! {
-        () = ctrl_c => {},
-        () = terminate => {},
+/// Runs all servers until the shutdown signal, then lets them finish their running requests.
+///
+/// # Errors
+///
+/// Returns an error if one of the servers fails. The others are then stopped as well.
+async fn run_servers(
+    servers: Vec<(&'static str, TcpListener, Router)>,
+    shutdown: impl Future<Output = ()>,
+    timeout: Duration,
+) -> Result<()> {
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let mut running = JoinSet::new();
+    for (name, listener, app) in servers {
+        let mut stop_rx = stop_rx.clone();
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
+        running.spawn(async move {
+            axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = stop_rx.wait_for(|stop| *stop).await;
+                })
+                .await
+                .map_err(|e| anyhow::anyhow!("{name} server failed: {e}"))
+        });
     }
 
-    info!(
-        "Shutdown signal received, starting graceful shutdown (timeout: {}s)",
-        GRACEFUL_SHUTDOWN_TIMEOUT_SECS
-    );
+    let mut result = Ok(());
+    tokio::select! {
+        () = shutdown => {}
+        Some(ended) = running.join_next() => {
+            result = ended.unwrap_or_else(|e| Err(e.into()));
+        }
+    }
+
+    info!(timeout_secs = timeout.as_secs(), "Waiting for running requests");
+    stop_tx.send_replace(true);
+    let finished = tokio::time::timeout(timeout, async {
+        while let Some(ended) = running.join_next().await {
+            if let Err(e) = ended.unwrap_or_else(|e| Err(e.into())) {
+                error!(error = %e, "Server error occurred");
+            }
+        }
+    });
+    if finished.await.is_err() {
+        warn!("Requests were still running at the end of the shutdown timeout");
+        running.shutdown().await;
+    }
+    result
 }
 
 /// Opens the API key database and creates the service that checks keys, if API keys are enabled.
@@ -373,116 +366,6 @@ fn create_app_with_security(
     rpc = rpc.layer(propagate_request_id).layer(set_request_id);
 
     public.merge(rpc)
-}
-
-async fn subscribe_to_all_upstreams(
-    cache_manager: Arc<CacheManager>,
-    upstream_manager: Arc<UpstreamManager>,
-    reorg_manager: Arc<ReorgManager>,
-    mut shutdown_rx: broadcast::Receiver<()>,
-) {
-    debug!("Starting chain tip subscription for all upstreams");
-
-    let upstreams = upstream_manager.get_all_upstreams();
-
-    let websocket_upstreams: Vec<_> = upstreams
-        .iter()
-        .filter(|upstream| {
-            upstream.config().supports_websocket && upstream.config().ws_url.is_some()
-        })
-        .cloned()
-        .collect();
-
-    debug!(
-        websocket_upstreams_count = websocket_upstreams.len(),
-        "Found upstreams with WebSocket support"
-    );
-
-    let mut subscription_handles = Vec::new();
-
-    for upstream in websocket_upstreams {
-        let upstream_name = upstream.config().name.clone();
-        let cache_manager_clone = cache_manager.clone();
-        let reorg_manager_clone = reorg_manager.clone();
-
-        let mut task_shutdown_rx = shutdown_rx.resubscribe();
-        let handle = tokio::spawn(async move {
-            const MAX_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
-            let mut reconnect_delay = std::time::Duration::from_secs(1);
-
-            loop {
-                tokio::select! {
-                    _ = task_shutdown_rx.recv() => {
-                        info!(
-                            upstream_name = %upstream_name,
-                            "WebSocket subscription received shutdown signal"
-                        );
-                        break;
-                    }
-                    () = async {
-                        debug!(
-                            upstream_name = %upstream_name,
-                            "Starting WebSocket subscription (with reconnection)"
-                        );
-
-                        if !upstream.should_attempt_websocket_subscription().await {
-                            debug!(
-                                upstream_name = %upstream_name,
-                                "Skipping WebSocket subscription due to failure tracker"
-                            );
-                            tokio::time::sleep(reconnect_delay).await;
-                            return;
-                        }
-
-                        match upstream.subscribe_to_new_heads(cache_manager_clone.clone(), reorg_manager_clone.clone()).await {
-                            Ok(()) => {
-                                info!(
-                                    upstream_name = %upstream_name,
-                                    "WebSocket subscription completed normally"
-                                );
-                                reconnect_delay = std::time::Duration::from_secs(1);
-                            }
-                            Err(e) => {
-                                error!(
-                                    upstream_name = %upstream_name,
-                                    error = %e,
-                                    reconnect_delay_secs = reconnect_delay.as_secs(),
-                                    "WebSocket subscription failed, will retry"
-                                );
-
-                                upstream.record_websocket_failure().await;
-
-                                tokio::time::sleep(reconnect_delay).await;
-                                reconnect_delay = std::cmp::min(reconnect_delay * 2, MAX_RECONNECT_DELAY);
-                            }
-                        }
-
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    } => {}
-                }
-            }
-        });
-
-        subscription_handles.push(handle);
-    }
-
-    tokio::select! {
-        _ = shutdown_rx.recv() => {
-            info!("WebSocket subscription manager received shutdown signal");
-        }
-        () = async {
-            for handle in subscription_handles {
-                if let Err(e) = handle.await {
-                    error!(
-                        error = %e,
-                        "WebSocket subscription task unexpectedly terminated"
-                    );
-                }
-            }
-        } => {}
-    }
-
-    info!("WebSocket subscription manager shutting down");
 }
 
 #[cfg(test)]
@@ -588,6 +471,43 @@ mod tests {
     }
 
     /// The release archive ships this file as `config.example.toml`.
+    /// A server with a request that takes 300 ms.
+    async fn slow_server(name: &'static str) -> (String, (&'static str, TcpListener, Router)) {
+        let app = Router::new().route(
+            "/",
+            get(|| async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                "done"
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        (format!("http://{}/", listener.local_addr().unwrap()), (name, listener, app))
+    }
+
+    /// Sends a request to the first of two servers and stops both while it runs. Returns the
+    /// answer, if it had arrived when the servers were done.
+    async fn request_during_shutdown(limit: Duration) -> Option<String> {
+        let (url, rpc) = slow_server("RPC").await;
+        let (_, admin) = slow_server("Admin").await;
+        let request =
+            tokio::spawn(async move { reqwest::get(url).await.unwrap().text().await.unwrap() });
+
+        let stop = tokio::time::sleep(Duration::from_millis(100));
+        run_servers(vec![rpc, admin], stop, limit).await.unwrap();
+        tokio::time::timeout(Duration::from_millis(50), request).await.ok()?.ok()
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_waits_for_running_requests() {
+        let answer = request_during_shutdown(Duration::from_secs(5)).await;
+        assert_eq!(answer.as_deref(), Some("done"), "the request was cut off");
+    }
+
+    #[tokio::test]
+    async fn test_shutdown_does_not_wait_forever() {
+        assert_eq!(request_during_shutdown(Duration::from_millis(20)).await, None);
+    }
+
     #[tokio::test]
     async fn test_example_config_starts_as_shipped() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/example.toml");

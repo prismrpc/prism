@@ -281,6 +281,7 @@ The `WebSocketHandler` manages persistent WebSocket connections to upstream RPC 
 
 - **Real-time Block Subscriptions**: Subscribes to `newHeads` events for immediate cache updates
 - **Automatic Block Caching**: Fetches full block data (header, body, transactions, receipts, logs) on new blocks
+- **Broken Connections**: Notices connections that are open but no longer deliver blocks
 - **Failure Tracking**: Smart retry logic prevents endless reconnection attempts to broken upstreams
 - **Chain Tip Updates**: Updates cache manager and reorg manager with latest block information
 - **Graceful Error Handling**: Detailed error messages for common WebSocket connection issues
@@ -351,14 +352,18 @@ pub struct WebSocketHandler {
     config: UpstreamConfig,
     http_client: Arc<HttpClient>,
     failure_tracker: Arc<RwLock<WebSocketFailureTracker>>,
+    timeouts: Timeouts,
+    subscribed: AtomicBool,
 }
 ```
 
-**Fields** (lines 109-113):
+**Fields**:
 
 - **`config`**: Upstream configuration (URL, WebSocket URL, name)
 - **`http_client`**: HTTP client for fetching full block data after notifications
 - **`failure_tracker`**: Shared failure tracker for retry coordination
+- **`timeouts`**: Limits after which a connection is given up, see below
+- **`subscribed`**: Whether there is a connection with a confirmed subscription (`is_subscribed()`)
 
 ### Public API
 
@@ -393,18 +398,23 @@ let result = ws_handler.subscribe_to_new_heads(
 ```
 
 **Process Flow**:
-1. Validates WebSocket URL configuration (lines 134)
-2. Connects to WebSocket endpoint (lines 135)
-3. Splits stream into write/read halves (lines 136)
-4. Sends subscription message (lines 138)
-5. Handles incoming messages in loop (lines 139)
+1. Validates the WebSocket URL
+2. Connects to the WebSocket endpoint, for at most 10 seconds
+3. Sends the subscription request
+4. Processes messages until the connection ends
 
-**Errors**:
+**A connection is given up if**:
+- the provider rejects the subscription, or does not confirm it within 10 seconds
+- there was no new block for 60 seconds, and the provider does not answer a ping within 30 seconds
+- there was no new block for 60 seconds and also none in the 30 seconds after the ping, although the chain has moved on according to the health check or other providers
+
+A quiet connection alone is no error, because some chains only create blocks if there are transactions.
+
+**Returns** `Ok(())` when a working connection ends: one that announced blocks or lasted for at least 60 seconds. The caller should connect again soon.
+
+**Errors**: the caller should wait longer after each one.
 - `UpstreamError::InvalidResponse`: No WebSocket URL configured or invalid format
-- `UpstreamError::ConnectionFailed`: WebSocket connection failed
-- Network or protocol errors from WebSocket library
-
-**Long-Running**: This function blocks processing messages until connection closes or errors
+- `UpstreamError::ConnectionFailed`: The connection or the subscription failed, or the connection ended early
 
 ##### `should_attempt_websocket_subscription(&self) -> bool`
 
@@ -916,7 +926,7 @@ if ws_handler.should_attempt_websocket_subscription().await {
         reorg_manager.clone(),
     ).await {
         Ok(()) => {
-            // Subscription succeeded and processed messages
+            // A working connection has ended
             ws_handler.record_websocket_success().await;
         }
         Err(e) => {
@@ -1015,52 +1025,22 @@ async fn fetch_with_retry(client: &HttpClient, url: &str, body: bytes::Bytes) ->
 
 **Source**: Error handling patterns from `crates/prism-core/src/upstream/http_client.rs:187-227`
 
-### Example 6: Spawning WebSocket Subscription in Background
+### Example 6: Subscribing to All Providers
+
+`start_head_subscriptions` keeps the subscriptions of all providers running until the shutdown. It reconnects after failures and follows changes of the providers. `PrismRuntime` and the server use it.
 
 ```rust
-use tokio::task;
+use prism_core::upstream::start_head_subscriptions;
 
-// Spawn WebSocket subscription as background task
-let ws_handler_clone = ws_handler.clone();
-let cache_manager_clone = cache_manager.clone();
-let reorg_manager_clone = reorg_manager.clone();
-
-let ws_task = task::spawn(async move {
-    loop {
-        // Check if we should attempt subscription
-        if !ws_handler_clone.should_attempt_websocket_subscription().await {
-            // Too many failures, wait before retrying
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            continue;
-        }
-
-        // Attempt subscription
-        match ws_handler_clone.subscribe_to_new_heads(
-            cache_manager_clone.clone(),
-            reorg_manager_clone.clone(),
-        ).await {
-            Ok(()) => {
-                // Connection closed normally
-                ws_handler_clone.record_websocket_success().await;
-                tracing::info!("WebSocket connection closed, reconnecting...");
-            }
-            Err(e) => {
-                // Connection failed
-                tracing::error!("WebSocket error: {}, will retry", e);
-                ws_handler_clone.record_websocket_failure().await;
-            }
-        }
-
-        // Wait before reconnecting
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
-});
-
-// Later: cancel the task
-ws_task.abort();
+let task = start_head_subscriptions(
+    cache_manager,
+    upstream_manager,
+    reorg_manager,
+    shutdown_tx.subscribe(),
+);
 ```
 
-**Source**: Background task pattern for WebSocket reconnection
+**Source**: `crates/prism-core/src/upstream/subscriptions.rs`
 
 ---
 

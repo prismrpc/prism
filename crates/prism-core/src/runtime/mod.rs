@@ -27,7 +27,7 @@
 //!
 //!     // ... set up HTTP routes ...
 //!
-//!     // Wait for shutdown signal and cleanup
+//!     // Wait for Ctrl+C or SIGTERM and clean up
 //!     runtime.wait_for_shutdown().await;
 //!     Ok(())
 //! }
@@ -61,7 +61,9 @@
 pub mod builder;
 pub mod components;
 pub mod lifecycle;
+pub mod shutdown;
 
 pub use builder::PrismRuntimeBuilder;
 pub use components::PrismComponents;
 pub use lifecycle::PrismRuntime;
+pub use shutdown::{shutdown_signal, ShutdownHandle};

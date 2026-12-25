@@ -1,9 +1,9 @@
 //! Runtime lifecycle management including background tasks and graceful shutdown.
 
 use crate::{
-    cache::{reorg_manager::ReorgManager, CacheManager},
+    cache::CacheManager,
     config::AppConfig,
-    upstream::manager::UpstreamManager,
+    upstream::{manager::UpstreamManager, subscriptions::start_head_subscriptions},
 };
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -12,7 +12,11 @@ use std::sync::{
 use tokio::{sync::broadcast, task::JoinHandle};
 use tracing::{debug, error, info, warn};
 
-use super::{builder::PrismRuntimeBuilder, PrismComponents};
+use super::{
+    builder::PrismRuntimeBuilder,
+    shutdown::{shutdown_signal, ShutdownHandle},
+    PrismComponents,
+};
 
 /// Main runtime container managing component lifecycles and background tasks.
 ///
@@ -22,6 +26,8 @@ use super::{builder::PrismRuntimeBuilder, PrismComponents};
 pub struct PrismRuntime {
     components: PrismComponents,
     shutdown_tx: broadcast::Sender<()>,
+    /// Receives a shutdown that was requested before `wait_for_shutdown` was called.
+    shutdown_rx: broadcast::Receiver<()>,
     config: AppConfig,
     health_task: Option<JoinHandle<()>>,
     websocket_task: Option<JoinHandle<()>>,
@@ -38,8 +44,7 @@ impl PrismRuntime {
     /// ```ignore
     /// let runtime = PrismRuntime::builder()
     ///     .with_config(config)
-    ///     .build()
-    ///     .await?;
+    ///     .build()?;
     /// ```
     #[must_use]
     pub fn builder() -> PrismRuntimeBuilder {
@@ -69,7 +74,7 @@ impl PrismRuntime {
             None
         };
         let websocket_task = if enable_websocket_subscriptions {
-            let task = Self::start_websocket_subscriptions(
+            let task = start_head_subscriptions(
                 components.cache_manager().clone(),
                 components.upstream_manager().clone(),
                 components.reorg_manager().clone(),
@@ -81,7 +86,16 @@ impl PrismRuntime {
             None
         };
 
-        Self { components, shutdown_tx, config, health_task, websocket_task, shutdown_initiated }
+        let shutdown_rx = shutdown_tx.subscribe();
+        Self {
+            components,
+            shutdown_tx,
+            shutdown_rx,
+            config,
+            health_task,
+            websocket_task,
+            shutdown_initiated,
+        }
     }
 
     /// Returns a reference to all runtime components.
@@ -128,6 +142,12 @@ impl PrismRuntime {
         self.shutdown_tx.subscribe()
     }
 
+    /// Returns a handle to shut down the runtime from another task.
+    #[must_use]
+    pub fn shutdown_handle(&self) -> ShutdownHandle {
+        ShutdownHandle::new(self.shutdown_tx.clone())
+    }
+
     /// Initiates graceful shutdown of all background tasks.
     ///
     /// Broadcasts shutdown signal to all tasks, aborts health checker, and waits for
@@ -163,135 +183,15 @@ impl PrismRuntime {
         info!("Prism runtime shutdown complete");
     }
 
-    /// Waits indefinitely for a shutdown signal, then performs cleanup.
+    /// Waits for Ctrl+C, SIGTERM or a [`ShutdownHandle`], then performs cleanup.
     ///
-    /// Useful for server implementations that need to keep the runtime alive while
-    /// waiting for external shutdown signals (SIGTERM, Ctrl+C, etc.).
-    pub async fn wait_for_shutdown(self) {
-        let mut shutdown_rx = self.shutdown_tx.subscribe();
-        let _ = shutdown_rx.recv().await;
-        info!("Shutdown signal received, runtime terminating");
+    /// Useful for programs that only need to keep the runtime alive until they are stopped.
+    pub async fn wait_for_shutdown(mut self) {
+        tokio::select! {
+            () = shutdown_signal() => {}
+            _ = self.shutdown_rx.recv() => {}
+        }
         self.shutdown().await;
-    }
-
-    /// Starts WebSocket subscription tasks for all upstreams with WebSocket support.
-    fn start_websocket_subscriptions(
-        cache_manager: Arc<CacheManager>,
-        upstream_manager: Arc<UpstreamManager>,
-        reorg_manager: Arc<ReorgManager>,
-        mut shutdown_rx: broadcast::Receiver<()>,
-    ) -> JoinHandle<()> {
-        const MAX_RECONNECT_DELAY: std::time::Duration = std::time::Duration::from_secs(60);
-
-        tokio::spawn(async move {
-            debug!("Starting chain tip subscription for all upstreams");
-
-            let upstreams = upstream_manager.get_all_upstreams();
-
-            let websocket_upstreams: Vec<_> = upstreams
-                .iter()
-                .filter(|upstream| {
-                    upstream.config().supports_websocket && upstream.config().ws_url.is_some()
-                })
-                .cloned()
-                .collect();
-
-            debug!(
-                websocket_upstreams_count = websocket_upstreams.len(),
-                "Found upstreams with WebSocket support"
-            );
-
-            let mut subscription_handles = Vec::new();
-
-            for upstream in websocket_upstreams {
-                let upstream_name = upstream.config().name.clone();
-                let cache_manager_clone = cache_manager.clone();
-                let reorg_manager_clone = reorg_manager.clone();
-
-                let mut task_shutdown_rx = shutdown_rx.resubscribe();
-                let handle = tokio::spawn(async move {
-                    let mut reconnect_delay = std::time::Duration::from_secs(1);
-
-                    loop {
-                        tokio::select! {
-                            _ = task_shutdown_rx.recv() => {
-                                info!(
-                                    upstream_name = %upstream_name,
-                                    "WebSocket subscription received shutdown signal"
-                                );
-                                break;
-                            }
-                            () = async {
-                                debug!(
-                                    upstream_name = %upstream_name,
-                                    "Starting WebSocket subscription (with reconnection)"
-                                );
-                                if !upstream.should_attempt_websocket_subscription().await {
-                                    debug!(
-                                        upstream_name = %upstream_name,
-                                        "Skipping WebSocket subscription due to failure tracker"
-                                    );
-                                    tokio::time::sleep(reconnect_delay).await;
-                                    return;
-                                }
-
-                                match upstream
-                                    .subscribe_to_new_heads(
-                                        cache_manager_clone.clone(),
-                                        reorg_manager_clone.clone(),
-                                    )
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        info!(
-                                            upstream_name = %upstream_name,
-                                            "WebSocket subscription completed normally"
-                                        );
-                                        reconnect_delay = std::time::Duration::from_secs(1);
-                                    }
-                                    Err(e) => {
-                                        error!(
-                                            upstream_name = %upstream_name,
-                                            error = %e,
-                                            reconnect_delay_secs = reconnect_delay.as_secs(),
-                                            "WebSocket subscription failed, will retry"
-                                        );
-
-                                        upstream.record_websocket_failure().await;
-                                        tokio::time::sleep(reconnect_delay).await;
-                                        reconnect_delay = std::cmp::min(
-                                            reconnect_delay * 2,
-                                            MAX_RECONNECT_DELAY
-                                        );
-                                    }
-                                }
-
-                                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            } => {}
-                        }
-                    }
-                });
-
-                subscription_handles.push(handle);
-            }
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    info!("WebSocket subscription manager received shutdown signal");
-                }
-                () = async {
-                    for handle in subscription_handles {
-                        if let Err(e) = handle.await {
-                            error!(
-                                error = %e,
-                                "WebSocket subscription task unexpectedly terminated"
-                            );
-                        }
-                    }
-                } => {}
-            }
-
-            info!("WebSocket subscription manager shutting down");
-        })
     }
 }
 const _: () = {

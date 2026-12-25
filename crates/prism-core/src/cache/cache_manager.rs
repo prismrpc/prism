@@ -52,8 +52,8 @@ pub struct CacheManager {
     pub block_cache: Arc<BlockCache>,
     pub transaction_cache: Arc<TransactionCache>,
 
-    pub(crate) blocks_being_fetched: DashSet<u64>,
-    pub(crate) inflight: DashMap<u64, InflightFetch>,
+    pub(crate) blocks_being_fetched: Arc<DashSet<u64>>,
+    pub(crate) inflight: Arc<DashMap<u64, InflightFetch>>,
 
     /// Shared chain state - single source of truth for tip/finalized/hash.
     ///
@@ -113,8 +113,8 @@ impl CacheManager {
             log_cache,
             block_cache,
             transaction_cache,
-            blocks_being_fetched: DashSet::new(),
-            inflight: DashMap::new(),
+            blocks_being_fetched: Arc::new(DashSet::new()),
+            inflight: Arc::new(DashMap::new()),
             chain_state,
             config: config.clone(),
             last_cleanup_block: Arc::new(AtomicU64::new(0)),
@@ -153,8 +153,8 @@ impl CacheManager {
             .take()
             .expect("cleanup worker already started or receiver not initialized");
 
-        let inflight = self.inflight.clone();
-        let blocks_being_fetched = self.blocks_being_fetched.clone();
+        let inflight = Arc::clone(&self.inflight);
+        let blocks_being_fetched = Arc::clone(&self.blocks_being_fetched);
 
         tokio::spawn(async move {
             crate::cache::manager::background::run_cleanup_worker(
@@ -173,8 +173,8 @@ impl CacheManager {
     ///
     /// See [`crate::cache::manager::background::run_inflight_cleanup`] for implementation details.
     fn start_inflight_cleanup(&self, shutdown_rx: broadcast::Receiver<()>) {
-        let inflight = self.inflight.clone();
-        let blocks_being_fetched = self.blocks_being_fetched.clone();
+        let inflight = Arc::clone(&self.inflight);
+        let blocks_being_fetched = Arc::clone(&self.blocks_being_fetched);
 
         tokio::spawn(async move {
             crate::cache::manager::background::run_inflight_cleanup(
@@ -262,12 +262,15 @@ impl CacheManager {
         let sem = self.get_or_create_semaphore(block);
 
         // Phase 3: Try to acquire permit (non-blocking)
-        let permit = sem.clone().try_acquire_owned().ok()?;
+        let Ok(permit) = sem.clone().try_acquire_owned() else {
+            self.release_semaphore(block, sem);
+            return None;
+        };
 
         // Phase 4: Double-check after acquiring permit
         if self.is_block_fully_cached(block) {
             drop(permit);
-            self.cleanup_fetch_state(block);
+            self.release_semaphore(block, sem);
             return None;
         }
 
@@ -349,7 +352,7 @@ impl CacheManager {
             }
             Err(_) => {
                 warn!(block = block, "fetch lock acquisition timed out");
-                self.cleanup_fetch_state(block);
+                self.release_semaphore(block, sem);
                 return None;
             }
         };
@@ -357,7 +360,7 @@ impl CacheManager {
         // Phase 4: Double-check after acquiring permit
         if self.is_block_fully_cached(block) {
             drop(permit);
-            self.cleanup_fetch_state(block);
+            self.release_semaphore(block, sem);
             return None;
         }
 
@@ -396,12 +399,11 @@ impl CacheManager {
         // DashMap entry lock released here
     }
 
-    /// Cleanup helper: Remove inflight and fetch lock entries.
-    ///
-    /// Used internally during fetch coordination and exposed for testing.
-    pub(crate) fn cleanup_fetch_state(&self, block: u64) {
-        self.inflight.remove(&block);
-        self.blocks_being_fetched.remove(&block);
+    /// Gives up a semaphore without fetching. The entry of the block is removed unless another
+    /// task is fetching the block or waiting for it.
+    fn release_semaphore(&self, block: u64, semaphore: Arc<Semaphore>) {
+        drop(semaphore);
+        self.inflight.remove_if(&block, |_, fetch| !fetch.is_in_use());
     }
 
     /// Queries logs matching the filter, returning cached records and any missing block ranges.
@@ -938,11 +940,11 @@ impl CacheManager {
     /// **WARNING**: This does NOT update the chain tip. It only checks if enough blocks
     /// have passed since the last cleanup and triggers cleanup if needed.
     ///
-    /// Chain tip updates must go through `ReorgManager::update_tip()` which updates
+    /// Chain tip updates must go through `ReorgManager` which updates
     /// the shared `chain_state`. This function only reads from `chain_state`.
     pub fn check_and_trigger_cleanup(self: &Arc<Self>, block_number: u64) {
-        let current = self.chain_state.current_tip();
-        if block_number > current {
+        // The tip is usually updated before this is called
+        if block_number >= self.chain_state.current_tip() {
             // Trigger cleanup if needed, but don't update chain_state here
             // (ReorgManager is responsible for that)
             if self.config.cleanup_every_n_blocks > 0 {
@@ -1034,13 +1036,12 @@ impl CacheManager {
         // by checking if the receiver is still available (not taken by worker)
         if let Ok(mut guard) = self.cleanup_rx.lock() {
             if let Some(rx) = guard.as_mut() {
-                // Drain and process all pending requests
-                while let Ok(req) = rx.try_recv() {
-                    self.inflight.remove(&req.block);
-                    if req.release_fetch_lock {
-                        self.blocks_being_fetched.remove(&req.block);
-                    }
-                }
+                let mut requests: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+                crate::cache::manager::background::process_cleanup_batch(
+                    &self.inflight,
+                    &self.blocks_being_fetched,
+                    &mut requests,
+                );
             }
         }
     }
