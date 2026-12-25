@@ -22,6 +22,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * A failed request is sent to up to two more providers, so it can take longer until a client gets an error
 * `timeout_seconds` of a provider applies as configured, and requests for logs can take 30 seconds. Both used to end after 15 seconds. The timeout includes all retries for the same provider
 * The library no longer has `UpstreamManagerConfig::max_retries` and `retry_delay_ms`, which had no effect
+* The health check sends one more request to the provider with the highest block, or two if there were several new blocks since the last one
+* The chain tip only goes back if a known block was replaced, or if all providers are below it in two health checks. Lower block numbers of slower providers are ignored
+* The library no longer has `ReorgManagerConfig::coalesce_window_ms`, `ChainState::update_head_hash` and `ReorgInfo`
 * Prism does not start with `admin_token = "***"`, which is what a configuration export without secrets contains
 
 ### Added
@@ -62,6 +65,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * A provider that reported a rate limit remained the first choice. It is now avoided for 5 seconds if there are others
 * Reaching Prism's own limit for concurrent requests counted as a failure of the provider
 * A cancelled health check stopped all further health checks of that provider
+* Blocks that were replaced while the WebSocket connection was down, or without a `wss_url`, were served from the cache until they were evicted. The health check now also finds reorganizations
+* A new block with another parent than the known one was not recognized as a reorganization
+* A late notification from a slower provider lowered the chain tip and dropped valid blocks from the cache
+* Several reorganizations within 100 ms could leave replaced blocks in the cache
+* A new block could be cached although it had been replaced while it was fetched, or with the receipts of another block at the same height
+* An impossible block number from a provider could stop the handling of reorganizations until a restart
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
 ## [Released]

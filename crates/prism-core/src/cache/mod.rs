@@ -27,7 +27,7 @@
 //!        │                    ReorgManager                      │
 //!        │  (Detects reorgs, invalidates affected cache entries)│
 //!        │  • Hash history tracking                             │
-//!        │  • Reorg coalescing (100ms window)                   │
+//!        │  • Finds reorgs, also after missed heads             │
 //!        │  • Coordinates with ChainState for tip updates       │
 //!        └──────────────────────────────────────────────────────┘
 //! ```
@@ -54,10 +54,9 @@
 //!
 //! The [`ReorgManager`] detects chain reorganizations and coordinates cache invalidation:
 //!
-//! 1. **Detection**: Compares block hashes from WebSocket `newHeads` or health checks
-//! 2. **Coalescing**: Batches rapid reorgs within 100ms to prevent cache thrashing
-//! 3. **Invalidation**: Clears all cache entries from divergence point to old tip
-//! 4. **Coordination**: Uses shared [`ChainState`](crate::chain::ChainState) for atomic tip updates
+//! 1. **Detection**: Compares block and parent hashes from WebSocket `newHeads` and health checks
+//! 2. **Invalidation**: Clears all cache entries that were, or can have been, replaced
+//! 3. **Coordination**: Uses shared [`ChainState`](crate::chain::ChainState) for atomic tip updates
 //!
 //! # Fetch Deduplication
 //!

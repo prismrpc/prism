@@ -597,99 +597,17 @@ Handles `newHeads` subscription notifications.
 
 ##### `process_block_data(&self, result: &serde_json::Value, cache_manager: &Arc<CacheManager>, reorg_manager: &Arc<ReorgManager>)`
 
-Processes block data from new heads notification.
+Processes block data from a new heads notification.
 
-**Location**: Lines 388-462
-
-**Extraction** (lines 395-408):
-1. Extracts block number and hash from JSON
-2. Parses hex strings to native types (`u64`, `[u8; 32]`)
-3. Logs extraction details
-
-**Chain Tip Update** (lines 409-422):
-Spawns background task to update chain tip if block is newer than current tip:
-```rust
-tokio::spawn(async move {
-    Self::update_chain_tip_if_newer(
-        block_number,
-        block_hash,
-        &cache_manager_clone,
-        &reorg_manager_clone,
-        &upstream_name,
-    ).await;
-});
-```
-
-**Full Block Fetch** (lines 424-455):
-Spawns background task to fetch and cache full block data:
-1. Acquires fetch lock with 30-second timeout (lines 431-434)
-2. Skips if block already cached or being fetched (lines 449-453)
-3. Fetches block, transactions, receipts, and logs (lines 440-447)
-
-##### `update_chain_tip_if_newer(block_number: u64, block_hash: [u8; 32], cache_manager: &Arc<CacheManager>, reorg_manager: &Arc<ReorgManager>, upstream_name: &str)`
-
-Updates chain tip if new block is higher than current tip.
-
-**Location**: Lines 464-491
-
-**Logic** (lines 472-490):
-```rust
-let current_tip = cache_manager.get_current_tip();
-if block_number > current_tip {
-    cache_manager.update_tip(block_number);
-    reorg_manager.update_tip(block_number, block_hash).await;
-    // Log info
-} else {
-    // Log debug (ignoring older block)
-}
-```
-
-**Updates**:
-- **Cache Manager**: Updates current tip for cleanup decisions
-- **Reorg Manager**: Updates tip for reorganization detection
-
-##### `fetch_and_cache_full_block(...)`
-
-Spawns background task to fetch full block data from upstream.
-
-**Location**: Lines 493-532
-
-**Fetch Guard Usage** (lines 508):
-- Holds `FetchGuard` to prevent duplicate fetches
-- Guard is moved into spawned task and held until completion
-- Automatically released on drop
-
-**Fetch Process** (lines 515-530):
-1. Calls `do_fetch_and_cache_block()` to fetch data
-2. Logs warning on error
-3. Does not propagate error (best-effort caching)
+1. Reads number, hash and parent hash of the block
+2. Passes them to `ReorgManager::update_head()` and waits for it. Notifications are processed one after the other, because their order tells which block is the current one
+3. Fetches the full block in the background with `do_fetch_and_cache_block()`, unless the notification was outdated, or the block is already cached or being fetched
 
 ##### `do_fetch_and_cache_block(...) -> Result<(), String>`
 
-Fetches and caches full block data including transactions, receipts, and logs.
+Fetches a block with its transactions (`eth_getBlockByNumber`) and its receipts (`eth_getBlockReceipts`), and caches them together with the logs.
 
-**Location**: Lines 534-576
-
-**Fetch Steps**:
-
-1. **Fetch Block** (lines 541-561):
-   ```rust
-   let block_req = serde_json::json!({
-       "jsonrpc": "2.0",
-       "id": 1,
-       "method": "eth_getBlockByNumber",
-       "params": [with_hex_u64(block_number, ...), true]  // true = include full tx objects
-   });
-   let block_response = Self::send_json_request(...).await?;
-   ```
-
-2. **Cache Block Data** (line 563):
-   - Caches header, body, and transactions
-
-3. **Fetch and Cache Receipts** (lines 565-572):
-   - Fetches receipts using `eth_getBlockReceipts`
-   - Extracts logs from receipts
-   - Caches receipts and logs
+Both are requested by number, because not every provider finds a new block by its hash at once. They are only cached if they have the announced hash, and if the block has not been replaced in the meantime.
 
 ##### `send_json_request(http_client: &Arc<HttpClient>, url: &str, req: serde_json::Value, timeout: Duration, upstream_name: &str, what: &str) -> Option<serde_json::Value>`
 
@@ -741,21 +659,9 @@ Caches block header, body, and transactions.
    }
    ```
 
-##### `fetch_and_cache_receipts_for_block(http_client: &Arc<HttpClient>, url: &str, block_number: u64, upstream_name: &str, cache_manager: &Arc<CacheManager>)`
+##### `fetch_receipts_for_block(...)` and `cache_receipts(...)`
 
-Fetches and caches receipts and logs for a block.
-
-**Location**: Lines 650-764
-
-**Fetch Request** (lines 657-672):
-```rust
-let receipts_req = serde_json::json!({
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "eth_getBlockReceipts",
-    "params": [with_hex_u64(block_number, ...)]
-});
-```
+Fetch the receipts of a block with `eth_getBlockReceipts`, and cache them with their logs. Receipts of another block at the same height are not cached.
 
 **Processing Receipts** (lines 677-703):
 
@@ -1054,8 +960,7 @@ The WebSocket handler automatically processes `newHeads` notifications:
 }
 
 // This triggers:
-// - cache_manager.update_tip(1000000)
-// - reorg_manager.update_tip(1000000, block_hash)
+// - reorg_manager.update_head(head)
 // - Background fetch of full block via eth_getBlockByNumber
 // - Background fetch of receipts via eth_getBlockReceipts
 // - Caching of header, body, transactions, receipts, logs

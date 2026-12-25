@@ -712,7 +712,7 @@ Records health check results, response times, and circuit breaker state changes 
 Receives invalidation signals from WebSocket subscriptions when new blocks arrive, ensuring cache consistency.
 
 ### ReorgManager
-Detects chain reorganizations from WebSocket block updates and coordinates cache cleanup.
+Detects chain reorganizations and coordinates cache cleanup. Gets new heads from WebSocket subscriptions and from the health check, which asks the provider with the highest block for its latest block.
 
 ## Performance Considerations
 
