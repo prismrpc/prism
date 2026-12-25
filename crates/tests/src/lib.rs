@@ -13,6 +13,7 @@
 //! - `proxy_engine_tests`: Integration tests for the `ProxyEngine` core routing logic
 //! - `adversarial_tests`: Tests for adversarial scenarios and edge cases
 //! - `failover_tests`: Tests for failover between providers
+//! - `reorg_tests`: Tests for reorganizations and the chain tip
 //! - `middleware_chain_tests`: Tests for middleware composition and ordering
 //! - `mock_infrastructure`: Reusable mock types for testing (WebSocket, RPC)
 //! - `e2e`: End-to-end tests against live devnet (requires `e2e` feature)
@@ -85,6 +86,9 @@ mod proxy_engine_tests;
 
 #[cfg(test)]
 mod failover_tests;
+
+#[cfg(test)]
+mod reorg_tests;
 
 #[cfg(test)]
 mod runtime_tests;

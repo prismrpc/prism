@@ -605,23 +605,6 @@ pub struct CacheStats {
     pub log_cache_partial_hits: u64,
 }
 
-/// Reorg information
-#[derive(Debug, Clone)]
-pub struct ReorgInfo {
-    pub old_tip: u64,
-    pub new_tip: u64,
-    pub divergence_block: u64,
-    pub old_blocks: Vec<u64>,
-    pub new_blocks: Vec<u64>,
-}
-
-impl ReorgInfo {
-    #[must_use]
-    pub fn new(old_tip: u64, new_tip: u64, divergence_block: u64) -> Self {
-        Self { old_tip, new_tip, divergence_block, old_blocks: Vec::new(), new_blocks: Vec::new() }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

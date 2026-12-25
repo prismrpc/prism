@@ -210,11 +210,14 @@ impl PrismRuntimeBuilder {
             "Upstream manager initialized"
         );
         let health_checker = if self.options.enable_health_checker {
-            let checker = Arc::new(HealthChecker::new(
-                upstream_manager.clone(),
-                metrics_collector.clone(),
-                config.health_check_interval(),
-            ));
+            let checker = Arc::new(
+                HealthChecker::new(
+                    upstream_manager.clone(),
+                    metrics_collector.clone(),
+                    config.health_check_interval(),
+                )
+                .with_reorg_manager(reorg_manager.clone()),
+            );
             debug!("Health checker initialized");
             Some(checker)
         } else {

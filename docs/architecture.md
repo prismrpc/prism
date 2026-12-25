@@ -395,7 +395,7 @@ let proxy_engine = Arc::new(ProxyEngine::new(
 │    • safe_head(depth) - Get tip minus safety depth                          │
 │                                                                             │
 │  Write Operations (coordinated):                                            │
-│    • update_tip() - ReorgManager updates tip+hash                           │
+│    • advance_head() - ReorgManager updates tip+hash                         │
 │    • update_finalized() - ReorgManager updates finalized                    │
 │    • update_tip_simple() - ScoringEngine updates tip number only            │
 │                                                                             │
@@ -545,6 +545,7 @@ server/main.rs:27-163
 │   │                                                                          │   │
 │   │   - Runs at configurable interval (default: 30s)                         │   │
 │   │   - Calls eth_blockNumber on each upstream                               │   │
+│   │   - Compares the latest block with the known ones to find reorgs         │   │
 │   │   - Updates health status and metrics                                    │   │
 │   │   - Respects shutdown signal                                             │   │
 │   │                                                                          │   │
@@ -555,8 +556,7 @@ server/main.rs:27-163
 │   │                                                                          │   │
 │   │   For each upstream with WebSocket support:                              │   │
 │   │   - Subscribe to eth_subscribe("newHeads")                               │   │
-│   │   - On new block: update cache_manager.update_tip()                      │   │
-│   │   - On potential reorg: notify reorg_manager                             │   │
+│   │   - On new block: reorg_manager.update_head(), then cache the block      │   │
 │   │   - Exponential backoff on connection failures                           │   │
 │   │   - Respects shutdown signal                                             │   │
 │   │                                                                          │   │

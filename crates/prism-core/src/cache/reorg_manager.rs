@@ -22,65 +22,29 @@
 //! Without reorg detection, cached block 992 would return stale data `C` instead of canonical data
 //! `E`. This module ensures the cache stays synchronized with the canonical chain.
 //!
-//! # Reorg Detection Algorithm
+//! # Reorg Detection
 //!
-//! The `ReorgManager` detects three types of chain updates:
+//! [`ReorgManager`] remembers the hashes of the last `max_reorg_depth` heads. A new [`Head`] is
+//! compared with them, never only by its number: providers are not equally fast, so a lower
+//! number alone says nothing.
 //!
-//! ## 1. Forward Progression (Normal Case)
+//! | New head | Meaning | Invalidated |
+//! |----------|---------|-------------|
+//! | Known height, same hash | Late or repeated notification | Nothing |
+//! | Unknown height below the latest known one | Late notification | Nothing |
+//! | Next height, parent is the known block | Normal progress | Nothing |
+//! | Known height, other hash, parent is the known block | One block was replaced | This block and all above |
+//! | Known height, other hash, parent unknown | Reorg of unknown depth | All blocks that can be replaced |
+//! | Next height, parent is another block | Reorg of unknown depth | All blocks that can be replaced |
+//! | Heights were skipped | Heads were missed, maybe a reorg | All blocks that can be replaced |
 //!
-//! ```text
-//! Current: block 1000, hash 0xAAA
-//! Update:  block 1001, hash 0xBBB
-//! Action:  Update tip, no invalidation
-//! ```
+//! The health check also asks for the latest block, so that reorgs are found without a WebSocket
+//! connection or while it is down. If heights were skipped, it first asks the same provider for
+//! the last known block. If that one is still the same, only the blocks above it are
+//! invalidated (see [`ReorgManager::update_head_after`]).
 //!
-//! Fast path: just update chain tip atomically.
-//!
-//! ## 2. Same-Height Reorg
-//!
-//! ```text
-//! Current: block 1000, hash 0xAAA
-//! Update:  block 1000, hash 0xBBB  (different hash!)
-//! Action:  Reorg detected, invalidate blocks [divergence_point..1000]
-//! ```
-//!
-//! Compare block hashes at same height. Different hash = reorg.
-//!
-//! ## 3. Rollback (Health Check Detection)
-//!
-//! ```text
-//! Current: block 1000, hash 0xAAA
-//! Update:  block 990, hash 0xCCC
-//! Action:  Chain rolled back, invalidate blocks [990..1000]
-//! ```
-//!
-//! Tip went backwards. This happens when WebSocket missed reorg events and the
-//! health checker detects the discrepancy.
-//!
-//! # Coalescing Strategy
-//!
-//! During "reorg storms" (5+ rapid reorgs in succession), naively invalidating cache on every
-//! reorg causes **cache thrashing** - blocks are invalidated, refetched, invalidated again, etc.
-//!
-//! The `ReorgCoalescer` batches rapid updates within a **100ms window**:
-//!
-//! ```text
-//! Time:    0ms    25ms   50ms   75ms   100ms  125ms
-//! Reorgs:  R1     R2     R3     R4     R5     R6
-//!          │      │      │      │      │      │
-//!          └──────┴──────┴──────┘      │      │
-//!                 COALESCE              PROCESS│
-//!                 (deferred)            (R1-R4)│
-//!                                              │
-//!                                              └───> PROCESS R6
-//! ```
-//!
-//! - **R1**: Process immediately (window expired)
-//! - **R2-R4**: Defer (within 100ms of R1)
-//! - **R5**: Process R2-R4 batch + R5 (window expired)
-//! - **R6**: Process immediately (window expired)
-//!
-//! This prevents excessive cache invalidation while ensuring eventual consistency.
+//! If every provider stays below the known tip in two checks, the health check rolls the tip back
+//! with [`ReorgManager::roll_back`].
 //!
 //! # Finality Boundaries
 //!
@@ -108,7 +72,7 @@
 //!                │           │            │
 //!                └───────────┴────────────┘
 //!                  Invalidation Range During Reorg
-//!                  (starts at max(finalized+1, safe_head+1))
+//!                  (starts at finalized+1, or at safe_head+1 if no block is known to be finalized)
 //! ```
 //!
 //! # Coordination with `ChainState`
@@ -117,52 +81,15 @@
 //! chain tip/finalized/hash state. Other components (`CacheManager`, `ScoringEngine`) hold
 //! `Arc<ChainState>` references and read from it.
 //!
-//! ## `ChainState` Updates
-//!
-//! - `update_tip(block, hash)`: Atomic update of tip + hash (forward progression)
-//! - `force_update_tip(block, hash)`: Update even if block number decreased (rollback)
-//! - `update_finalized(block)`: Monotonically increase finalized checkpoint
-//! - `update_head_hash(hash)`: Update hash without changing block number
-//!
-//! ## Concurrency Control
-//!
-//! The `update_lock` mutex prevents races between:
-//! - WebSocket block notifications (calling `update_tip`)
-//! - Health check rollback detection (calling `update_tip_number_only`)
-//!
-//! This ensures tip updates, reorg detection, and cache invalidation happen atomically.
-//!
-//! # Cache Invalidation Flow
-//!
-//! When a reorg is detected, `ReorgManager` coordinates with `CacheManager`:
-//!
-//! ```text
-//! ReorgManager::update_tip(1000, hash_B)
-//!      │
-//!      ├─> Current tip: 1000, hash_A
-//!      ├─> Same height, different hash → REORG!
-//!      │
-//!      ├─> find_divergence_point()
-//!      │    ├─> Check finalized boundary (e.g., 900)
-//!      │    ├─> Check safe_head (tip - 12 = 988)
-//!      │    └─> Return divergence = max(901, 989) = 989
-//!      │
-//!      ├─> Invalidate blocks [989..1000]
-//!      │    └─> CacheManager::invalidate_block(block_num)
-//!      │         ├─> Remove headers from DashMap
-//!      │         ├─> Remove bodies from DashMap
-//!      │         ├─> Invalidate log indices
-//!      │         └─> Remove from Merkle tree cache
-//!      │
-//!      └─> Update ChainState to new tip
-//! ```
+//! Tip updates, reorg detection and cache invalidation happen under `update_lock`, so updates
+//! from the WebSocket connections and the health check run one after the other.
 //!
 //! # Block Hash History
 //!
 //! `ReorgManager` maintains a `DashMap<u64, [u8; 32]>` of recent block hashes for validation:
 //!
 //! - **Size**: Limited to `max_reorg_depth` (default: 100 blocks)
-//! - **Purpose**: Validate block hashes without querying upstream
+//! - **Purpose**: Detect replaced blocks, and validate block hashes without querying upstream
 //! - **Cleanup**: Old entries removed when history exceeds configured depth
 //!
 //! # Concurrency Safety
@@ -172,7 +99,6 @@
 //! - `ChainState`: Atomic operations for tip/finalized/hash
 //! - `DashMap`: Lock-free concurrent hash map for block history
 //! - `update_lock`: Mutex for coordinating WebSocket vs health check updates
-//! - `ReorgCoalescer`: Atomic CAS loop for claiming processing rights
 //!
 //! Multiple concurrent calls to `update_tip()` serialize via `update_lock`, preventing
 //! race conditions where two reorgs could corrupt state.
@@ -195,8 +121,7 @@
 //! let cache_manager =
 //!     Arc::new(CacheManager::new(&CacheManagerConfig::default(), chain_state.clone())?);
 //!
-//! let reorg_config =
-//!     ReorgManagerConfig { safety_depth: 12, max_reorg_depth: 100, coalesce_window_ms: 100 };
+//! let reorg_config = ReorgManagerConfig { safety_depth: 12, max_reorg_depth: 100 };
 //!
 //! let reorg_manager = ReorgManager::new(reorg_config, chain_state.clone(), cache_manager.clone());
 //!
@@ -223,8 +148,7 @@
 //! # Configuration
 //!
 //! - `safety_depth`: Blocks beyond this depth from tip are considered safe (default: 12)
-//! - `max_reorg_depth`: Maximum blocks to search backwards for divergence (default: 100)
-//! - `coalesce_window_ms`: Time window for batching rapid reorgs (default: 100ms)
+//! - `max_reorg_depth`: How many blocks a reorg can replace at most (default: 100)
 //!
 //! # Metrics
 //!
@@ -237,22 +161,17 @@
 //! - `max_reorg_depth`: Configured maximum reorg depth
 
 use crate::{
-    cache::{
-        types::{FinalityStatus, ReorgInfo},
-        CacheManager,
-    },
+    cache::{types::FinalityStatus, CacheManager},
     chain::ChainState,
+    utils::hex_buffer::{parse_hex_array, parse_hex_u64},
 };
 use dashmap::DashMap;
-use std::{
-    sync::{
-        atomic::{AtomicU64, Ordering},
-        Arc,
-    },
-    time::{Duration, Instant},
-};
+use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+/// Blocks that are invalidated one by one. For more, the whole cache is cleared.
+const MAX_INVALIDATED_BLOCKS: u64 = 10_000;
 
 /// Configuration for chain reorganization management.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -260,108 +179,49 @@ use tracing::{info, warn};
 pub struct ReorgManagerConfig {
     /// Number of blocks to wait before considering a block safe from reorgs.
     pub safety_depth: u64,
-    /// Maximum depth to search backwards when detecting reorg divergence points.
+    /// Maximum number of blocks below a new head that a reorg can replace.
     pub max_reorg_depth: u64,
-    /// Reorg coalescing window in milliseconds (default: 100ms).
-    /// Multiple reorgs within this window are batched to reduce cache thrashing.
-    #[serde(default = "default_coalesce_window_ms")]
-    pub coalesce_window_ms: u64,
-}
-
-fn default_coalesce_window_ms() -> u64 {
-    100
 }
 
 impl Default for ReorgManagerConfig {
     fn default() -> Self {
-        Self { safety_depth: 12, max_reorg_depth: 100, coalesce_window_ms: 100 }
+        Self { safety_depth: 12, max_reorg_depth: 100 }
     }
 }
 
-/// Reorg coalescing to handle reorg storms.
-///
-/// Batches multiple reorgs within a short time window to prevent cache thrashing
-/// during rapid reorg events (e.g., 5+ reorgs in quick succession).
-///
-/// Uses monotonic clock (`Instant`) instead of `SystemTime` to avoid issues
-/// with system clock adjustments.
-struct ReorgCoalescer {
-    /// Pending reorg update waiting to be processed later (`block_number`, `block_hash`).
-    /// Stores deferred reorg events for batch processing.
-    pending_update: Mutex<Option<(u64, [u8; 32])>>,
-    /// Minimum time between processing reorgs
-    coalesce_window: Duration,
-    /// Reference point for monotonic time calculations
-    start_instant: Instant,
-    /// Last time we processed a reorg (milliseconds since `start_instant`)
-    last_processed_ms: AtomicU64,
+/// Block that a provider reported as part of its chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Head {
+    pub number: u64,
+    pub hash: [u8; 32],
+    /// Without it, reorgs are only found if the hash of a known height changes.
+    pub parent_hash: Option<[u8; 32]>,
 }
 
-impl ReorgCoalescer {
-    /// Creates a new reorg coalescer with the specified window.
-    pub fn new(coalesce_window_ms: u64) -> Self {
-        Self {
-            pending_update: Mutex::new(None),
-            coalesce_window: Duration::from_millis(coalesce_window_ms),
-            start_instant: Instant::now(),
-            last_processed_ms: AtomicU64::new(0),
-        }
+impl Head {
+    /// Reads a head from a block or a `newHeads` notification.
+    #[must_use]
+    pub fn from_json(block: &serde_json::Value) -> Option<Self> {
+        let field = |name: &str| block.get(name)?.as_str();
+        Some(Self {
+            number: parse_hex_u64(field("number")?)?,
+            hash: parse_hex_array(field("hash")?)?,
+            parent_hash: field("parentHash").and_then(parse_hex_array),
+        })
     }
+}
 
-    /// Records a potential reorg. Returns true if we should process now.
-    ///
-    /// Returns `true` if enough time has elapsed since the last processing (process immediately).
-    /// Returns `false` if within the coalesce window (deferred for later batch processing).
-    ///
-    /// Uses compare-exchange loop to prevent races where multiple concurrent calls both
-    /// attempt to process. Only one caller successfully claims processing via atomic CAS.
-    ///
-    /// # Memory Ordering
-    ///
-    /// Uses compare-exchange loop to atomically check and update `last_processed_ms`:
-    /// - `Acquire` on load: Synchronizes with previous `Release` store
-    /// - `AcqRel` on success: Publishes timestamp and reads latest state
-    /// - `Acquire` on failure: Ensures fresh read before retry
-    ///
-    /// The loop prevents TOCTOU race where two concurrent callers both see they're
-    /// outside the window and both return true. Only one caller wins the CAS.
-    ///
-    /// Uses `compare_exchange_weak` for better performance on LL/SC architectures
-    /// (ARM, RISC-V) - the loop naturally handles spurious failures.
-    pub async fn record(&self, block_number: u64, block_hash: [u8; 32]) -> bool {
-        // Use monotonic time: milliseconds since coalescer was created
-        // This is immune to system clock changes (NTP, manual adjustments)
-        let now_ms = u64::try_from(self.start_instant.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let window_ms = u64::try_from(self.coalesce_window.as_millis()).unwrap_or(u64::MAX);
-
-        // Use compare-exchange loop to atomically check and update last_processed_ms.
-        // This prevents TOCTOU race where two concurrent calls both see they're outside
-        // the window and both return true.
-        loop {
-            let last_ms = self.last_processed_ms.load(Ordering::Acquire);
-
-            // If within coalesce window, defer this update for batch processing later
-            if now_ms.saturating_sub(last_ms) < window_ms {
-                *self.pending_update.lock().await = Some((block_number, block_hash));
-                return false; // Caller should NOT process now
-            }
-
-            // Outside window: try to atomically claim the right to process immediately
-            if self
-                .last_processed_ms
-                .compare_exchange_weak(last_ms, now_ms, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                *self.pending_update.lock().await = None;
-                return true;
-            }
-        }
-    }
-
-    /// Gets any coalesced reorg that should now be processed.
-    pub async fn take_pending(&self) -> Option<(u64, [u8; 32])> {
-        self.pending_update.lock().await.take()
-    }
+/// What a new head says about the blocks known so far.
+#[derive(Debug, PartialEq, Eq)]
+enum Change {
+    /// The head is too old to say anything.
+    Outdated,
+    /// No known block was replaced.
+    None,
+    /// Heads were missed, so blocks from this height on can be replaced.
+    Gap(u64),
+    /// Blocks from this height on were replaced.
+    Reorg(u64),
 }
 
 /// Manages chain reorganizations and cache invalidation.
@@ -379,9 +239,8 @@ pub struct ReorgManager {
     /// Shared chain state - single source of truth for tip/finalized/hash.
     ///
     /// `ReorgManager` is the **primary writer** to `ChainState`. It updates:
-    /// - Chain tip (block number + hash) via `update_tip()` and `force_update_tip()`
+    /// - Chain tip (block number + hash) via `advance_head()` and `force_update_tip()`
     /// - Finalized block via `update_finalized()`
-    /// - Head hash during reorgs via `update_head_hash()`
     ///
     /// Other components (`CacheManager`, `ScoringEngine`) hold the same `Arc<ChainState>`
     /// reference and read from it, but writes are coordinated through `ReorgManager`
@@ -398,9 +257,6 @@ pub struct ReorgManager {
     /// health check rollback detection. Ensures that tip updates, reorg
     /// detection, and cache invalidation happen atomically.
     update_lock: Mutex<()>,
-
-    /// Reorg coalescer for handling reorg storms
-    coalescer: ReorgCoalescer,
 }
 
 impl ReorgManager {
@@ -410,126 +266,146 @@ impl ReorgManager {
         chain_state: Arc<ChainState>,
         cache_manager: Arc<CacheManager>,
     ) -> Self {
-        let coalescer = ReorgCoalescer::new(config.coalesce_window_ms);
         Self {
             config,
             chain_state,
             block_hash_history: Arc::new(DashMap::new()),
             cache_manager,
             update_lock: Mutex::new(()),
-            coalescer,
         }
     }
 
-    /// Updates the current chain tip with a new block.
-    ///
-    /// Handles three cases:
-    /// 1. **Newer block**: Updates tip atomically (fast path, no reorg check)
-    /// 2. **Same height, different hash**: Detects reorg and invalidates cache
-    /// 3. **Older block**: Just updates history (for late-arriving notifications)
-    ///
-    /// Automatically cleans up block history older than `max_reorg_depth`.
-    ///
-    /// # Reorg Coalescing
-    ///
-    /// During reorg storms (multiple rapid reorgs), uses the coalescer to batch
-    /// updates within a time window (default: 100ms). This prevents cache thrashing
-    /// and reduces lock contention during high reorg activity.
-    ///
-    /// # Concurrency
-    ///
-    /// Acquires the coordination lock to prevent races between WebSocket updates
-    /// and health check rollback detection.
-    ///
-    /// # Async Behavior and Lock Holding
-    ///
-    /// This method holds `update_lock` for the entire operation, including during:
-    /// - `ChainState::update_tip()` await (fast, lock-free Arc swap)
-    /// - `handle_reorg()` await (may be slower during cache invalidation)
-    /// - `handle_rollback()` await (may be slower during cache invalidation)
-    ///
-    /// The lock serializes concurrent updates from WebSocket and health check paths.
-    /// During cache invalidation, other callers block on the mutex.
+    /// Same as [`Self::update_head`] if the parent of the block is not known.
     pub async fn update_tip(&self, block_number: u64, block_hash: [u8; 32]) {
-        // Acquire coordination lock to prevent races with health check updates
+        self.update_head(Head { number: block_number, hash: block_hash, parent_hash: None })
+            .await;
+    }
+
+    /// Processes a new head: updates the tip and invalidates the cached blocks that were, or can
+    /// have been, replaced. See the [module docs](self) for the rules.
+    ///
+    /// Waits for other updates, including their cache invalidation.
+    pub async fn update_head(&self, head: Head) {
         let _guard = self.update_lock.lock().await;
-        let current_tip = self.chain_state.current_tip();
+        self.apply_head(head, None).await;
+    }
 
-        match block_number.cmp(&current_tip) {
-            std::cmp::Ordering::Greater => {
-                // Fast path: newer block, no reorg check needed
-                self.chain_state.update_tip(block_number, block_hash).await;
-                self.block_hash_history.insert(block_number, block_hash);
+    /// Processes a new head from a provider that has just confirmed the block `known` as well.
+    ///
+    /// If `known` is still the same block, only the blocks above it can have been replaced since.
+    pub async fn update_head_after(&self, known: Head, head: Head) {
+        let _guard = self.update_lock.lock().await;
+        self.apply_head(known, None).await;
+        self.apply_head(head, Some(known.number)).await;
+    }
+
+    /// Height of the latest block whose hash is known.
+    #[must_use]
+    pub fn latest_known_block(&self) -> Option<u64> {
+        self.block_hash_history.iter().map(|entry| *entry.key()).max()
+    }
+
+    /// The caller has to hold `update_lock`.
+    async fn apply_head(&self, head: Head, confirmed: Option<u64>) {
+        let Head { number, hash, .. } = head;
+        let tip = self.chain_state.current_tip();
+        let latest_known = self.latest_known_block();
+
+        let first = match self.compare_with_known_blocks(&head, latest_known, confirmed) {
+            Change::Outdated => {
+                debug!(block = number, tip, "ignoring outdated head");
+                return;
             }
-            std::cmp::Ordering::Equal => {
-                // Same height: check for reorg (different hash = reorg)
-                let current_head_hash = self.chain_state.current_head_hash();
-
-                if current_head_hash != block_hash && current_tip > 0 {
-                    // Use coalescer to decide if we should process now
-                    let should_process = self.coalescer.record(block_number, block_hash).await;
-
-                    if should_process {
-                        info!(
-                            block = block_number,
-                            old_hash = ?current_head_hash,
-                            new_hash = ?block_hash,
-                            "reorg detected at current tip - processing immediately"
-                        );
-                        self.handle_reorg(block_number, current_head_hash, block_hash).await;
-                    } else {
-                        info!(
-                            block = block_number,
-                            old_hash = ?current_head_hash,
-                            new_hash = ?block_hash,
-                            "reorg detected - coalescing with pending updates"
-                        );
-                    }
-                } else {
-                    // Process any pending coalesced reorgs
-                    if let Some((pending_num, pending_hash)) = self.coalescer.take_pending().await {
-                        let old_hash = self.chain_state.current_head_hash();
-                        info!(
-                            block = pending_num,
-                            old_hash = ?old_hash,
-                            new_hash = ?pending_hash,
-                            "processing coalesced reorg"
-                        );
-                        self.handle_reorg(pending_num, old_hash, pending_hash).await;
-                    }
-                }
-
-                // Always update hash for same-height blocks (handles reorg case)
-                self.chain_state.update_head_hash(block_hash).await;
-                self.block_hash_history.insert(block_number, block_hash);
+            Change::None => None,
+            Change::Gap(first) => {
+                info!(block = number, ?latest_known, "heads were missed");
+                Some(first)
             }
-            std::cmp::Ordering::Less => {
-                // Block number went backwards - this indicates a potential reorg
-                // detected via health check when WebSocket missed the event
-                let rollback_depth = current_tip - block_number;
-
-                if rollback_depth > 0 {
-                    warn!(
-                        current_tip = current_tip,
-                        new_block = block_number,
-                        rollback_depth = rollback_depth,
-                        "chain rollback detected, invalidating affected blocks"
-                    );
-
-                    // Invalidate all blocks from new tip to old tip
-                    self.handle_rollback(block_number, current_tip).await;
-
-                    // Force update chain state to the new (lower) tip - requires force since tip is
-                    // going backwards
-                    self.chain_state.force_update_tip(block_number, block_hash).await;
-                }
-
-                self.block_hash_history.insert(block_number, block_hash);
+            Change::Reorg(first) => {
+                warn!(block = number, tip, new_hash = ?hash, "reorg detected");
+                // Before the invalidation, so that nobody sees the replaced tip afterwards
+                self.chain_state.force_update_tip(number, hash).await;
+                Some(first)
             }
+        };
+        if let Some(first) = first {
+            self.invalidate_from(first, tip.max(number).max(latest_known.unwrap_or(0)))
+                .await;
         }
 
-        // Cleanup old history entries
-        self.cleanup_old_history(block_number);
+        self.chain_state.advance_head(number, hash).await;
+        self.block_hash_history.insert(number, hash);
+        self.cleanup_old_history(number);
+    }
+
+    fn compare_with_known_blocks(
+        &self,
+        head: &Head,
+        latest_known: Option<u64>,
+        confirmed: Option<u64>,
+    ) -> Change {
+        let Head { number, hash, parent_hash } = *head;
+        let finalized = self.chain_state.finalized_block();
+        if finalized > 0 && number <= finalized {
+            return Change::Outdated;
+        }
+        match self.block_hash_history.get(&number).map(|known| *known) {
+            Some(known) if known == hash => return Change::None,
+            None if latest_known.is_some_and(|latest| latest > number) => return Change::Outdated,
+            _ => {}
+        }
+
+        let known_parent = number.checked_sub(1).and_then(|parent| self.known_hash(parent));
+        let has_known_parent = parent_hash.is_some() && parent_hash == known_parent;
+        let has_other_parent =
+            parent_hash.zip(known_parent).is_some_and(|(parent, known)| parent != known);
+        let is_replaced = self.known_hash(number).is_some_and(|known| known != hash);
+        let missed_after = latest_known.filter(|latest| number - latest.min(&number) > 1);
+
+        let first = [
+            missed_after.map(|latest| self.first_replaceable_block(latest)),
+            has_other_parent.then(|| self.first_replaceable_block(number.saturating_sub(1))),
+            is_replaced.then(|| {
+                if has_known_parent {
+                    number
+                } else {
+                    self.first_replaceable_block(number)
+                }
+            }),
+        ];
+        let Some(first) = first.into_iter().flatten().min() else {
+            return Change::None;
+        };
+        let first = confirmed.map_or(first, |confirmed| first.max(confirmed.saturating_add(1)));
+        if has_other_parent || is_replaced {
+            Change::Reorg(first)
+        } else {
+            Change::Gap(first)
+        }
+    }
+
+    /// Returns the hash of the block at a height, as far as Prism knows it.
+    ///
+    /// Cached blocks count too, because clients can request a block before its head arrives.
+    fn known_hash(&self, number: u64) -> Option<[u8; 32]> {
+        if let Some(hash) = self.block_hash_history.get(&number) {
+            return Some(*hash);
+        }
+        self.cache_manager.get_header_by_number(number).map(|header| header.hash)
+    }
+
+    /// Returns the first block that a reorg can have replaced if it also replaced `block`.
+    ///
+    /// This is the block after the finalized one, or a depth of `safety_depth` if no block is
+    /// known to be finalized, but at most `max_reorg_depth` blocks below `block`.
+    fn first_replaceable_block(&self, block: u64) -> u64 {
+        let finalized = self.chain_state.finalized_block();
+        let first = if finalized > 0 {
+            finalized.saturating_add(1)
+        } else {
+            block.saturating_add(1).saturating_sub(self.config.safety_depth).min(block)
+        };
+        first.max(block.saturating_sub(self.config.max_reorg_depth))
     }
 
     /// Removes block history entries older than `max_reorg_depth`.
@@ -537,147 +413,24 @@ impl ReorgManager {
         let max_entries = usize::try_from(self.config.max_reorg_depth).unwrap_or(100);
         if self.block_hash_history.len() > max_entries {
             let cutoff = current_block.saturating_sub(self.config.max_reorg_depth);
-            let to_remove: Vec<u64> = self
-                .block_hash_history
-                .iter()
-                .filter(|entry| *entry.key() < cutoff)
-                .map(|entry| *entry.key())
-                .collect();
-
-            for num in to_remove {
-                self.block_hash_history.remove(&num);
-            }
+            self.block_hash_history.retain(|number, _| *number >= cutoff);
         }
     }
 
-    /// Handles a chain rollback (tip went backwards) by invalidating affected blocks.
-    ///
-    /// Called when health checks detect the chain tip is lower than our stored tip,
-    /// indicating a reorg happened that WebSocket missed.
-    ///
-    /// Invalidates ALL blocks from `new_tip` through `old_tip` because:
-    /// - The new tip block itself has a DIFFERENT hash after the reorg
-    /// - Any cached data for the new tip block is stale and must be refreshed
-    /// - This ensures clients always get the canonical chain's data
-    async fn handle_rollback(&self, new_tip: u64, old_tip: u64) {
-        // Invalidate from new_tip through old_tip (inclusive)
-        // The new tip block itself needs invalidation because its hash changed during reorg
-        let invalidate_from = new_tip;
-
-        if invalidate_from > old_tip {
-            // Safety check: this condition should never occur in normal operation
-            // since this function is only called when new_tip < old_tip (rollback detected)
+    /// Drops the blocks from `first` to `last` from the cache and forgets their hashes.
+    async fn invalidate_from(&self, first: u64, last: u64) {
+        self.block_hash_history.retain(|number, _| *number < first);
+        let count = last.saturating_sub(first).saturating_add(1);
+        if count > MAX_INVALIDATED_BLOCKS {
+            // For example after a provider has reported an impossible block number
+            warn!(first, last, "too many blocks to invalidate, clearing the cache");
+            self.cache_manager.clear_cache().await;
             return;
         }
-
-        info!(
-            new_tip = new_tip,
-            old_tip = old_tip,
-            invalidate_from = invalidate_from,
-            blocks_to_invalidate = old_tip.saturating_sub(invalidate_from) + 1,
-            "handling chain rollback"
-        );
-
-        // INCLUSIVE: new_tip is invalidated because its hash changed during the reorg.
-        // This is intentional - the block at new_tip now has a DIFFERENT hash than before.
-        // Invalidate from new_tip through old_tip (inclusive)
-        for block_num in invalidate_from..=old_tip {
-            self.invalidate_block_internal(block_num).await;
-            // Also remove from history since they're no longer valid
-            self.block_hash_history.remove(&block_num);
+        for block_number in first..=last {
+            self.cache_manager.invalidate_block(block_number).await;
         }
-
-        info!(
-            invalidated_from = invalidate_from,
-            invalidated_to = old_tip,
-            "rollback cache invalidation complete"
-        );
-    }
-
-    /// Handles a detected chain reorganization by invalidating affected blocks.
-    async fn handle_reorg(&self, block_number: u64, old_hash: [u8; 32], new_hash: [u8; 32]) {
-        info!(
-            block = block_number,
-            old_hash = ?old_hash,
-            new_hash = ?new_hash,
-            "handling reorg"
-        );
-
-        let divergence_block =
-            self.calculate_invalidation_boundary(block_number, old_hash, new_hash);
-
-        if divergence_block > 0 {
-            info!(divergence_block = divergence_block, "calculated invalidation boundary");
-
-            let mut reorg_info = ReorgInfo::new(block_number, block_number, divergence_block);
-
-            for block_num in divergence_block..=block_number {
-                self.invalidate_block_internal(block_num).await;
-                reorg_info.old_blocks.push(block_num);
-            }
-
-            info!(
-                invalidated_blocks = reorg_info.old_blocks.len(),
-                from_block = divergence_block,
-                to_block = block_number,
-                "reorg completed"
-            );
-        } else {
-            warn!("could not determine invalidation boundary");
-        }
-    }
-
-    /// Calculates the invalidation boundary based on finality rules.
-    ///
-    /// **Note**: This does NOT search for the actual divergence point by comparing
-    /// block hashes. Instead, it uses finality state to determine the conservative
-    /// invalidation boundary:
-    /// - **Finalized blocks**: Never invalidated (cryptographically committed)
-    /// - **Safe blocks**: Only invalidated if reorg is deeper than `safety_depth`
-    /// - **Unsafe blocks**: Always invalidated during any reorg
-    ///
-    /// Returns the first block number that should be invalidated.
-    fn calculate_invalidation_boundary(
-        &self,
-        block_number: u64,
-        _old_hash: [u8; 32],
-        _new_hash: [u8; 32],
-    ) -> u64 {
-        let finalized_block = self.chain_state.finalized_block();
-        let safe_head = self.chain_state.safe_head(self.config.safety_depth);
-        let max_reorg_start = block_number.saturating_sub(self.config.max_reorg_depth);
-
-        // Determine the lower bound for invalidation based on finality
-        // Priority: finalized > safe_head > max_reorg_depth
-        let lower_bound = if finalized_block > 0 {
-            // Finalized blocks can NEVER be reorged - this is our absolute floor
-            finalized_block + 1
-        } else if safe_head > 0 {
-            // Without finalized checkpoint, use safe_head as conservative bound
-            safe_head + 1
-        } else {
-            // Fallback to max_reorg_depth limit
-            max_reorg_start
-        };
-
-        // The divergence point is the maximum of our lower bound and max_reorg_start
-        // This ensures we don't invalidate beyond max_reorg_depth even for deep reorgs
-        let divergence = lower_bound.max(max_reorg_start);
-
-        info!(
-            block_number = block_number,
-            finalized_block = finalized_block,
-            safe_head = safe_head,
-            invalidation_boundary = divergence,
-            blocks_to_invalidate = block_number.saturating_sub(divergence) + 1,
-            "calculated invalidation boundary using finality state"
-        );
-
-        divergence
-    }
-
-    async fn invalidate_block_internal(&self, block_number: u64) {
-        self.cache_manager.invalidate_block(block_number).await;
+        info!(first, last, count, "invalidated blocks that can have been replaced");
     }
 
     /// Returns the safe head block number (tip minus `safety_depth`).
@@ -766,44 +519,43 @@ impl ReorgManager {
         self.chain_state.finalized_block()
     }
 
-    /// Updates only the chain tip block number without changing the hash.
+    /// Updates the chain tip if only its number is known. Its hash is unknown afterwards.
     ///
-    /// Used by health checker when the real hash is not available.
-    /// This prevents storing placeholder [0u8; 32] hashes that would corrupt
-    /// the block hash history.
+    /// A lower number rolls the chain back: the tip is lowered, and the blocks from this number on
+    /// are invalidated, because they can have been replaced. As a single provider can just be
+    /// slow, the caller has to be sure that no provider has a higher block.
     ///
-    /// # Arguments
-    ///
-    /// * `block_number` - The new block number from the health check
-    ///
-    /// # Concurrency
-    ///
-    /// Acquires the coordination lock to prevent races between health check
-    /// updates and WebSocket block notifications.
+    /// Finalized blocks cannot be rolled back, so lower numbers than that are ignored.
     pub async fn update_tip_number_only(&self, block_number: u64) {
-        // Acquire coordination lock to prevent races with WebSocket updates
         let _guard = self.update_lock.lock().await;
-        let current_tip = self.chain_state.current_tip();
+        self.set_tip_number(block_number).await;
+    }
 
-        if block_number > current_tip {
-            // Forward progression - just update the number
-            let _ = self.chain_state.update_tip_simple(block_number).await;
-        } else if block_number < current_tip {
-            // Rollback - need to invalidate but preserve existing hash for new_tip if we have it
-            let rollback_depth = current_tip - block_number;
-            if rollback_depth > 0 {
-                warn!(
-                    current_tip = current_tip,
-                    new_block = block_number,
-                    rollback_depth = rollback_depth,
-                    "chain rollback detected via health check (no hash available)"
-                );
-                self.handle_rollback(block_number, current_tip).await;
-                // Force update tip number only, preserve whatever hash is in history
-                self.chain_state.force_update_tip_simple(block_number).await;
-            }
+    /// Rolls the chain back like [`Self::update_tip_number_only`], unless the tip is not
+    /// `expected_tip` anymore.
+    pub async fn roll_back(&self, expected_tip: u64, block_number: u64) {
+        let _guard = self.update_lock.lock().await;
+        if self.chain_state.current_tip() == expected_tip {
+            self.set_tip_number(block_number.min(expected_tip)).await;
         }
-        // Equal case: no action needed
+    }
+
+    /// The caller has to hold `update_lock`.
+    async fn set_tip_number(&self, block_number: u64) {
+        let tip = self.chain_state.current_tip();
+        if block_number > tip {
+            let _ = self.chain_state.update_tip_simple(block_number).await;
+        } else if block_number < tip {
+            let finalized = self.chain_state.finalized_block();
+            if finalized > 0 && block_number <= finalized {
+                warn!(tip, finalized, block_number, "ignoring rollback of finalized blocks");
+                return;
+            }
+            warn!(tip, block_number, "chain was rolled back");
+            self.chain_state.force_update_tip_simple(block_number).await;
+            self.invalidate_from(block_number, tip.max(self.latest_known_block().unwrap_or(0)))
+                .await;
+        }
     }
 
     /// Classifies the finality status of a block.
@@ -902,14 +654,9 @@ mod tests {
     }
 
     /// Creates a ReorgManager with associated cache for testing.
-    /// Uses `coalesce_window_ms: 0` to disable coalescing so updates are processed immediately.
     #[allow(clippy::unused_async)]
     async fn setup_reorg_manager() -> (ReorgManager, Arc<CacheManager>) {
-        let config = ReorgManagerConfig {
-            // Disable coalescing for tests - ensures each update_tip is processed immediately
-            coalesce_window_ms: 0,
-            ..ReorgManagerConfig::default()
-        };
+        let config = ReorgManagerConfig::default();
         let cache_config = CacheManagerConfig::default();
         let chain_state = Arc::new(crate::chain::ChainState::new());
         let cache_manager = Arc::new(
@@ -980,7 +727,7 @@ mod tests {
         assert!(cache_manager.get_header_by_number(985).is_some());
 
         // Trigger rollback to block 990
-        reorg_manager.update_tip(990, [0xBB; 32]).await;
+        reorg_manager.update_tip_number_only(990).await;
 
         // After rollback: blocks 990-1000 should be invalidated
         assert!(
@@ -1069,13 +816,14 @@ mod tests {
         assert_eq!(reorg_manager.get_current_tip(), 105);
     }
 
-    /// Chain tip and hash update correctly during rollback.
+    /// Chain tip and hash update correctly if a lower block was replaced.
     #[tokio::test]
     async fn test_rollback_updates_tip_and_hash() {
         let (reorg_manager, _) = setup_reorg_manager().await;
 
-        // Set tip to 1000
-        reorg_manager.update_tip(1000, [232u8; 32]).await;
+        for block_num in 990..=1000_u64 {
+            reorg_manager.update_tip(block_num, make_test_header(block_num).hash).await;
+        }
         assert_eq!(reorg_manager.get_current_tip(), 1000);
 
         // Rollback to 990 with new hash
@@ -1227,9 +975,9 @@ mod tests {
 
     // Observable Behavior Tests: Health Check Tip-Only Updates
 
-    /// update_tip_number_only advances tip without storing placeholder hashes.
+    /// The hash of the previous tip must not be taken for the hash of the new one.
     #[tokio::test]
-    async fn test_tip_number_only_update_no_placeholder_hash() {
+    async fn test_hash_is_unknown_after_number_only_update() {
         let (reorg_manager, _) = setup_reorg_manager().await;
 
         // Set initial tip with real hash
@@ -1243,10 +991,8 @@ mod tests {
         // Tip should advance
         assert_eq!(reorg_manager.get_current_tip(), 101);
 
-        // Hash should NOT be overwritten with placeholder
-        // (It keeps whatever was there, which may be stale but not [0u8; 32])
-        let hash = reorg_manager.get_current_head_hash();
-        assert_ne!(hash, [0u8; 32], "Hash should not be overwritten with placeholder");
+        assert_eq!(reorg_manager.get_current_head_hash(), [0u8; 32]);
+        assert!(!reorg_manager.validate_block_hash(101, [0xAB; 32]));
     }
 
     /// update_tip_number_only triggers rollback invalidation when tip goes backward.
@@ -1295,7 +1041,7 @@ mod tests {
         reorg_manager.update_tip(100, [100u8; 32]).await;
 
         // Rollback by 1 block
-        reorg_manager.update_tip(99, [99u8; 32]).await;
+        reorg_manager.update_tip_number_only(99).await;
 
         assert_eq!(reorg_manager.get_current_tip(), 99);
         assert!(
@@ -1325,7 +1071,7 @@ mod tests {
         }
 
         // Rollback to 950 (50 blocks)
-        reorg_manager.update_tip(950, [0xBB; 32]).await;
+        reorg_manager.update_tip_number_only(950).await;
 
         // Tip should be 950
         assert_eq!(reorg_manager.get_current_tip(), 950);
@@ -1338,31 +1084,14 @@ mod tests {
         assert!(cache_manager.get_header_by_number(949).is_some());
     }
 
-    /// Concurrent reorg coalescing - multiple rapid reorgs don't cause thrashing.
+    /// The last of several rapid reorgs at the same height wins.
     #[tokio::test]
-    async fn test_reorg_coalescing_batches_rapid_updates() {
-        let config = ReorgManagerConfig {
-            coalesce_window_ms: 50, // Short window for testing
-            ..ReorgManagerConfig::default()
-        };
-        let cache_config = CacheManagerConfig::default();
-        let chain_state = Arc::new(crate::chain::ChainState::new());
-        let cache_manager = Arc::new(
-            CacheManager::new(&cache_config, chain_state.clone()).expect("valid test cache config"),
-        );
-        let reorg_manager = ReorgManager::new(config, chain_state, cache_manager);
-
-        // Set initial tip
-        reorg_manager.update_tip(1000, [1u8; 32]).await;
-
-        // Fire rapid reorgs at same height (simulates reorg storm)
-        for i in 2..=5_u8 {
+    async fn test_rapid_reorgs_at_the_same_height() {
+        let (reorg_manager, _) = setup_reorg_manager().await;
+        for i in 1..=5_u8 {
             reorg_manager.update_tip(1000, [i; 32]).await;
         }
-
-        // The final state should have the last hash
-        let final_hash = reorg_manager.get_current_head_hash();
-        assert_eq!(final_hash, [5u8; 32], "Should have latest hash after coalesced updates");
+        assert_eq!(reorg_manager.get_current_head_hash(), [5u8; 32]);
     }
     //
     // These tests verify that concurrent updates from WebSocket (update_tip) and
@@ -1485,7 +1214,7 @@ mod tests {
         let healthcheck_task = {
             let rm = reorg_manager.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(2)).await;
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 rm.update_tip_number_only(990).await;
             })
         };
