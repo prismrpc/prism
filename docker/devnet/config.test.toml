@@ -25,24 +25,25 @@ prometheus_url = "http://localhost:9090"
 
 [upstreams]
 
-# Sealer node (block producer) - highest weight, most reliable
+# Sealer node (block producer) - lowest weight, so that the failover tests can take
+# down the node that answers the requests without stopping block production
 [[upstreams.providers]]
 name = "geth-sealer"
 chain_id = 1337
 https_url = "http://localhost:8545"
 wss_url = "ws://localhost:8546"
-weight = 3
+weight = 1
 timeout_seconds = 5
 circuit_breaker_threshold = 3
 circuit_breaker_timeout_seconds = 5
 
-# RPC node 1 - standard weight
+# RPC node 1 - highest weight, answers the requests as long as it is healthy
 [[upstreams.providers]]
 name = "geth-rpc-1"
 chain_id = 1337
 https_url = "http://localhost:8547"
 wss_url = "ws://localhost:8548"
-weight = 2
+weight = 3
 timeout_seconds = 5
 circuit_breaker_threshold = 3
 circuit_breaker_timeout_seconds = 5

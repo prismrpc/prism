@@ -126,8 +126,7 @@ The server exposes the following HTTP endpoints
 
 | Path | Description |
 |---------|-------------|
-| `POST /` | Single JSON RPC request |
-| `POST /batch` | Batch JSON RPC request |
+| `POST /` | JSON RPC request, or several as a batch (JSON array) |
 | `GET /health` | Simple health and status information |
 | `GET /metrics` | Prometheus metrics endpoint |
 
@@ -327,7 +326,7 @@ prometheus_url = "http://localhost:9090"
 This enables endpoints like:
 - `/admin/metrics/kpis` - Key performance indicators with historical data
 - `/admin/metrics/latency` - Latency percentiles over time
-- `/admin/metrics/request_volume` - Request volume trends
+- `/admin/metrics/request-volume` - Request volume trends
 
 Prism exposes Prometheus-compatible metrics at `GET /metrics` on the main server (same port as the RPC endpoint, default 3030):
 

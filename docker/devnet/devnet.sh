@@ -8,7 +8,7 @@
 #   ./docker/devnet/devnet.sh <command> [options]
 #
 # Commands:
-#   start       Start the devnet (default: core nodes only)
+#   start       Start the devnet
 #   stop        Stop all devnet containers
 #   restart     Restart the devnet
 #   status      Show status of all nodes
@@ -20,7 +20,6 @@
 #   snapshot    Create a snapshot of current state
 #   revert      Revert to a snapshot
 #   reorg       Trigger a chain reorganization
-#   fork        Start with mainnet fork (requires RPC_FORK_URL)
 
 set -e
 
@@ -69,23 +68,19 @@ check_docker() {
     fi
 }
 
+# Fail instead of ignoring options that do not exist
+no_options() {
+    if [ $# -gt 0 ]; then
+        log_error "Unknown option: $1"
+        exit 1
+    fi
+}
+
 # Start devnet
 cmd_start() {
-    local profile="${1:-}"
-
     log_info "Starting Prism devnet..."
 
-    if [ "$profile" = "fork" ]; then
-        if [ -z "$RPC_FORK_URL" ]; then
-            log_warn "RPC_FORK_URL not set, using public endpoint"
-        fi
-        docker compose -f "$COMPOSE_FILE" --profile fork up -d
-    elif [ "$profile" = "all" ]; then
-        docker compose -f "$COMPOSE_FILE" --profile fork up -d
-    else
-        # Start core nodes only (no fork)
-        docker compose -f "$COMPOSE_FILE" up -d
-    fi
+    docker compose -f "$COMPOSE_FILE" up -d
 
     log_info "Waiting for nodes to be ready..."
     wait_for_nodes
@@ -97,7 +92,7 @@ cmd_start() {
 # Stop devnet
 cmd_stop() {
     log_info "Stopping Prism devnet..."
-    docker compose -f "$COMPOSE_FILE" --profile fork down
+    docker compose -f "$COMPOSE_FILE" down
     log_success "Devnet stopped"
 }
 
@@ -105,7 +100,7 @@ cmd_stop() {
 cmd_restart() {
     cmd_stop
     sleep 2
-    cmd_start "$1"
+    cmd_start
 }
 
 # Show status
@@ -113,7 +108,7 @@ cmd_status() {
     echo ""
     echo -e "${CYAN}=== Prism Devnet Status ===${NC}"
     echo ""
-    docker compose -f "$COMPOSE_FILE" --profile fork ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}"
+    docker compose -f "$COMPOSE_FILE" ps --format "table {{.Name}}\t{{.Status}}\t{{.Ports}}"
     echo ""
 
     # Show block numbers
@@ -172,10 +167,10 @@ cmd_health() {
 cmd_reset() {
     log_info "Resetting Prism devnet..."
 
-    docker compose -f "$COMPOSE_FILE" --profile fork down -v
+    docker compose -f "$COMPOSE_FILE" down -v
 
     log_info "Removed volumes, starting fresh..."
-    cmd_start "$1"
+    cmd_start
 }
 
 # Fund accounts (note: accounts are pre-funded in genesis)
@@ -264,12 +259,13 @@ cmd_reorg() {
     # Convert to hex
     local target_hex=$(printf "0x%x" "$target_block")
     
-    # All node ports: sealer (8545), rpc-1 (8547), rpc-2 (8549), rpc-3 (8551)
+    # The sealer comes last: it seals a new block at once, and a node that receives this block
+    # before its own rollback stops following the chain
     local nodes=(
-        "geth-sealer:8545"
         "geth-rpc-1:8547"
         "geth-rpc-2:8549"
         "geth-rpc-3:8551"
+        "geth-sealer:8545"
     )
     
     local failed=0
@@ -385,14 +381,13 @@ cmd_help() {
     echo "Usage: $0 <command> [options]"
     echo ""
     echo "Commands:"
-    echo "  start [profile]   Start the devnet"
-    echo "                    Profiles: default, fork, all"
+    echo "  start             Start the devnet"
     echo "  stop              Stop all devnet containers"
-    echo "  restart [profile] Restart the devnet"
+    echo "  restart           Restart the devnet"
     echo "  status            Show status of all nodes"
     echo "  logs [service]    Show logs (follow mode)"
     echo "  health            Check health of all nodes"
-    echo "  reset [profile]   Stop, clean volumes, and restart"
+    echo "  reset             Stop, clean volumes, and restart"
     echo "  fund [addr] [amt] Fund test accounts (default: first Anvil account, 1000 ETH)"
     echo "  mine [blocks]     Mine blocks on all nodes (default: 1)"
     echo "  snapshot          Create a snapshot of current state"
@@ -400,19 +395,14 @@ cmd_help() {
     echo "  reorg [depth]     Trigger a chain reorganization (default: 5 blocks)"
     echo "  help              Show this help message"
     echo ""
-    echo "Environment Variables:"
-    echo "  RPC_FORK_URL        URL for mainnet fork (required for fork profile)"
-    echo "  FORK_BLOCK_NUMBER   Specific block to fork from (optional)"
-    echo ""
     echo "Examples:"
     echo "  $0 start                    # Start core nodes"
-    echo "  $0 start fork               # Start with mainnet fork"
     echo "  $0 mine 10                  # Mine 10 blocks"
     echo "  $0 fund 0x123... 100        # Fund address with 100 ETH"
     echo ""
     echo "Node Ports (Geth PoA):"
-    echo "  8545 - geth-sealer      (block producer, weight: 3)"
-    echo "  8547 - geth-rpc-1       (RPC node, weight: 2)"
+    echo "  8545 - geth-sealer      (block producer, weight: 1)"
+    echo "  8547 - geth-rpc-1       (RPC node, weight: 3)"
     echo "  8549 - geth-rpc-2       (RPC node, weight: 2)"
     echo "  8551 - geth-rpc-3       (RPC node, weight: 2)"
     echo ""
@@ -433,13 +423,15 @@ main() {
 
     case "$command" in
         start)
-            cmd_start "$@"
+            no_options "$@"
+            cmd_start
             ;;
         stop)
             cmd_stop
             ;;
         restart)
-            cmd_restart "$@"
+            no_options "$@"
+            cmd_restart
             ;;
         status)
             cmd_status
@@ -451,7 +443,8 @@ main() {
             cmd_health
             ;;
         reset)
-            cmd_reset "$@"
+            no_options "$@"
+            cmd_reset
             ;;
         fund)
             cmd_fund "$@"

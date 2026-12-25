@@ -59,6 +59,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `logging.level` applies if `RUST_LOG` is not set. It used to have no effect. The Docker image no longer sets `RUST_LOG`, so the level from your configuration applies there. Prism does not start with a level other than `trace`, `debug`, `info`, `warn`, `error` or `off`
 * `cache.cache_ttl_seconds` and `metrics.prometheus_port` are no longer in the example configurations. They never had an effect, and Prism logs a warning if they are set. `/metrics` is on the port of the RPC server, and the Docker files no longer publish port 9090
 * In the library, `cache_ttl_seconds` is an `Option`, and `AppConfig::cache_ttl_seconds()` no longer exists
+* `admin.rate_limit_max_tokens = 0` turns the rate limit of the admin API off, as documented. It used to be raised to 1
 * In the library, `quorum::find_consensus` needs a function that ranks the upstreams, and scores use the block lag from the time when an upstream reported its newest block
 
 ### Added
@@ -70,6 +71,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The admin API can set the limits of a new API key and returns the limits of existing ones
 
 ### Fixed
+* Documentation: batches go to `POST /`, there is no `/batch`. The names of environment variables are correct, for example `PRISM__SERVER__BIND_PORT`. Lists such as the providers can only be set in the configuration file
+* Devnet: the transaction spammer deploys its contract and creates logs, and `devnet.sh` rejects unknown options. `devnet.sh start fork` never had an effect and no longer exists
+* Devnet: all nodes follow the chain after `devnet.sh reorg`, and `geth-rpc-1` answers the requests instead of the sealer
+* End-to-end tests: the failover and metrics tests check their results, and tests that change the devnet run alone
+* `scripts/run-e2e-suite.sh` and `cargo make k6-with-devnet` report failed tests with their exit code
+* k6: the scenarios use blocks that exist on the chain, and the spike profile of `tip-of-chain.js` starts
 * Consensus: a provider that does not answer no longer turns the agreement of the others into a timeout, and delays it by at most half a second
 * Consensus: `PreferBlockHeadLeader` and `PreferHighestScore` select the answer of that provider. The answer used to be random if providers disagreed, also for two against two, which counted as consensus
 * Consensus: providers are only penalized if they disagree with a quorum, not after a dispute that nobody won and not for the latest block. `disagreement_penalty = 0` turns the penalty off

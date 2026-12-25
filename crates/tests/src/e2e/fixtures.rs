@@ -114,6 +114,44 @@ impl TestFixtures {
     }
 }
 
+/// Sum of all samples of a metric whose labels contain every given label
+///
+/// Counters only appear on `/metrics` once they were incremented, so a metric without
+/// samples counts as 0. Compare the values before and after an action, because other tests
+/// run against the same server.
+#[must_use]
+pub fn metric_sum(metrics: &str, name: &str, labels: &[(&str, &str)]) -> f64 {
+    metric_samples(metrics, name, labels).sum()
+}
+
+/// Value of the first sample of a gauge, or `None` if it was never set
+#[must_use]
+pub fn metric_value(metrics: &str, name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    metric_samples(metrics, name, labels).next()
+}
+
+/// All values of a metric whose labels contain every given label
+fn metric_samples<'a>(
+    metrics: &'a str,
+    name: &'a str,
+    labels: &'a [(&'a str, &'a str)],
+) -> impl Iterator<Item = f64> + 'a {
+    metrics.lines().filter_map(move |line| {
+        // The rest is `{labels} value` or ` value`, everything else is a longer name
+        let rest = line.strip_prefix(name)?;
+        if !rest.starts_with(['{', ' ']) {
+            return None;
+        }
+        let (label_part, value) = rest.rsplit_once(' ')?;
+        let matches = labels.iter().all(|(key, expected)| {
+            [format!("{{{key}=\"{expected}\""), format!(",{key}=\"{expected}\"")]
+                .iter()
+                .any(|label| label_part.contains(label.as_str()))
+        });
+        matches.then(|| value.parse().ok()).flatten()
+    })
+}
+
 /// Docker container control for failover tests
 pub struct DockerControl;
 
@@ -388,6 +426,24 @@ mod tests {
             "0x1234567890abcdef1234567890abcdef12345678",
         );
         assert_eq!(filter["address"], "0x1234567890abcdef1234567890abcdef12345678");
+    }
+
+    #[test]
+    fn test_metric_sum_matches_name_and_labels() {
+        let metrics = "# TYPE rpc_requests_total counter\n\
+            rpc_requests_total{method=\"eth_chainId\",upstream=\"a\"} 2\n\
+            rpc_requests_total{method=\"eth_chainId\",upstream=\"b\"} 3\n\
+            rpc_requests_total{method=\"eth_call\",upstream=\"a\"} 10\n\
+            rpc_requests_total_other{method=\"eth_chainId\"} 100\n\
+            rpc_healthy_upstreams 4\n";
+        let sum = |labels: &[(&str, &str)]| metric_sum(metrics, "rpc_requests_total", labels);
+
+        assert!((sum(&[]) - 15.0).abs() < f64::EPSILON);
+        assert!((sum(&[("method", "eth_chainId")]) - 5.0).abs() < f64::EPSILON);
+        assert!((sum(&[("method", "eth_chainId"), ("upstream", "b")]) - 3.0).abs() < f64::EPSILON);
+        assert!(sum(&[("stream", "b")]).abs() < f64::EPSILON);
+        assert_eq!(metric_value(metrics, "rpc_healthy_upstreams", &[]), Some(4.0));
+        assert_eq!(metric_value(metrics, "rpc_missing", &[]), None);
     }
 
     #[test]

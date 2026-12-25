@@ -185,12 +185,12 @@ cargo make cli-config-validate   # Validate configuration
 Configuration is loaded from environment variables and TOML files. Key settings:
 
 ```bash
-PRISM_BIND_PORT=3030
-PRISM_MAX_CONCURRENT_REQUESTS=1000
-PRISM_AUTH_ENABLED=true
-PRISM_AUTH_DATABASE_URL=sqlite://./prism.db
-PRISM_CACHE_RETAIN_BLOCKS=1000
-PRISM_HEALTH_CHECK_INTERVAL_SECONDS=30
+PRISM__SERVER__BIND_PORT=3030
+PRISM__SERVER__MAX_CONCURRENT_REQUESTS=1000
+PRISM__AUTH__ENABLED=true
+PRISM__AUTH__DATABASE_URL=sqlite://./prism.db
+PRISM__CACHE__MANAGER_CONFIG__RETAIN_BLOCKS=1000
+PRISM__HEALTH_CHECK__INTERVAL_SECONDS=30
 ```
 
 See [config.md](components/config/config.md) for complete configuration reference.
@@ -199,8 +199,7 @@ See [config.md](components/config/config.md) for complete configuration referenc
 
 | Endpoint | Method | Description |
 |----------|--------|-------------|
-| `/` | POST | Single JSON-RPC request |
-| `/batch` | POST | Batch JSON-RPC requests |
+| `/` | POST | JSON-RPC request, or several as a batch (JSON array) |
 | `/health` | GET | Health check with upstream status |
 | `/metrics` | GET | Prometheus metrics endpoint |
 

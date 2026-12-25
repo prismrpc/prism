@@ -234,12 +234,12 @@ pub struct AdminConfig {
     pub admin_token: Option<String>,
 
     /// Maximum tokens per bucket for rate limiting (burst capacity).
-    /// If `None`, rate limiting is disabled. Defaults to `Some(100)`.
+    /// `0` disables rate limiting. Defaults to `100`.
     #[serde(default = "default_rate_limit_max_tokens")]
     pub rate_limit_max_tokens: Option<u32>,
 
     /// Tokens refilled per second for rate limiting (sustained rate).
-    /// Only used if `rate_limit_max_tokens` is set. Defaults to `Some(10)`.
+    /// Not used if rate limiting is disabled. Defaults to `10`.
     #[serde(default = "default_rate_limit_refill_rate")]
     pub rate_limit_refill_rate: Option<u32>,
 

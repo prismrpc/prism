@@ -759,28 +759,25 @@ While the TOML configuration is the primary method, environment variables can ov
 
 ```bash
 # Enable/disable consensus
-export PRISM_CONSENSUS_ENABLED=true
+export PRISM__CONSENSUS__ENABLED=true
 
 # Upstream counts
-export PRISM_CONSENSUS_MAX_COUNT=3
-export PRISM_CONSENSUS_MIN_COUNT=2
+export PRISM__CONSENSUS__MAX_COUNT=3
+export PRISM__CONSENSUS__MIN_COUNT=2
 
 # Timeout
-export PRISM_CONSENSUS_TIMEOUT_SECONDS=10
+export PRISM__CONSENSUS__TIMEOUT_SECONDS=10
 
 # Penalty
-export PRISM_CONSENSUS_DISAGREEMENT_PENALTY=10.0
+export PRISM__CONSENSUS__DISAGREEMENT_PENALTY=10.0
 
 # Behaviors (use enum variant names)
-export PRISM_CONSENSUS_DISPUTE_BEHAVIOR=PreferBlockHeadLeader
-export PRISM_CONSENSUS_FAILURE_BEHAVIOR=AcceptAnyValid
-export PRISM_CONSENSUS_LOW_PARTICIPANTS_BEHAVIOR=AcceptAvailable
-
-# Methods (comma-separated)
-export PRISM_CONSENSUS_METHODS="eth_getLogs,eth_call,eth_getBlockByNumber"
+export PRISM__CONSENSUS__DISPUTE_BEHAVIOR=PreferBlockHeadLeader
+export PRISM__CONSENSUS__FAILURE_BEHAVIOR=AcceptAnyValid
+export PRISM__CONSENSUS__LOW_PARTICIPANTS_BEHAVIOR=AcceptAvailable
 ```
 
-**Note**: Exact environment variable names depend on the config loading implementation. Check `crates/prism-core/src/config/` for specifics.
+`methods` can only be set in the file, because it is a list.
 
 ## Runtime Configuration Updates
 

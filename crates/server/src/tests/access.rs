@@ -23,14 +23,17 @@ impl Servers {
             create_test_config_no_auth()
         };
         config.admin.admin_token = admin_token.map(String::from);
+        Self::start_with(&config).await
+    }
 
+    async fn start_with(config: &AppConfig) -> Self {
         let engine = create_test_proxy_engine();
-        let keys = open_api_keys(&config).await.expect("database can be created");
+        let keys = open_api_keys(config).await.expect("database can be created");
         let (repo, auth) = keys.unzip();
-        let rpc = create_app_with_security(&engine, &config, auth.clone());
+        let rpc = create_app_with_security(&engine, config, auth.clone());
         let admin = admin::create_admin_router(admin::AdminState::new(
             Arc::clone(&engine),
-            Arc::new(config),
+            Arc::new(config.clone()),
             Arc::new(ChainState::new()),
             repo.clone(),
             auth,
@@ -121,6 +124,24 @@ fn call(id: u32, method: &str) -> Value {
 }
 
 const NO_HEADER: (&str, &str) = ("X-Unrelated", "1");
+
+#[tokio::test]
+async fn admin_rate_limit_can_be_disabled() {
+    let mut config = create_test_config_no_auth();
+    for (max_tokens, expected) in [(100, 100), (0, 150)] {
+        config.admin.rate_limit_max_tokens = Some(max_tokens);
+        config.admin.rate_limit_refill_rate = Some(0);
+        let servers = Servers::start_with(&config).await;
+
+        let mut accepted = 0;
+        for _ in 0..150 {
+            if servers.admin_status(NO_HEADER).await == StatusCode::OK {
+                accepted += 1;
+            }
+        }
+        assert_eq!(accepted, expected);
+    }
+}
 
 #[tokio::test]
 async fn admin_token_is_required() {

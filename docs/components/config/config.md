@@ -547,7 +547,6 @@ PRISM__CONSENSUS__FAILURE_BEHAVIOR=AcceptAnyValid
 PRISM__CONSENSUS__LOW_PARTICIPANTS_BEHAVIOR=AcceptAvailable
 PRISM__CONSENSUS__DISAGREEMENT_PENALTY=10.0
 PRISM__CONSENSUS__TIMEOUT_SECONDS=10
-PRISM__CONSENSUS__METHODS="eth_getLogs,eth_call,eth_getBlockByNumber"
 ```
 
 **Performance Characteristics:**
@@ -650,7 +649,6 @@ PRISM__SERVER__REQUEST_TIMEOUT_SECONDS=60
 
 # Cache configuration
 PRISM__CACHE__ENABLED=true
-PRISM__CACHE__CACHE_TTL_SECONDS=600
 
 # Health check configuration
 PRISM__HEALTH_CHECK__INTERVAL_SECONDS=30
@@ -661,7 +659,6 @@ PRISM__AUTH__DATABASE_URL=sqlite://custom/path/auth.db
 
 # Metrics configuration
 PRISM__METRICS__ENABLED=true
-PRISM__METRICS__PROMETHEUS_PORT=9091
 
 # Logging configuration
 PRISM__LOGGING__LEVEL=debug
@@ -671,12 +668,8 @@ PRISM__LOGGING__FORMAT=json
 PRISM__ENVIRONMENT=production
 ```
 
-**Nested Array Configuration:**
-Environment variables can override array elements using indexed notation:
-```bash
-PRISM__UPSTREAMS__PROVIDERS__0__NAME=custom-provider
-PRISM__UPSTREAMS__PROVIDERS__0__HTTPS_URL=https://custom.rpc.com
-```
+**Lists:**
+Lists such as `upstreams.providers` and `consensus.methods` can only be set in the file. Prism does not start if a variable names one of them. To keep API keys in provider URLs out of your repository, mount the whole file as a secret and set `PRISM_CONFIG` to its path.
 
 **Precedence:**
 Environment variables have the highest precedence and override both defaults and TOML file values.

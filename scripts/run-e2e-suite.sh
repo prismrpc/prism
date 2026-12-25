@@ -255,12 +255,12 @@ main() {
     log_info "Running: cargo make e2e-rust"
     
     cd "$PROJECT_ROOT"
-    if cargo make e2e-rust; then
+    TEST_EXIT_CODE=0
+    cargo make e2e-rust || TEST_EXIT_CODE=$?
+    if [ "$TEST_EXIT_CODE" -eq 0 ]; then
         log_success "All E2E tests passed!"
-        TEST_EXIT_CODE=0
     else
         log_error "E2E tests failed!"
-        TEST_EXIT_CODE=$?
     fi
     
     # Step 6: Stop server (handled by cleanup, but we can do it explicitly)
