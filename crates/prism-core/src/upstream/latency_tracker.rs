@@ -8,6 +8,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 /// Default staleness threshold in seconds (5 minutes).
 const DEFAULT_STALENESS_THRESHOLD_SECS: u64 = 300;
 
+/// Marks slots without a sample. 0 ms is a valid latency for a node on the same machine.
+const EMPTY: u64 = u64::MAX;
+
 /// Latency percentile tracker using a sliding window.
 ///
 /// Maintains a fixed-size circular buffer of recent latency measurements
@@ -93,8 +96,7 @@ impl LatencyTracker {
     /// Creates a new latency tracker with the specified window size.
     #[must_use]
     pub fn new(max_samples: usize) -> Self {
-        // Create atomic array initialized to 0
-        let samples = (0..max_samples).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
+        let samples = (0..max_samples).map(|_| AtomicU64::new(EMPTY)).collect::<Vec<_>>();
         Self {
             samples: samples.into_boxed_slice(),
             max_samples,
@@ -108,7 +110,7 @@ impl LatencyTracker {
     /// Creates a new latency tracker with custom staleness threshold.
     #[must_use]
     pub fn with_staleness_threshold(max_samples: usize, staleness_threshold_secs: u64) -> Self {
-        let samples = (0..max_samples).map(|_| AtomicU64::new(0)).collect::<Vec<_>>();
+        let samples = (0..max_samples).map(|_| AtomicU64::new(EMPTY)).collect::<Vec<_>>();
         Self {
             samples: samples.into_boxed_slice(),
             max_samples,
@@ -144,10 +146,10 @@ impl LatencyTracker {
         let index = self.write_index.fetch_add(1, Ordering::Relaxed) % self.max_samples;
 
         // Store the new sample
-        let old_value = self.samples[index].swap(latency_ms, Ordering::Relaxed);
+        let old_value = self.samples[index].swap(latency_ms.min(EMPTY - 1), Ordering::Relaxed);
 
         // Increment count up to max_samples (only if this was an empty slot)
-        if old_value == 0 {
+        if old_value == EMPTY {
             self.count
                 .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
                     Some(c.saturating_add(1).min(self.max_samples))
@@ -184,7 +186,7 @@ impl LatencyTracker {
             .iter()
             .take(count)
             .map(|atom| atom.load(Ordering::Relaxed))
-            .filter(|&v| v > 0)
+            .filter(|&v| v != EMPTY)
             .collect();
 
         if sorted.is_empty() {
@@ -219,7 +221,7 @@ impl LatencyTracker {
             .iter()
             .take(count)
             .map(|atom| atom.load(Ordering::Relaxed))
-            .filter(|&v| v > 0)
+            .filter(|&v| v != EMPTY)
             .sum();
 
         let valid_count = self
@@ -227,7 +229,7 @@ impl LatencyTracker {
             .iter()
             .take(count)
             .map(|atom| atom.load(Ordering::Relaxed))
-            .filter(|&v| v > 0)
+            .filter(|&v| v != EMPTY)
             .count();
 
         if valid_count == 0 {
@@ -264,7 +266,7 @@ impl LatencyTracker {
     pub fn clear(&self) {
         // Reset all atomic values
         for sample in &*self.samples {
-            sample.store(0, Ordering::Relaxed);
+            sample.store(EMPTY, Ordering::Relaxed);
         }
         self.write_index.store(0, Ordering::Relaxed);
         self.count.store(0, Ordering::Relaxed);
@@ -288,6 +290,26 @@ mod tests {
 
         assert_eq!(tracker.sample_count(), 3);
         assert_eq!(tracker.average(), Some(200));
+    }
+
+    #[test]
+    fn test_answers_within_a_millisecond_count() {
+        let tracker = LatencyTracker::new(100);
+        for _ in 0..95 {
+            tracker.record(0);
+        }
+        for _ in 0..5 {
+            tracker.record(200);
+        }
+        assert_eq!(tracker.sample_count(), 100);
+        assert_eq!(tracker.percentile(0.5), Some(0));
+        assert_eq!(tracker.percentile(0.9), Some(0));
+        assert_eq!(tracker.average(), Some(10));
+
+        tracker.clear();
+        assert_eq!(tracker.average(), None);
+        tracker.record(0);
+        assert_eq!((tracker.sample_count(), tracker.average()), (1, Some(0)));
     }
 
     #[test]

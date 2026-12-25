@@ -660,6 +660,20 @@ impl AppConfig {
             );
         }
 
+        self.hedging.validate()?;
+        self.scoring.validate()?;
+        self.consensus.validate()?;
+        if self.hedging.enabled && self.scoring.enabled {
+            warn!("hedging is not used, because scoring is enabled and has priority");
+        }
+        if self.consensus.enabled && self.upstreams.providers.len() < self.consensus.min_count {
+            warn!(
+                providers = self.upstreams.providers.len(),
+                min_count = self.consensus.min_count,
+                "there are fewer providers than consensus.min_count, so there is never a consensus"
+            );
+        }
+
         if self.server.bind_port == 0 {
             return Err("Bind port must be greater than 0".to_string());
         }
@@ -898,6 +912,37 @@ cache_ttl_seconds = 600
         let path = dir.path().join("config.toml");
         std::fs::write(&path, toml).unwrap();
         AppConfig::from_file(&path).unwrap()
+    }
+
+    #[test]
+    fn test_routing_settings_are_only_checked_if_they_are_used() {
+        let invalid = [
+            ("hedging", "latency_quantile = 1.5"),
+            ("hedging", "min_delay_ms = 100\nmax_delay_ms = 50"),
+            ("hedging", "max_parallel = 0"),
+            ("scoring", "top_n = 0"),
+            ("scoring", "window_seconds = 0"),
+            ("scoring", "weights = { latency = -1.0 }"),
+            ("consensus", "min_count = 0"),
+            ("consensus", "min_count = 4"),
+            ("consensus", "timeout_seconds = 0"),
+            ("consensus", "max_concurrent_queries = 0"),
+            ("consensus", "disagreement_penalty = -1.0"),
+            ("consensus", "dispute_threshold = 0"),
+            ("consensus", "methods = [\"eth_getLog\"]"),
+        ];
+        let validate = |section: &str, enabled: bool, settings: &str| {
+            let toml = format!("[{section}]\nenabled = {enabled}\n{settings}");
+            let mut config = load_toml(&toml);
+            config.upstreams = AppConfig::default().upstreams;
+            config.validate()
+        };
+        for (section, settings) in invalid {
+            let error = validate(section, true, settings).expect_err(settings);
+            assert!(error.starts_with(section), "{error}");
+            assert_eq!(validate(section, false, settings), Ok(()), "{settings}");
+            assert_eq!(validate(section, true, ""), Ok(()), "{section}");
+        }
     }
 
     #[test]

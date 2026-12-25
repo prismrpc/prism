@@ -4,8 +4,8 @@
 //! and request load. Scores are calculated over a configurable time window and used by
 //! the load balancer to select optimal upstreams.
 
-use super::latency_tracker::LatencyTracker;
-use crate::chain::ChainState;
+use super::{errors::UpstreamError, latency_tracker::LatencyTracker};
+use crate::{chain::ChainState, types::JsonRpcResponse};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tracing::debug;
 
@@ -69,6 +69,40 @@ impl Default for ScoringConfig {
             max_block_lag: 5,
             top_n: 3,
         }
+    }
+}
+
+impl ScoringConfig {
+    /// Checks the values. Without scoring they do not matter.
+    ///
+    /// # Errors
+    /// Returns a message that names the invalid setting.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        for (name, value) in [
+            ("window_seconds", self.window_seconds),
+            ("max_block_lag", self.max_block_lag),
+            ("top_n", self.top_n as u64),
+        ] {
+            if value == 0 {
+                return Err(format!("scoring.{name} must be greater than 0"));
+            }
+        }
+        let weights = &self.weights;
+        for (name, weight) in [
+            ("latency", weights.latency),
+            ("error_rate", weights.error_rate),
+            ("throttle_rate", weights.throttle_rate),
+            ("block_head_lag", weights.block_head_lag),
+            ("total_requests", weights.total_requests),
+        ] {
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(format!("scoring.weights.{name} must be 0 or greater"));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -138,6 +172,8 @@ pub struct UpstreamMetrics {
     throttle_count: AtomicU64,
     success_count: AtomicU64,
     last_block_seen: AtomicU64,
+    /// Blocks behind the chain tip when the upstream last reported its newest block
+    block_lag: AtomicU64,
     /// Nanoseconds since epoch when last block was seen (0 = never)
     last_block_time_nanos: AtomicU64,
     /// Nanoseconds since epoch when current window started
@@ -159,10 +195,11 @@ impl UpstreamMetrics {
             throttle_count: AtomicU64::new(0),
             success_count: AtomicU64::new(0),
             last_block_seen: AtomicU64::new(0),
+            block_lag: AtomicU64::new(u64::MAX),
             last_block_time_nanos: AtomicU64::new(0),
             window_start_nanos: AtomicU64::new(0),
             epoch,
-            window_duration_nanos: window_seconds * 1_000_000_000,
+            window_duration_nanos: window_seconds.saturating_mul(1_000_000_000),
         }
     }
 
@@ -213,6 +250,26 @@ impl UpstreamMetrics {
             self.last_block_seen.store(block, Ordering::Relaxed);
             self.last_block_time_nanos.store(self.now_nanos(), Ordering::Relaxed);
         }
+    }
+
+    /// Updates how far the upstream is behind the chain tip.
+    ///
+    /// The lag is only measured when the upstream reports a block. Between two reports the chain
+    /// moves on, which says nothing about the upstream. A block that is not the newest one of the
+    /// upstream can only show that the lag is smaller than assumed.
+    pub fn record_block_lag(&self, lag: u64, is_head: bool) {
+        if is_head {
+            self.block_lag.store(lag, Ordering::Relaxed);
+        } else {
+            self.block_lag.fetch_min(lag, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns how far the upstream was behind the chain tip when it last reported a block, or
+    /// `None` if it has not reported one yet.
+    #[must_use]
+    pub fn block_lag(&self) -> Option<u64> {
+        Some(self.block_lag.load(Ordering::Relaxed)).filter(|lag| *lag != u64::MAX)
     }
 
     /// Returns the error rate (errors / total requests).
@@ -405,6 +462,26 @@ impl ScoringEngine {
         metrics.record_success(latency_ms);
     }
 
+    /// Records the outcome of a request.
+    ///
+    /// Errors that are not the upstream's fault do not affect its score.
+    pub fn record_result(
+        &self,
+        upstream_name: &str,
+        latency: Duration,
+        result: &Result<JsonRpcResponse, UpstreamError>,
+    ) {
+        match result {
+            Ok(_) => {
+                let latency_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
+                self.record_success(upstream_name, latency_ms);
+            }
+            Err(e) if e.is_rate_limit() => self.record_throttle(upstream_name),
+            Err(e) if e.should_penalize_upstream() => self.record_error(upstream_name),
+            Err(_) => {}
+        }
+    }
+
     /// Records an error for an upstream.
     ///
     /// Lock-free operation - no async overhead.
@@ -440,15 +517,22 @@ impl ScoringEngine {
         )
     }
 
-    /// Records a block number seen from an upstream.
+    /// Records the newest block of an upstream and updates the chain tip.
     ///
     /// The chain state update is async, but the metric recording is lock-free.
     pub async fn record_block_number(&self, upstream_name: &str, block: u64) {
         let _ = self.chain_state.update_tip_simple(block).await;
+        self.observe_block(upstream_name, block, true);
+    }
 
+    /// Records that an upstream has a block, without updating the chain tip.
+    ///
+    /// `is_head` tells if this is the newest block of the upstream.
+    pub fn observe_block(&self, upstream_name: &str, block: u64, is_head: bool) {
         let window_seconds = self.config.load().window_seconds;
         let metrics = self.get_or_create_metrics(upstream_name, window_seconds);
         metrics.record_block_number(block);
+        metrics.record_block_lag(self.chain_state.current_tip().saturating_sub(block), is_head);
     }
 
     /// Returns the current chain tip from shared chain state.
@@ -477,9 +561,7 @@ impl ScoringEngine {
             return None;
         }
 
-        let chain_tip = self.chain_state.current_tip();
-        let last_block = metrics.last_block_seen();
-        let block_lag = chain_tip.saturating_sub(last_block);
+        let block_lag = metrics.block_lag().unwrap_or_else(|| self.chain_state.current_tip());
 
         let (_p50, p90, _p95, p99) = metrics.latency_percentiles().unwrap_or((0, 0, 0, 0));
         let error_rate = metrics.error_rate();
@@ -818,6 +900,33 @@ mod tests {
         assert!(score1.composite_score > score2.composite_score);
         assert_eq!(score1.error_rate, 0.0);
         assert!((score2.error_rate - 0.2).abs() < 0.01);
+    }
+
+    #[tokio::test]
+    async fn test_block_lag_is_measured_when_a_block_is_reported() {
+        let chain_state = Arc::new(ChainState::new());
+        let config = ScoringConfig { min_samples: 1, ..ScoringConfig::default() };
+        let engine = ScoringEngine::new(config, Arc::clone(&chain_state));
+        let lag = |name| engine.get_score(name).expect("score").block_head_lag;
+        for name in ["a", "b"] {
+            engine.record_success(name, 10);
+            engine.record_block_number(name, 100).await;
+        }
+
+        // A new block from somewhere else says nothing about these upstreams
+        chain_state.update_tip(110, [1; 32]).await;
+        assert_eq!((lag("a"), lag("b")), (0, 0));
+
+        // `b` is stuck, although it reported this block before
+        engine.record_block_number("a", 110).await;
+        engine.record_block_number("b", 100).await;
+        assert_eq!((lag("a"), lag("b")), (0, 10));
+        assert!(engine.get_score("b").expect("score").composite_score.abs() < f64::EPSILON);
+
+        // Old blocks do not show that an upstream is behind, but newer ones that it is not
+        engine.observe_block("a", 50, false);
+        engine.observe_block("b", 108, false);
+        assert_eq!((lag("a"), lag("b")), (0, 2));
     }
 
     #[tokio::test]

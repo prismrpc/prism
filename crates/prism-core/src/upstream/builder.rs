@@ -10,7 +10,7 @@ use super::{
     router::{RoutingContext, SmartRouter},
     scoring::{ScoringConfig, ScoringEngine},
 };
-use crate::chain::ChainState;
+use crate::{chain::ChainState, config::AppConfig};
 use std::{path::PathBuf, sync::Arc};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -129,6 +129,14 @@ impl UpstreamManagerBuilder {
     pub fn consensus_config(mut self, config: ConsensusConfig) -> Self {
         self.consensus_config = config;
         self
+    }
+
+    /// Uses the hedging, scoring and consensus settings of the application.
+    #[must_use]
+    pub fn routing_config(self, config: &AppConfig) -> Self {
+        self.hedge_config(config.hedging.clone())
+            .scoring_config(config.scoring.clone())
+            .consensus_config(config.consensus.clone())
     }
 
     /// Sets custom `SmartRouter` instance (default: creates new `SmartRouter`).

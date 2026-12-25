@@ -156,6 +156,7 @@ impl MisbehaviorTracker {
         let window = config.dispute_window();
         let sit_out_duration = config.sit_out_duration();
         let log_path = config.log_path.clone();
+        let max_log_size = config.max_log_file_size_bytes;
         drop(config);
 
         let mut upstreams = self.upstreams.write().await;
@@ -193,6 +194,9 @@ impl MisbehaviorTracker {
                 false
             };
 
+        // Other queries should not wait for the file
+        drop(upstreams);
+
         if let Some(ref path) = log_path {
             let event = MisbehaviorEvent {
                 timestamp: chrono::Utc::now(),
@@ -206,7 +210,7 @@ impl MisbehaviorTracker {
                 sit_out_triggered,
                 method: method.map(String::from),
             };
-            Self::log_event(path, &event).await;
+            Self::log_event(path, &event, max_log_size).await;
         }
 
         sit_out_triggered
@@ -284,15 +288,13 @@ impl MisbehaviorTracker {
 
     /// Logs a misbehavior event to the configured file path with automatic rotation.
     ///
-    /// Rotates the log file when it exceeds `max_log_file_size_bytes` by renaming
-    /// the current file with a `.1` suffix (and rotating existing backups).
-    async fn log_event(path: &PathBuf, event: &MisbehaviorEvent) {
+    /// Rotates the log file when it exceeds `max_size` bytes by renaming the current file with a
+    /// `.1` suffix (and rotating existing backups). 0 turns the rotation off.
+    async fn log_event(path: &PathBuf, event: &MisbehaviorEvent, max_size: u64) {
         use tokio::{
             fs::{metadata, rename, OpenOptions},
             io::AsyncWriteExt,
         };
-
-        const MAX_LOG_SIZE: u64 = 100 * 1024 * 1024;
 
         if path.to_str().is_some_and(|s| s.ends_with('/')) {
             warn!(path = %path.display(), "invalid log path: appears to be directory");
@@ -311,7 +313,7 @@ impl MisbehaviorTracker {
         line.push('\n');
 
         if let Ok(meta) = metadata(path).await {
-            if meta.len() >= MAX_LOG_SIZE {
+            if max_size > 0 && meta.len() >= max_size {
                 for i in (1..=3).rev() {
                     let old_backup = path.with_extension(format!("{i}"));
                     let new_backup = path.with_extension(format!("{}", i + 1));
@@ -396,6 +398,27 @@ pub struct MisbehaviorEvent {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn test_log_file_is_rotated_at_the_configured_size() {
+        for (max_log_file_size_bytes, is_rotated) in [(200, true), (0, false)] {
+            let dir = tempfile::tempdir().expect("temporary directory");
+            let path = dir.path().join("disputes.jsonl");
+            let tracker = MisbehaviorTracker::new(MisbehaviorConfig {
+                dispute_threshold: Some(100),
+                log_path: Some(path.clone()),
+                max_log_file_size_bytes,
+                ..MisbehaviorConfig::default()
+            });
+            for _ in 0..10 {
+                tracker.record_dispute("upstream-1", Some("eth_getLogs")).await;
+            }
+
+            let size = std::fs::metadata(&path).expect("log file").len();
+            assert_eq!(size < 500, is_rotated, "{size} bytes");
+            assert_eq!(path.with_extension("1").exists(), is_rotated);
+        }
+    }
 
     #[tokio::test]
     async fn test_misbehavior_disabled_by_default() {

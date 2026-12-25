@@ -25,7 +25,7 @@ The Consensus module provides quorum-based validation for critical RPC methods b
 
 The consensus module is tightly integrated with Prism's scoring system:
 
-1. **Automatic Penalty**: Upstreams that disagree with consensus receive score penalties (default 10.0 points)
+1. **Automatic Penalty**: Disagreeing with a consensus counts as a failed request for the score
 2. **Future Selection Impact**: Penalized upstreams are less likely to be selected for future requests
 3. **Aggregate Metrics**: Disagreement rate tracked via `ScoringEngine.record_error()`
 4. **Health Correlation**: Frequent disagreements contribute to overall upstream health score
@@ -56,11 +56,10 @@ ConsensusEngine
 │   └── Limits concurrent consensus operations (backpressure)
 ├── Consensus Execution Flow
 │   ├── execute_consensus() - Main entry point
-│   ├── find_consensus() - Response grouping and majority detection (delegates to quorum module)
-│   └── group_responses() - Hash-based response grouping (delegates to quorum module)
+│   ├── query_upstreams() - Parallel queries, records the outcomes for the scores
+│   ├── quorum::find_consensus() - Response grouping, majority detection and dispute resolution
+│   └── penalize() - Penalties for upstreams that disagree with a quorum
 └── Internal Utility Methods (pub(crate))
-    ├── hash_response() - Deterministic response hashing (delegates to quorum module)
-    ├── responses_match() - Response equality check (delegates to quorum module)
     └── select_block_head_leader() - Block head leader selection
 ```
 
@@ -111,7 +110,7 @@ pub struct ConsensusConfig {
     /// Methods requiring consensus (default: critical read methods)
     pub methods: Vec<String>,
 
-    /// Score penalty for disagreeing upstreams (default: 10.0)
+    /// Whether disagreeing upstreams are penalized, 0 = no (default: 10.0)
     pub disagreement_penalty: f64,
 
     /// Consensus timeout in seconds (default: 10)
@@ -127,7 +126,7 @@ pub struct ConsensusConfig {
 - **max_count**: 3 (query 3 upstreams)
 - **min_count**: 2 (require 2 agreeing responses = majority)
 - **methods**: `["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getTransactionByHash", "eth_getTransactionReceipt", "eth_getLogs"]`
-- **disagreement_penalty**: 10.0 points
+- **disagreement_penalty**: 10.0 (any value above 0 turns penalties on)
 - **timeout_seconds**: 10 seconds
 
 ### TOML Configuration Examples
@@ -276,9 +275,8 @@ Wait for all responses → Find consensus → Response
 Total: 350ms (slowest upstream)
 ```
 
-**Best Case**: Same latency as fastest upstream if consensus achieved early
-**Typical Case**: Latency of slowest upstream in consensus group
-**Worst Case**: `timeout_seconds` if upstreams hang
+**Typical Case**: Latency of the slowest upstream, but at most 500 ms more than the answers that decide
+**Worst Case**: `timeout_seconds` if upstreams hang and the others do not agree
 
 ### Upstream Load
 
@@ -439,9 +437,10 @@ Queries up to `max_count` upstreams in parallel, groups responses by hash, requi
 - `Err(UpstreamError)`: Consensus cannot be achieved or all upstreams failed
 
 **Error Conditions**:
-- `UpstreamError::NoHealthyUpstreams`: No upstreams available
-- `UpstreamError::ConsensusFailure`: Insufficient agreement and dispute behavior is `ReturnError`
-- `UpstreamError::Timeout`: Consensus timeout exceeded
+- `UpstreamError::NoHealthyUpstreams`: No upstreams available, or all of them failed
+- `UpstreamError::RpcError`: The upstreams rejected the request
+- `UpstreamError::ConsensusFailure`: Insufficient agreement, failed or too few upstreams, and the matching behavior is `ReturnError`
+- `UpstreamError::Timeout`: No upstream answered within the timeout
 
 **Usage**:
 ```rust
@@ -472,44 +471,7 @@ match engine.execute_consensus(&request, upstreams, &scoring_engine).await {
 }
 ```
 
-**Implementation Flow** (lines 299-441):
-
-1. **Validate Inputs** (lines 308-310)
-   - Return error if no upstreams available
-   - Check empty upstream list
-
-2. **Handle Low Participants** (lines 313-353)
-   - If fewer upstreams than `min_count`:
-     - `ReturnError`: Fail immediately
-     - `OnlyBlockHeadLeader`: Query most synced upstream only
-     - `AcceptAvailable`: Continue with available upstreams
-
-3. **Select Upstreams** (lines 356-357)
-   - Take first `max_count` upstreams from provided list
-   - Expects caller to provide healthy upstreams
-
-4. **Parallel Execution** (lines 366-386)
-   - Send request to all selected upstreams concurrently
-   - Apply `timeout_seconds` to entire consensus operation
-   - Collect successes and failures separately
-
-5. **Consensus Detection** (lines 419)
-   - Delegate to `find_consensus()` for response grouping
-   - Hash-based response comparison
-   - Majority detection logic
-
-6. **Penalty Application** (lines 422-429)
-   - Call `scoring_engine.record_error()` for each disagreeing upstream
-   - Log penalty application
-
-7. **Return Result** (lines 434-440)
-   - Return `ConsensusResult` with metadata
-   - Include duration, agreement count, and disagreeing upstreams
-
-**Performance Notes**:
-- Uses `tokio::time::timeout` for overall operation timeout (line 382)
-- All upstream queries execute in parallel via `futures_util::future::join_all` (line 382)
-- Duration measured from start to finish (lines 305, 432)
+See [architecture.md](./architecture.md) for the steps.
 
 ### Internal Utility Methods
 
@@ -563,7 +525,7 @@ pub struct ConsensusResult {
 - **response**: The final response to return to the client
 - **agreement_count**: How many upstreams returned this exact response
 - **total_queried**: How many upstreams were actually queried
-- **consensus_achieved**: `true` if `agreement_count >= min_count`, `false` if dispute resolution was used
+- **consensus_achieved**: `true` if at least `min_count` upstreams agree and no other answer has as many votes, `false` if dispute resolution was used
 - **disagreeing_upstreams**: List of upstream names for penalty application
 - **metadata**: Additional context about selection method and timing
 
@@ -695,17 +657,13 @@ assert_eq!(hash_response(&resp1), hash_response(&resp2));
 
 ### Response Grouping
 
-**Location**: Lines 539-563 in consensus.rs
+**Location**: `consensus/quorum.rs`
 
 **Method**: `group_responses(responses: Vec<(String, JsonRpcResponse)>) -> Vec<ResponseGroup>`
 
 Converts a list of upstream responses into groups of identical responses.
 
-**Algorithm**:
-1. Hash each response using `hash_response()` (line 546)
-2. Use HashMap with hash as key to group responses (line 543)
-3. For each hash, accumulate upstream names and increment count (lines 548-553)
-4. Convert HashMap to Vec of ResponseGroup (line 562)
+The groups are in the order of their first response.
 
 **Example**:
 ```rust
@@ -726,37 +684,25 @@ let groups = group_responses(responses);
 
 ### Consensus Detection
 
-**Location**: Lines 447-537 in consensus.rs
+**Location**: `consensus/quorum.rs`
 
-**Method**: `find_consensus(responses: Vec<(String, JsonRpcResponse)>) -> Result<ConsensusResult>`
+**Method**: `find_consensus(responses, config, method, rank) -> Result<ConsensusResult>`
 
 Core logic for determining if consensus exists and applying dispute resolution.
 
 **Flow**:
 
-1. **Group Responses** (line 458)
-   - Call `group_responses()` to create response groups by hash
+1. **Group Responses** by hash
 
-2. **Sort by Count** (lines 461-462)
-   - Sort groups descending by count (largest group first)
-   - Largest group represents majority (if it exists)
+2. **Sort Groups** by the configured preferences and the number of votes
 
-3. **Check Consensus** (line 468)
-   - If `largest_group.count >= min_count` → consensus achieved
-   - Otherwise → apply dispute behavior
+3. **Consensus**: The first group with at least `min_count` votes wins, unless the next one is equal
 
-4. **Consensus Achieved Path** (lines 470-489)
-   - Return largest group response
-   - Mark all other groups as disagreeing
-   - Set `consensus_achieved = true`
-   - Set `selection_method = Consensus`
-
-5. **Dispute Resolution Path** (lines 491-536)
-   - Apply `dispute_behavior`:
-     - `ReturnError`: Return error to client (lines 493-496)
-     - `AcceptAnyValid`: Accept largest group (lines 497-514)
-     - `PreferBlockHeadLeader` / `PreferHighestScore`: Accept largest group (lines 515-534)
-       - *Note*: Full implementation pending (requires additional context)
+4. **Dispute Resolution** by `dispute_behavior` if there is no such group:
+   - `ReturnError`: Return error to client
+   - `AcceptAnyValid`: Return the first group
+   - `PreferBlockHeadLeader`: Return the answer of the upstream with the highest block
+   - `PreferHighestScore`: Return the answer of the upstream with the highest score
 
 **Example - Consensus Achieved**:
 ```rust

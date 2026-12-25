@@ -1,0 +1,283 @@
+//! Integration tests for consensus queries whose upstreams disagree, fail or do not answer.
+
+use crate::failover_tests::{Answer, Provider};
+use prism_core::{
+    chain::ChainState,
+    types::JsonRpcRequest,
+    upstream::{
+        consensus::{
+            ConsensusConfig, ConsensusEngine, ConsensusResult, DisputeBehavior, FailureBehavior,
+        },
+        errors::UpstreamError,
+        http_client::HttpClient,
+        scoring::{ScoringConfig, ScoringEngine},
+        UpstreamEndpoint, UpstreamManagerBuilder,
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// Upstreams named `a`, `b`, `c` and so on, and the engines that query them.
+struct Setup {
+    engine: ConsensusEngine,
+    scoring: Arc<ScoringEngine>,
+    upstreams: Vec<Arc<UpstreamEndpoint>>,
+}
+
+impl Setup {
+    async fn new(answers: &[Answer], config: ConsensusConfig) -> Self {
+        let http_client = Arc::new(HttpClient::new().unwrap());
+        let mut upstreams = Vec::new();
+        for (answer, name) in answers.iter().zip('a'..) {
+            let config = Provider::start(answer.clone()).await.config(&name.to_string());
+            upstreams.push(Arc::new(UpstreamEndpoint::new(config, Arc::clone(&http_client))));
+        }
+        let scoring = ScoringConfig { min_samples: 1, ..ScoringConfig::default() };
+        Self {
+            engine: ConsensusEngine::new(config),
+            scoring: Arc::new(ScoringEngine::new(scoring, Arc::new(ChainState::new()))),
+            upstreams,
+        }
+    }
+
+    async fn query(&self, request: JsonRpcRequest) -> Result<ConsensusResult, UpstreamError> {
+        self.engine
+            .execute_consensus(Arc::new(request), self.upstreams.clone(), &self.scoring)
+            .await
+    }
+
+    fn error_rate(&self, name: &str) -> f64 {
+        self.scoring.get_metrics(name).map_or(0.0, |(error_rate, ..)| error_rate)
+    }
+}
+
+/// Four upstreams are asked, and two have to agree.
+fn config() -> ConsensusConfig {
+    ConsensusConfig {
+        enabled: true,
+        max_count: 4,
+        min_count: 2,
+        timeout_seconds: 5,
+        ..ConsensusConfig::default()
+    }
+}
+
+fn receipt() -> JsonRpcRequest {
+    JsonRpcRequest::new("eth_getTransactionReceipt", Some(json!(["0x12"])), json!(1))
+}
+
+/// A request that upstreams have to answer within one second.
+fn call() -> JsonRpcRequest {
+    JsonRpcRequest::new("eth_call", Some(json!([{}, "latest"])), json!(1))
+}
+
+fn answers(results: &[Value]) -> Vec<Answer> {
+    results.iter().cloned().map(Answer::Result).collect()
+}
+
+#[tokio::test]
+async fn an_upstream_that_hangs_does_not_block_the_consensus() {
+    let good = Answer::Result(json!("0x1"));
+    let setup = Setup::new(&[good.clone(), Answer::Hang, good], config()).await;
+
+    let start = Instant::now();
+    let result = setup.query(call()).await.expect("two upstreams agree");
+    assert!(start.elapsed() < Duration::from_millis(950), "took {:?}", start.elapsed());
+    assert!(result.consensus_achieved);
+    assert_eq!(result.agreement_count, 2);
+    assert!(result.disagreeing_upstreams.is_empty());
+
+    // The query goes on in the background, so the failure is still noticed
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!((setup.error_rate("b") - 1.0).abs() < f64::EPSILON);
+    assert!(setup.error_rate("a").abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn slow_answers_are_awaited_while_they_can_decide() {
+    let good = Answer::Result(json!("0x1"));
+    let setup =
+        Setup::new(&[good, Answer::Result(json!("0x2")), Answer::Slow(700)], config()).await;
+
+    let result = setup.query(call()).await.expect("two upstreams agree");
+    assert!(result.consensus_achieved);
+    assert_eq!(result.disagreeing_upstreams, [Arc::from("b")]);
+}
+
+#[tokio::test]
+async fn it_is_a_timeout_if_nobody_answers() {
+    let config = ConsensusConfig { timeout_seconds: 1, ..config() };
+    let setup = Setup::new(&[Answer::Hang, Answer::Hang], config).await;
+    let block = JsonRpcRequest::new("eth_getBlockByNumber", Some(json!(["0x1", false])), json!(1));
+    assert!(matches!(setup.query(block).await, Err(UpstreamError::Timeout)));
+}
+
+#[tokio::test]
+async fn the_upstream_with_the_highest_block_wins_a_dispute() {
+    for [first, second] in [["a", "b"], ["b", "a"]] {
+        // `a` has the receipt and `b` does not
+        let setup = Setup::new(&answers(&[json!({"status": "0x1"}), Value::Null]), config()).await;
+        setup.scoring.record_block_number(first, 100).await;
+        setup.scoring.record_block_number(second, 90).await;
+
+        for _ in 0..20 {
+            let result = setup.query(receipt()).await.expect("answer of the leader");
+            assert!(!result.consensus_achieved);
+            assert_eq!(result.metadata.response_groups[0].upstreams, [Arc::from(first)]);
+            assert_eq!(result.response.result.is_some_and(|r| r.is_object()), first == "a");
+        }
+    }
+}
+
+#[tokio::test]
+async fn data_wins_a_dispute_between_equal_upstreams() {
+    let setup = Setup::new(&answers(&[Value::Null, json!({"status": "0x1"})]), config()).await;
+    for _ in 0..20 {
+        let result = setup.query(receipt()).await.expect("any answer");
+        assert_eq!(result.response.result, Some(json!({"status": "0x1"})));
+    }
+}
+
+#[tokio::test]
+async fn the_upstream_with_the_highest_score_wins_a_dispute() {
+    let config =
+        ConsensusConfig { dispute_behavior: DisputeBehavior::PreferHighestScore, ..config() };
+    let setup = Setup::new(&answers(&[json!("0x1"), json!("0x2")]), config).await;
+    for name in ["a", "b"] {
+        setup.scoring.record_block_number(name, 100).await;
+    }
+    for _ in 0..50 {
+        setup.scoring.record_error("a");
+        setup.scoring.record_success("b", 5);
+    }
+    let result = setup.query(receipt()).await.expect("answer with the highest score");
+    assert_eq!(result.response.result, Some(json!("0x2")));
+}
+
+#[tokio::test]
+async fn two_equal_groups_are_no_consensus() {
+    let split = answers(&[json!("0x1"), json!("0x2"), json!("0x1"), json!("0x2")]);
+
+    let setup = Setup::new(&split, config()).await;
+    setup.scoring.record_block_number("d", 100).await;
+    let result = setup.query(receipt()).await.expect("answer of the leader");
+    assert!(!result.consensus_achieved);
+    assert_eq!(result.agreement_count, 2);
+    assert_eq!(result.response.result, Some(json!("0x2")));
+
+    let config = ConsensusConfig { dispute_behavior: DisputeBehavior::ReturnError, ..config() };
+    let setup = Setup::new(&split, config).await;
+    assert!(matches!(setup.query(receipt()).await, Err(UpstreamError::ConsensusFailure(_))));
+}
+
+#[tokio::test]
+async fn nobody_is_penalized_without_a_quorum() {
+    let config = ConsensusConfig { dispute_threshold: Some(2), ..config() };
+    let setup = Setup::new(&answers(&[json!("0x1"), json!("0x2")]), config).await;
+    for _ in 0..5 {
+        let result = setup.query(receipt()).await.expect("any answer");
+        // An upstream in sit-out would not be asked
+        assert_eq!(result.total_queried, 2);
+    }
+    assert!(setup.error_rate("a").abs() < f64::EPSILON);
+    assert!(setup.error_rate("b").abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn a_minority_is_penalized() {
+    let answers = answers(&[json!("0x1"), json!("0x1"), json!("0x2")]);
+    let setup = Setup::new(&answers, config()).await;
+    setup.query(receipt()).await.expect("two upstreams agree");
+    assert!(setup.error_rate("c") > 0.0);
+    assert!(setup.error_rate("a").abs() < f64::EPSILON);
+
+    let without_penalty = ConsensusConfig { disagreement_penalty: 0.0, ..config() };
+    let setup = Setup::new(&answers, without_penalty).await;
+    setup.query(receipt()).await.expect("two upstreams agree");
+    assert!(setup.error_rate("c").abs() < f64::EPSILON);
+
+    // Correct upstreams see a new block at different times
+    let latest =
+        JsonRpcRequest::new("eth_getBlockByNumber", Some(json!(["latest", false])), json!(1));
+    let setup = Setup::new(&answers, config()).await;
+    setup.query(latest).await.expect("two upstreams agree");
+    assert!(setup.error_rate("c").abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn clients_get_the_original_error_if_the_request_is_rejected() {
+    const MESSAGE: &str = "query returned more than 10000 results";
+    let logs = JsonRpcRequest::new("eth_getLogs", Some(json!([{}])), json!(1));
+
+    for failure_behavior in [FailureBehavior::AcceptAnyValid, FailureBehavior::ReturnError] {
+        let config = ConsensusConfig { failure_behavior, ..config() };
+        let answers = [
+            Answer::RpcError(200, -32000, "something else"),
+            Answer::RpcError(200, -32005, MESSAGE),
+            Answer::RpcError(200, -32005, MESSAGE),
+        ];
+        let setup = Setup::new(&answers, config).await;
+        match setup.query(logs.clone()).await {
+            Err(UpstreamError::RpcError(-32005, message, _)) => assert_eq!(message, MESSAGE),
+            other => panic!("expected the original error, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn failure_behavior_decides_if_failures_matter() {
+    let answers = [
+        Answer::Result(json!("0x1")),
+        Answer::Result(json!("0x2")),
+        Answer::Status(401),
+        Answer::Status(401),
+    ];
+    let query = |failure_behavior| {
+        let config = ConsensusConfig { failure_behavior, ..config() };
+        let answers = answers.clone();
+        async move {
+            let setup = Setup::new(&answers, config).await;
+            setup.scoring.record_block_number("a", 100).await;
+            setup.scoring.record_block_number("b", 100).await;
+            for _ in 0..50 {
+                setup.scoring.record_error("a");
+                setup.scoring.record_success("b", 5);
+            }
+            setup.query(receipt()).await.map(|result| result.response.result)
+        }
+    };
+
+    assert_eq!(query(FailureBehavior::AcceptAnyValid).await.unwrap(), Some(json!("0x1")));
+    assert_eq!(query(FailureBehavior::UseHighestScore).await.unwrap(), Some(json!("0x2")));
+    assert!(matches!(
+        query(FailureBehavior::ReturnError).await,
+        Err(UpstreamError::ConsensusFailure(_))
+    ));
+}
+
+#[tokio::test]
+async fn failed_upstreams_are_still_no_answer() {
+    let setup = Setup::new(&[Answer::Status(401), Answer::Status(401)], config()).await;
+    assert!(matches!(setup.query(receipt()).await, Err(UpstreamError::NoHealthyUpstreams)));
+    assert!(setup.error_rate("a") > 0.0);
+}
+
+#[tokio::test]
+async fn the_response_names_an_upstream_that_gave_it() {
+    let manager = UpstreamManagerBuilder::new()
+        .chain_state(Arc::new(ChainState::new()))
+        .concurrency_limit(100)
+        .consensus_config(config())
+        .build()
+        .unwrap();
+    for (result, name) in [json!("0x1"), json!("0x2"), json!("0x2")].into_iter().zip('a'..) {
+        let provider = Provider::start(Answer::Result(result)).await;
+        manager.add_upstream(provider.config(&name.to_string()));
+    }
+    let response = manager.send_request_auto(&receipt()).await.expect("two upstreams agree");
+    assert_eq!(response.result, Some(json!("0x2")));
+    assert_eq!(response.serving_upstream.as_deref(), Some("b"));
+}

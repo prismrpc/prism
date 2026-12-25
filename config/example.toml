@@ -80,6 +80,42 @@ max_reorg_depth = 256
 [health_check]
 interval_seconds = 60
 
+# Asks several providers for the same data and compares their answers. Every request for these
+# methods that the cache cannot answer goes to max_count providers.
+[consensus]
+enabled = false
+max_count = 3   # Providers to ask
+min_count = 2   # How many have to agree
+timeout_seconds = 10
+# Without agreement: PreferBlockHeadLeader, PreferHighestScore, AcceptAnyValid or ReturnError
+dispute_behavior = "PreferBlockHeadLeader"
+methods = [
+    "eth_getBlockByNumber",
+    "eth_getBlockByHash",
+    "eth_getTransactionByHash",
+    "eth_getTransactionReceipt",
+    "eth_getLogs",
+]
+# dispute_threshold = 10        # Exclude a provider that disagrees this often within the window
+# dispute_window_seconds = 300
+# sit_out_penalty_seconds = 60
+
+# Selects providers by latency, errors, rate limits and how far they are behind the chain tip,
+# instead of only by response time. `weight` of a provider applies in both cases.
+[scoring]
+enabled = false
+min_samples = 10
+max_block_lag = 5
+top_n = 3
+
+# Asks a second provider if the first one takes longer than usual. Not used if scoring is enabled.
+[hedging]
+enabled = false
+latency_quantile = 0.95
+min_delay_ms = 50
+max_delay_ms = 2000
+max_parallel = 2
+
 
 # API keys. Prism creates the database on the first start with this enabled. Add a key with
 # `prism-cli auth create --name <name>`, every request needs one then.

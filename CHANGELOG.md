@@ -52,6 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `fetch-endpoints` of the CLI writes `[[upstreams.providers]]` sections to `config/upstreams.toml`. It only sets a `wss_url` that Chainlist contains, and `--wss-only` selects endpoints that have one
 * `config test-upstreams` of the CLI exits with an error code if a provider does not work
 * In the library, `LoadBalancer::get_next_healthy_weighted`, `UpstreamSource` and `DynamicUpstreamRegistry::initialize_config_upstreams`, `is_config_upstream` and `get_source` no longer exist
+* `[consensus]`, `[scoring]` and `[hedging]` in the configuration apply. They used to have no effect. **If your configuration enables one of them, Prism now uses it**: consensus and hedging send more requests to your providers. All three are off by default
+* Prism does not start with invalid values in an enabled `[consensus]`, `[scoring]` or `[hedging]` section, for example a `min_count` above `max_count` or a method that Prism does not support
+* In the library, `quorum::find_consensus` needs a function that ranks the upstreams, and scores use the block lag from the time when an upstream reported its newest block
 
 ### Added
 * `enabled` in the list of upstreams in the admin API, which also contains disabled ones
@@ -62,6 +65,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The admin API can set the limits of a new API key and returns the limits of existing ones
 
 ### Fixed
+* Consensus: a provider that does not answer no longer turns the agreement of the others into a timeout, and delays it by at most half a second
+* Consensus: `PreferBlockHeadLeader` and `PreferHighestScore` select the answer of that provider. The answer used to be random if providers disagreed, also for two against two, which counted as consensus
+* Consensus: providers are only penalized if they disagree with a quorum, not after a dispute that nobody won and not for the latest block. `disagreement_penalty = 0` turns the penalty off
+* Consensus: `prefer_non_empty` no longer overrules a quorum of empty answers, and `failure_behavior` works as documented
+* Consensus: if all providers reject a request, the client gets their error instead of "No healthy upstreams available"
+* Scoring: providers no longer get the score 0 on fast chains only because their last health check was a few blocks ago
+* Latencies below one millisecond count for scores and percentiles
+* `misbehavior_max_log_file_size_bytes` had no effect
 * `PRISM_ADMIN__ADMIN_TOKEN` and other documented variables with a single underscore after `PRISM` had no effect. Only `PRISM__ADMIN__ADMIN_TOKEN` did
 * Used requests, the time of last use and usage statistics of API keys are recorded
 * Revoking or changing an API key with the admin API applies immediately

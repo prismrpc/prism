@@ -108,7 +108,8 @@ fn init_core_services(
 
     let mut upstream_manager = prism_core::upstream::UpstreamManagerBuilder::new()
         .chain_state(chain_state.clone())
-        .concurrency_limit(config.server.max_concurrent_requests);
+        .concurrency_limit(config.server.max_concurrent_requests)
+        .routing_config(config);
     let dynamic_upstreams_file = config.admin.dynamic_upstreams_file.as_str();
     if !dynamic_upstreams_file.is_empty() {
         upstream_manager = upstream_manager.dynamic_storage_path(dynamic_upstreams_file.into());
@@ -624,6 +625,29 @@ mod tests {
 
         // Should return OK (200) for empty batch, not NOT_FOUND (404)
         assert_ne!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_routing_settings_are_applied() {
+        let mut config = create_test_config_no_auth();
+        config.admin.dynamic_upstreams_file = String::new();
+        config.hedging.enabled = true;
+        config.hedging.max_parallel = 3;
+        config.scoring.enabled = true;
+        config.scoring.top_n = 7;
+        config.consensus.enabled = true;
+        config.consensus.max_count = 5;
+
+        let (shutdown_tx, _) = broadcast::channel(1);
+        let services = init_core_services(&config, &shutdown_tx).expect("services");
+        let manager = services.upstream_manager;
+
+        let hedging = manager.get_hedge_config();
+        assert_eq!((hedging.enabled, hedging.max_parallel), (true, 3));
+        let scoring = manager.get_scoring_config();
+        assert_eq!((scoring.enabled, scoring.top_n), (true, 7));
+        let consensus = manager.get_consensus_config().await;
+        assert_eq!((consensus.enabled, consensus.max_count), (true, 5));
     }
 
     #[tokio::test]

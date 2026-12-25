@@ -91,6 +91,28 @@ impl Default for HedgeConfig {
     }
 }
 
+impl HedgeConfig {
+    /// Checks the values. Without hedging they do not matter.
+    ///
+    /// # Errors
+    /// Returns a message that names the invalid setting.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(0.0..=1.0).contains(&self.latency_quantile) {
+            return Err("hedging.latency_quantile must be between 0 and 1".to_string());
+        }
+        if self.min_delay_ms > self.max_delay_ms {
+            return Err("hedging.min_delay_ms must not exceed hedging.max_delay_ms".to_string());
+        }
+        if self.max_parallel == 0 {
+            return Err("hedging.max_parallel must be greater than 0".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Executes hedged requests with latency-based triggering.
 ///
 /// Sends primary request, waits for hedge delay based on latency percentiles,
@@ -135,8 +157,6 @@ impl HedgeExecutor {
     }
 
     fn record(trackers: &Trackers, upstream_name: &str, latency_ms: u64) {
-        // The tracker takes 0 for an empty slot
-        let latency_ms = latency_ms.max(1);
         if let Some(tracker) = trackers.get(upstream_name) {
             tracker.record(latency_ms);
         } else {

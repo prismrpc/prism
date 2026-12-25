@@ -29,7 +29,7 @@ use std::{
 
 /// How a [`Provider`] answers.
 #[derive(Clone)]
-enum Answer {
+pub(crate) enum Answer {
     /// A successful JSON-RPC response.
     Result(Value),
     /// A JSON-RPC error with this HTTP status.
@@ -45,13 +45,13 @@ enum Answer {
 }
 
 /// A provider that always answers in the same way, and counts the requests it gets.
-struct Provider {
+pub(crate) struct Provider {
     url: String,
     requests: Arc<AtomicUsize>,
 }
 
 impl Provider {
-    async fn start(answer: Answer) -> Self {
+    pub(crate) async fn start(answer: Answer) -> Self {
         let requests = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&requests);
         let app = Router::new().route(
@@ -97,7 +97,7 @@ impl Provider {
         self.requests.load(Ordering::SeqCst)
     }
 
-    fn config(&self, name: &str) -> UpstreamConfig {
+    pub(crate) fn config(&self, name: &str) -> UpstreamConfig {
         UpstreamConfig {
             url: self.url.clone(),
             name: Arc::from(name),
