@@ -2,13 +2,13 @@
 # Prism RPC Aggregator - Production Docker Compose
 # =============================================================================
 #
-# Usage:
-#   docker compose -f docker-compose.prod.yml up -d
-#   docker compose -f docker-compose.prod.yml logs -f prism
-#   docker compose -f docker-compose.prod.yml down
+# Usage, from the repository root:
+#   docker compose -f docker/docker-compose.prod.yml up -d
+#   docker compose -f docker/docker-compose.prod.yml logs -f prism
+#   docker compose -f docker/docker-compose.prod.yml down
 #
 # With monitoring:
-#   docker compose -f docker-compose.prod.yml --profile monitoring up -d
+#   docker compose -f docker/docker-compose.prod.yml --profile monitoring up -d
 #
 
 services:
@@ -16,9 +16,9 @@ services:
   # Prism RPC Aggregator Server
   # ---------------------------------------------------------------------------
   prism:
-    image: ghcr.io/prismrpc/prism:0.1.0
+    image: ghcr.io/prismrpc/prism:${PRISM_VERSION:-0.1.0-alpha.4}
     build:
-      context: .
+      context: ..
       dockerfile: Dockerfile
     container_name: prism-rpc
     restart: unless-stopped
@@ -31,7 +31,7 @@ services:
     # Volume mounts
     volumes:
       # Configuration (read-only)
-      - ./config/config.toml:/app/config/config.toml:ro
+      - ../config/config.toml:/app/config/config.toml:ro
       # Database (persistent)
       - prism-db:/app/db
       # Logs (optional)
@@ -88,7 +88,7 @@ services:
     ports:
       - "9091:9090"
     volumes:
-      - ./deploy/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../deploy/prometheus/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
     command:
       - '--config.file=/etc/prometheus/prometheus.yml'
@@ -114,12 +114,13 @@ services:
       - "3001:3000"
     volumes:
       - grafana-data:/var/lib/grafana
-      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ../deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
       - GF_USERS_ALLOW_SIGN_UP=false
+      - PROMETHEUS_URL=http://prometheus:9090
       - GF_SERVER_ROOT_URL=${GRAFANA_ROOT_URL:-http://localhost:3001}
     networks:
       - prism-network

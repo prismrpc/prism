@@ -32,6 +32,7 @@ services:
       - GF_SECURITY_ADMIN_USER=admin
       - GF_SECURITY_ADMIN_PASSWORD=admin
       - GF_USERS_ALLOW_SIGN_UP=false
+      - PROMETHEUS_URL=http://localhost:9090
       - GF_INSTALL_PLUGINS=grafana-piechart-panel,grafana-worldmap-panel
     restart: unless-stopped
     network_mode: host

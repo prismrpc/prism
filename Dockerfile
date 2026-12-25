@@ -18,6 +18,8 @@ WORKDIR /build
 # Copy workspace manifests first for better layer caching
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ ./crates/
+# Compiled into the binaries, which create the API key database with it
+COPY db/init.sql ./db/init.sql
 
 # Fetch dependencies (cached unless Cargo.toml changes)
 RUN cargo fetch
