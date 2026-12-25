@@ -42,6 +42,7 @@ use crate::{
     cache::CacheManagerConfig,
     types::UpstreamConfig,
     upstream::{ConsensusConfig, HedgeConfig, ScoringConfig},
+    utils::MASKED,
 };
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
@@ -611,15 +612,15 @@ impl AppConfig {
             }
             if !provider.https_url.starts_with("http") {
                 return Err(format!(
-                    "Invalid HTTPS URL for upstream {}: {}",
-                    provider.name, provider.https_url
+                    "Invalid HTTPS URL for upstream {}: must start with http:// or https://",
+                    provider.name
                 ));
             }
             if let Some(ref ws_url) = provider.wss_url {
                 if !ws_url.starts_with("ws") {
                     return Err(format!(
-                        "Invalid WebSocket URL for upstream {}: {}",
-                        provider.name, ws_url
+                        "Invalid WebSocket URL for upstream {}: must start with ws:// or wss://",
+                        provider.name
                     ));
                 }
             }
@@ -662,6 +663,12 @@ impl AppConfig {
         if let Some(ref token) = self.admin.admin_token {
             if token.trim().is_empty() {
                 return Err("Admin token cannot be empty".to_string());
+            }
+            if token == MASKED {
+                return Err(
+                    "Admin token is masked, as in a configuration export. Set the real token"
+                        .to_string(),
+                );
             }
             if token.len() < 16 {
                 warn!(
@@ -785,6 +792,9 @@ mod tests {
             .unwrap(),
         );
         assert_eq!(config.validate(), Ok(()));
+
+        config.admin.admin_token = Some(MASKED.to_string());
+        assert!(config.validate().is_err(), "token of a masked export");
 
         config.admin.admin_token = Some(" ".to_string());
         assert!(config.validate().is_err());

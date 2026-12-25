@@ -19,58 +19,8 @@ use prism_core::{
         ServerConfig, UpstreamProvider, UpstreamsConfig,
     },
     upstream::{ConsensusConfig, HedgeConfig, ScoringConfig},
+    utils::{mask_url, MASKED},
 };
-
-/// Masks sensitive parts of URLs (API keys, etc.).
-///
-/// This is a copy of the function from upstreams.rs since it's not public.
-fn mask_url(url: &str) -> String {
-    let Ok(mut parsed) = url::Url::parse(url) else {
-        // Parse failed - return masked placeholder for safety
-        return "[invalid-url]".to_string();
-    };
-
-    // Mask password if present
-    if parsed.password().is_some() {
-        let _ = parsed.set_password(Some("***"));
-    }
-
-    // Mask sensitive query parameters
-    let sensitive_keys = ["key", "apikey", "api_key", "token", "secret", "password", "auth"];
-    let query_pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(key, value)| {
-            let key_lower = key.to_lowercase();
-            if sensitive_keys.iter().any(|s| key_lower.contains(s)) {
-                (key.to_string(), "***".to_string())
-            } else {
-                (key.to_string(), value.to_string())
-            }
-        })
-        .collect();
-
-    if !query_pairs.is_empty() {
-        let new_query: String = query_pairs
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        parsed.set_query(Some(&new_query));
-    }
-
-    // Mask long path segments (likely API keys)
-    let path = parsed.path().to_string();
-    let parts: Vec<&str> = path.split('/').collect();
-    if let Some(last) = parts.last() {
-        if last.len() > 20 && last.len() >= 8 {
-            let masked = format!("{}...{}", &last[..4], &last[last.len() - 4..]);
-            let new_path = format!("{}/{masked}", parts[..parts.len() - 1].join("/"));
-            parsed.set_path(&new_path);
-        }
-    }
-
-    parsed.to_string()
-}
 
 /// Query parameters for config export.
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -80,7 +30,7 @@ pub struct ConfigExportQuery {
     #[serde(default = "default_format")]
     pub format: String,
 
-    /// Include unmasked secrets (API keys in URLs). Defaults to false.
+    /// Include unmasked secrets (credentials in URLs and the admin token). Defaults to false.
     #[serde(default)]
     pub include_secrets: bool,
 
@@ -143,7 +93,7 @@ impl ConfigExport {
     ///
     /// * `app_config` - Reference to the application configuration
     /// * `dynamic_upstreams` - List of dynamically-added upstreams
-    /// * `include_secrets` - Whether to include unmasked URLs
+    /// * `include_secrets` - Whether to include credentials in URLs and the admin token
     /// * `dynamic_only` - Whether to export only dynamic upstreams
     fn from_app_config(
         app_config: &prism_core::config::AppConfig,
@@ -178,8 +128,10 @@ impl ConfigExport {
             });
         }
 
-        // Mask URLs if secrets should not be included
+        let mut admin = app_config.admin.clone();
         if !include_secrets {
+            admin.admin_token = admin.admin_token.map(|_| MASKED.to_string());
+            admin.prometheus_url = admin.prometheus_url.as_deref().map(mask_url);
             for provider in &mut providers {
                 provider.https_url = mask_url(&provider.https_url);
                 if let Some(ref ws_url) = provider.wss_url {
@@ -197,7 +149,7 @@ impl ConfigExport {
             auth: app_config.auth.clone(),
             metrics: app_config.metrics.clone(),
             logging: app_config.logging.clone(),
-            admin: app_config.admin.clone(),
+            admin,
             hedging: app_config.hedging.clone(),
             scoring: app_config.scoring.clone(),
             consensus: app_config.consensus.clone(),
@@ -469,4 +421,36 @@ pub async fn persist_config(
             backup_created,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prism_core::config::AppConfig;
+
+    #[test]
+    fn test_export_contains_secrets_only_on_request() {
+        let mut config = AppConfig::default();
+        config.upstreams.providers[0].https_url = "https://a.io/provider-key-123456789/".into();
+        config.upstreams.providers[0].wss_url = Some("wss://ws-user-key@a.io/".into());
+        config.admin.admin_token = Some("secret-admin-token".into());
+        config.admin.prometheus_url = Some("http://me:prom-password@localhost:9090".into());
+        let secrets =
+            ["provider-key-123456789", "ws-user-key", "secret-admin-token", "prom-password"];
+
+        let export = |include_secrets| {
+            let export = ConfigExport::from_app_config(&config, Vec::new(), include_secrets, false);
+            [
+                toml::to_string_pretty(&export).expect("TOML"),
+                serde_json::to_string_pretty(&export).expect("JSON"),
+            ]
+        };
+        for secret in secrets {
+            assert!(
+                export(false).iter().all(|text| !text.contains(secret)),
+                "{secret} is exported"
+            );
+            assert!(export(true).iter().all(|text| text.contains(secret)), "{secret} is missing");
+        }
+    }
 }

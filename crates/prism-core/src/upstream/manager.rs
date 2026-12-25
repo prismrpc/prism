@@ -6,7 +6,10 @@ use super::{
     scoring::{ScoringConfig, ScoringEngine, UpstreamScore},
     HedgeConfig, HedgeExecutor, LoadBalancer, UpstreamEndpoint, UpstreamError,
 };
-use crate::types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig};
+use crate::{
+    types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
+    utils::mask_url,
+};
 use std::sync::Arc;
 use tokio::sync::RwLock;
 use tracing::info;
@@ -141,7 +144,7 @@ impl UpstreamManager {
 
     /// Adds a new upstream endpoint to the load balancer.
     pub fn add_upstream(&self, config: UpstreamConfig) {
-        info!(name = %config.name, url = %config.url, "adding upstream endpoint");
+        info!(name = %config.name, url = %mask_url(&config.url), "adding upstream endpoint");
         self.load_balancer.add_upstream(config, self.http_client.clone());
     }
 
@@ -162,7 +165,7 @@ impl UpstreamManager {
     /// This preserves the upstream's position in the list and performs an atomic swap.
     /// Returns true if the upstream was found and updated, false otherwise.
     pub fn update_upstream(&self, name: &str, config: UpstreamConfig) -> bool {
-        info!(name = %name, url = %config.url, weight = config.weight, "updating upstream endpoint");
+        info!(name = %name, url = %mask_url(&config.url), weight = config.weight, "updating upstream endpoint");
         self.load_balancer.update_upstream(name, config, self.http_client.clone())
     }
 
