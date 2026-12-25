@@ -22,6 +22,7 @@ pub enum TransactionCacheError {
 /// Controls LRU capacity for both transaction and receipt caches independently,
 /// plus safety depth for determining when cached data is unlikely to change due to reorgs.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TransactionCacheConfig {
     /// Maximum number of transactions to cache (default: 50,000)
     pub max_transactions: usize,

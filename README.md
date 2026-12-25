@@ -177,7 +177,11 @@ cargo make cli-config-show
 cargo make cli-test-upstreams
 ```
 
-When authentication is enabled you can manage API keys through the CLI.
+When authentication is enabled you can manage API keys through the CLI. Create the key database once before you start:
+
+```bash
+sqlite3 db/auth.db < db/init.sql
+```
 
 ### Create a new key
 

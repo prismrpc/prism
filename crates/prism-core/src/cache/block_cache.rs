@@ -23,6 +23,7 @@ pub enum BlockCacheError {
 
 /// Configuration for block cache sizing and behavior.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct BlockCacheConfig {
     /// Number of recent blocks kept in the hot window ring buffer
     pub hot_window_size: usize,

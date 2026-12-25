@@ -554,51 +554,13 @@ mod tests {
     use super::*;
     use chrono::Duration;
 
-    /// SQL schema for test databases including the `blind_index` column.
-    /// The production init.sql is missing this column, so we define it here.
-    const TEST_SCHEMA: &str = r"
-        CREATE TABLE api_keys (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            key_hash TEXT NOT NULL UNIQUE,
-            blind_index TEXT NOT NULL UNIQUE,
-            name TEXT NOT NULL UNIQUE,
-            description TEXT,
-            rate_limit_max_tokens INTEGER NOT NULL DEFAULT 100,
-            rate_limit_refill_rate INTEGER NOT NULL DEFAULT 10,
-            daily_request_limit INTEGER,
-            daily_requests_used INTEGER NOT NULL DEFAULT 0,
-            quota_reset_at TIMESTAMP NOT NULL,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            last_used_at TIMESTAMP,
-            is_active BOOLEAN NOT NULL DEFAULT 1,
-            expires_at TIMESTAMP,
-            scope TEXT NOT NULL DEFAULT 'rpc'
-        );
+    /// The schema that operators create their database with.
+    const SCHEMA: &str = include_str!("../../../../db/init.sql");
 
-        CREATE TABLE api_key_methods (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            api_key_id INTEGER NOT NULL,
-            method_name TEXT NOT NULL,
-            max_requests_per_day INTEGER,
-            requests_today INTEGER NOT NULL DEFAULT 0,
-            FOREIGN KEY (api_key_id) REFERENCES api_keys(id) ON DELETE CASCADE,
-            UNIQUE(api_key_id, method_name)
-        );
-
-        CREATE INDEX idx_api_keys_blind_index ON api_keys(blind_index);
-        CREATE INDEX idx_api_keys_hash ON api_keys(key_hash);
-        CREATE INDEX idx_api_keys_active ON api_keys(is_active);
-        CREATE INDEX idx_api_key_methods_lookup ON api_key_methods(api_key_id, method_name);
-    ";
-
-    /// Creates an in-memory `SQLite` repository with the test schema.
+    /// Creates an in-memory `SQLite` repository with the production schema.
     async fn create_test_repo() -> SqliteRepository {
         let repo = SqliteRepository::new(":memory:").await.expect("Should create repo");
-        sqlx::raw_sql(TEST_SCHEMA)
-            .execute(&repo.pool)
-            .await
-            .expect("Should create schema");
+        sqlx::raw_sql(SCHEMA).execute(&repo.pool).await.expect("Should create schema");
         repo
     }
 

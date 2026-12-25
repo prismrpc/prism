@@ -44,6 +44,7 @@ pub enum CacheManagerError {
 ///
 /// Set either to 0 to disable that trigger. Both are enabled by default for robust cleanup.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct CacheManagerConfig {
     /// Configuration for log cache (chunk size, bitmap limits, safety depth)
     pub log_cache: LogCacheConfig,
