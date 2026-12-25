@@ -1,9 +1,9 @@
 //! Smart adaptive routing strategy that combines all routing approaches.
 
-use super::{extract_block_number, RoutingContext};
+use super::{asks_for_head, extract_block_number, RoutingContext};
 use crate::{
     types::{JsonRpcRequest, JsonRpcResponse},
-    upstream::{consensus::ConsensusEngine, endpoint::UpstreamEndpoint, errors::UpstreamError},
+    upstream::{endpoint::UpstreamEndpoint, errors::UpstreamError},
 };
 use std::{
     sync::Arc,
@@ -51,41 +51,20 @@ impl SmartRouter {
             .execute_consensus(Arc::new(request.clone()), capable_upstreams, &ctx.scoring_engine)
             .await?;
 
-        let latency_ms = result.metadata.duration_ms;
-        let mut consensus_upstream: Option<Arc<str>> = None;
-
-        // Record success for all upstreams in the winning consensus group
-        for group in &result.metadata.response_groups {
-            if result.consensus_achieved &&
-                group.upstreams.len() == result.agreement_count &&
-                ConsensusEngine::responses_match(&group.response, &result.response)
-            {
-                for upstream_name in &group.upstreams {
-                    ctx.scoring_engine.record_success(upstream_name, latency_ms);
-                    // Store first upstream name from consensus group for metrics
-                    if consensus_upstream.is_none() {
-                        consensus_upstream = Some(Arc::from(upstream_name.as_ref()));
-                    }
-                }
-                break;
-            }
-        }
-
-        // Extract block number if available and record for agreeing upstreams
-        if let Some(block_number) = extract_block_number(request, &result.response) {
-            for group in &result.metadata.response_groups {
-                if ConsensusEngine::responses_match(&group.response, &result.response) {
-                    for upstream_name in &group.upstreams {
-                        ctx.scoring_engine.record_block_number(upstream_name, block_number).await;
-                    }
-                    break;
-                }
-            }
-        }
-
+        // The group of the selected response comes first
+        let upstreams = result
+            .metadata
+            .response_groups
+            .into_iter()
+            .next()
+            .map_or(vec![], |g| g.upstreams);
         let mut response = result.response;
-        // Set serving upstream to the first upstream in the consensus group
-        response.serving_upstream = consensus_upstream;
+
+        for upstream_name in &upstreams {
+            Self::record_block(upstream_name, request, &response, ctx).await;
+        }
+
+        response.serving_upstream = upstreams.into_iter().next();
         Ok(response)
     }
 
@@ -187,8 +166,6 @@ impl SmartRouter {
     }
 
     /// Records the outcome of a request for the score of the upstream.
-    ///
-    /// Errors that are not the upstream's fault do not affect its score.
     async fn record_outcome(
         upstream_name: &str,
         request: &JsonRpcRequest,
@@ -196,20 +173,22 @@ impl SmartRouter {
         result: &Result<JsonRpcResponse, UpstreamError>,
         ctx: &RoutingContext,
     ) {
-        match result {
-            Ok(response) => {
-                let latency_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
-                ctx.scoring_engine.record_success(upstream_name, latency_ms);
+        ctx.scoring_engine.record_result(upstream_name, latency, result);
+        if let Ok(response) = result {
+            Self::record_block(upstream_name, request, response, ctx).await;
+        }
+    }
 
-                if let Some(block_number) = extract_block_number(request, response) {
-                    ctx.scoring_engine.record_block_number(upstream_name, block_number).await;
-                }
-            }
-            Err(e) if e.is_rate_limit() => ctx.scoring_engine.record_throttle(upstream_name),
-            Err(e) if e.should_penalize_upstream() => {
-                ctx.scoring_engine.record_error(upstream_name);
-            }
-            Err(_) => {}
+    /// Records the block number in a response, if there is one, for the upstream and as chain tip.
+    async fn record_block(
+        upstream_name: &str,
+        request: &JsonRpcRequest,
+        response: &JsonRpcResponse,
+        ctx: &RoutingContext,
+    ) {
+        if let Some(block) = extract_block_number(request, response) {
+            let _ = ctx.chain_state.update_tip_simple(block).await;
+            ctx.scoring_engine.observe_block(upstream_name, block, asks_for_head(request));
         }
     }
 

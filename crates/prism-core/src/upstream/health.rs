@@ -153,7 +153,7 @@ impl HealthChecker {
 
                 upstream.record_websocket_success().await;
 
-                if response_time_ms > 0 {
+                if let Some(response_time_ms) = health.response_time_ms {
                     let hedge_executor = upstream_manager.get_hedge_executor();
                     hedge_executor.record_latency(&upstream_name, response_time_ms);
 

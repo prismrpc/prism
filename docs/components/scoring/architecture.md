@@ -94,7 +94,7 @@ This document provides a deep technical dive into the multi-factor scoring archi
    │  ├─ p90, p99 from latency_tracker.percentile()
    │  ├─ error_rate = error_count / total_requests
    │  ├─ throttle_rate = throttle_count / total_requests
-   │  ├─ block_lag = chain_tip - last_block_seen
+   │  ├─ block_lag = blocks behind the chain tip when the upstream last reported its newest block
    │  └─ total_requests
    │
    ▼
@@ -467,29 +467,22 @@ record_success(upstream_name, latency_ms)
 
 ### record_block_number()
 
-**Location**: Lines 405-424 in scoring.rs
+**Location**: `scoring.rs`
 
 ```
 record_block_number(upstream_name, block)
 │
-├─ Update global chain_tip (atomic)
-│  ├─ current_tip = self.chain_tip.load()
-│  └─ if block > current_tip:
-│     └─ self.chain_tip.store(block)
-│
-├─ Acquire config read lock
-├─ Acquire metrics write lock
+├─ Update the shared chain tip, if the block is newer
 │
 ├─ Get or create UpstreamMetrics
 │
 ├─ metrics.record_block_number(block)
-│  ├─ current = last_block_seen.load()
-│  └─ if block > current:
-│     ├─ last_block_seen.store(block)
-│     └─ last_block_time = Some(now)
+│  └─ last_block_seen and its time, if the block is newer
 │
-└─ Release locks
+└─ metrics.record_block_lag(chain_tip - block)
 ```
+
+The lag is measured at this moment and not when the score is calculated. The chain tip also moves on because of other upstreams and WebSocket subscriptions, which says nothing about this upstream. `observe_block()` is used for responses that do not contain the newest block of the upstream. They can only lower the lag.
 
 **Lock-Free Chain Tip**:
 - Multiple threads can update concurrently

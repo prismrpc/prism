@@ -67,6 +67,9 @@ mod scoring_tests;
 mod consensus_tests;
 
 #[cfg(test)]
+mod consensus_dispute_tests;
+
+#[cfg(test)]
 mod failsafe_integration_tests;
 
 #[cfg(test)]

@@ -9,34 +9,31 @@
 //! - [`find_consensus`]: Main consensus determination algorithm
 //! - [`group_responses`]: Groups responses by hash value
 //! - [`apply_preferences`]: Applies preference-based sorting to groups
-//!
-//! # Performance Characteristics
-//!
-//! These functions are on the hot path for every consensus query. Key optimizations:
-//! - `group_responses`: O(n) hashing, O(1) `HashMap` lookups
-//! - `apply_preferences`: In-place O(n log n) sort
-//! - `estimate_json_size`: ~10x faster than serialization
 
 use super::{
     config::{ConsensusConfig, DisputeBehavior},
     types::{ConsensusMetadata, ConsensusResult, ResponseGroup, ResponseType, SelectionMethod},
 };
 use crate::{types::JsonRpcResponse, upstream::errors::UpstreamError};
-use std::{collections::HashMap, sync::Arc};
+use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 /// Finds consensus among successful responses.
 ///
-/// Groups responses by hash, applies preference-based sorting, and determines
-/// whether consensus is achieved based on configuration thresholds.
+/// Groups identical responses. The preferred group that at least `min_count` upstreams returned
+/// wins, unless another group is just as good: then nothing shows which of the two is right.
+/// Without a winner, `dispute_behavior` decides.
 ///
 /// # Arguments
-/// * `responses` - Pairs of upstream names and their responses
+/// * `responses` - Pairs of upstream names and their responses. If everything else is equal, the
+///   first ones win.
 /// * `config` - Consensus configuration (thresholds, preferences, etc.)
 /// * `method` - RPC method name for looking up per-method `ignore_fields`
+/// * `rank` - How much an upstream is trusted in a dispute, with higher values winning. For
+///   `PreferBlockHeadLeader` this is its block height, for `PreferHighestScore` its score.
 ///
 /// # Returns
-/// A `ConsensusResult` indicating whether consensus was achieved and the
-/// winning response, or an error if consensus cannot be determined.
+/// The selected response, and whether consensus was achieved. The group of the selected response
+/// is the first one in the metadata.
 ///
 /// # Errors
 /// Returns `UpstreamError::NoHealthyUpstreams` if responses is empty,
@@ -46,102 +43,145 @@ pub fn find_consensus(
     responses: Vec<(Arc<str>, JsonRpcResponse)>,
     config: &ConsensusConfig,
     method: &str,
+    rank: impl Fn(&str) -> f64,
 ) -> Result<ConsensusResult, UpstreamError> {
-    if responses.is_empty() {
-        return Err(UpstreamError::NoHealthyUpstreams);
-    }
+    let mut groups = group_responses(responses, ignored_fields(config, method));
+    apply_preferences(&mut groups, config);
 
-    // Look up ignore_fields for this method
-    let ignore_paths = config.ignore_fields.get(method).map(Vec::as_slice);
-    let groups = group_responses(responses, ignore_paths);
-    let mut sorted_groups = groups;
-
-    // Apply preference-based sorting (NonEmpty preference, larger responses, then count)
-    apply_preferences(&mut sorted_groups, config);
-
-    let total_queried = sorted_groups.iter().map(|g| g.count).sum();
-
-    // Extract values from best_group before moving sorted_groups
-    // Use .first() to safely handle edge case where grouping returns empty
-    let Some(best_group) = sorted_groups.first() else {
+    let Some(first) = groups.first() else {
         return Err(UpstreamError::NoHealthyUpstreams);
     };
-    let best_response = best_group.response.clone();
-    let best_count = best_group.count;
-    let best_response_type = best_group.response_type;
+    let first_count = first.count;
+    let first_type = first.response_type;
 
-    // Determine if consensus is achieved based on config
-    // With prefer_non_empty_always: NonEmpty wins regardless of count
-    // Without: best group must meet min_count threshold
-    let has_consensus = if config.prefer_non_empty && config.prefer_non_empty_always {
-        // NonEmpty always wins if available (aggressive mode)
-        best_response_type == ResponseType::NonEmpty || best_count >= config.min_count
-    } else {
-        // Standard mode: must meet threshold
-        best_count >= config.min_count
-    };
-
-    if has_consensus {
-        let disagreeing: Vec<Arc<str>> = sorted_groups
-            .iter()
-            .skip(1)
-            .flat_map(|g| g.upstreams.iter().map(Arc::clone))
-            .collect();
-
-        // Determine selection method based on how consensus was achieved
-        let selection_method = if config.prefer_non_empty &&
-            best_response_type == ResponseType::NonEmpty &&
-            best_count < config.min_count
-        {
-            SelectionMethod::PreferNonEmpty
-        } else {
+    let (winner, selection_method) = if let Some(winner) = find_winner(&groups, config) {
+        let selection_method = if groups[winner].count >= config.min_count {
             SelectionMethod::Consensus
+        } else {
+            SelectionMethod::PreferNonEmpty
+        };
+        (winner, selection_method)
+    } else {
+        let selection_method = match config.dispute_behavior {
+            DisputeBehavior::ReturnError => {
+                return Err(UpstreamError::ConsensusFailure(format!(
+                    "Consensus not reached: best group has {first_count} responses, {} required, \
+                     {} different responses",
+                    config.min_count,
+                    groups.len()
+                )))
+            }
+            DisputeBehavior::AcceptAnyValid => SelectionMethod::FirstValid,
+            DisputeBehavior::PreferBlockHeadLeader => SelectionMethod::BlockHeadLeader,
+            DisputeBehavior::PreferHighestScore => SelectionMethod::HighestScore,
         };
 
-        Ok(ConsensusResult {
-            response: best_response,
-            agreement_count: best_count,
-            total_queried,
-            consensus_achieved: true,
-            disagreeing_upstreams: disagreeing,
-            metadata: ConsensusMetadata {
-                selection_method,
-                response_groups: sorted_groups,
-                duration_ms: 0,
-            },
-            response_type: best_response_type,
-        })
-    } else {
-        match config.dispute_behavior {
-            DisputeBehavior::ReturnError => Err(UpstreamError::ConsensusFailure(format!(
-                "Consensus not reached: best group has {} responses, {} required",
-                best_count, config.min_count
-            ))),
-            // All other behaviors return the best group as the result
-            DisputeBehavior::AcceptAnyValid |
-            DisputeBehavior::PreferBlockHeadLeader |
-            DisputeBehavior::PreferHighestScore => {
-                let disagreeing = sorted_groups
-                    .iter()
-                    .skip(1)
-                    .flat_map(|g| g.upstreams.iter().map(Arc::clone))
-                    .collect();
-
-                Ok(ConsensusResult {
-                    response: best_response,
-                    agreement_count: best_count,
-                    total_queried,
-                    consensus_achieved: false,
-                    disagreeing_upstreams: disagreeing,
-                    metadata: ConsensusMetadata {
-                        selection_method: SelectionMethod::FirstValid,
-                        response_groups: sorted_groups,
-                        duration_ms: 0,
-                    },
-                    response_type: best_response_type,
-                })
+        let mut winner = 0;
+        if !matches!(config.dispute_behavior, DisputeBehavior::AcceptAnyValid) {
+            let mut best_rank = f64::NEG_INFINITY;
+            for (index, group) in groups.iter().enumerate() {
+                if config.prefer_non_empty && group.response_type != first_type {
+                    continue;
+                }
+                let group_rank =
+                    group.upstreams.iter().map(|name| rank(name)).fold(f64::NEG_INFINITY, f64::max);
+                if group_rank > best_rank {
+                    best_rank = group_rank;
+                    winner = index;
+                }
             }
         }
+        (winner, selection_method)
+    };
+
+    // The other groups stay in the order of preference
+    groups[..=winner].rotate_right(1);
+
+    let selected = &groups[0];
+    Ok(ConsensusResult {
+        response: selected.response.clone(),
+        agreement_count: selected.count,
+        total_queried: groups.iter().map(|group| group.count).sum(),
+        consensus_achieved: matches!(
+            selection_method,
+            SelectionMethod::Consensus | SelectionMethod::PreferNonEmpty
+        ),
+        disagreeing_upstreams: groups[1..]
+            .iter()
+            .flat_map(|group| group.upstreams.iter().map(Arc::clone))
+            .collect(),
+        response_type: selected.response_type,
+        metadata: ConsensusMetadata { selection_method, response_groups: groups, duration_ms: 0 },
+    })
+}
+
+/// Returns the index of the group that wins without a dispute.
+///
+/// The groups must be sorted by preference.
+fn find_winner(groups: &[ResponseGroup], config: &ConsensusConfig) -> Option<usize> {
+    let non_empty_always_wins = config.prefer_non_empty && config.prefer_non_empty_always;
+    let winner = groups.iter().position(|group| {
+        group.count >= config.min_count ||
+            (non_empty_always_wins && group.response_type == ResponseType::NonEmpty)
+    })?;
+
+    let is_unique = groups
+        .get(winner + 1)
+        .is_none_or(|next| compare_groups(&groups[winner], next, config).is_ne());
+    is_unique.then_some(winner)
+}
+
+/// Counts equal responses while they arrive, to find out when the result cannot change anymore.
+pub(super) struct Votes<'a> {
+    config: &'a ConsensusConfig,
+    ignored_fields: Option<&'a [String]>,
+    groups: HashMap<u64, (usize, ResponseType)>,
+}
+
+impl<'a> Votes<'a> {
+    pub(super) fn new(config: &'a ConsensusConfig, method: &str) -> Self {
+        Self { config, ignored_fields: ignored_fields(config, method), groups: HashMap::new() }
+    }
+
+    pub(super) fn add(&mut self, response: &JsonRpcResponse) {
+        self.groups
+            .entry(group_hash(response, self.ignored_fields))
+            .or_insert_with(|| (0, ResponseType::from_response(response)))
+            .0 += 1;
+    }
+
+    /// Returns `true` if a group has won, whatever the upstreams answer that are still missing.
+    pub(super) fn is_decided(&self, missing: usize) -> bool {
+        self.groups.iter().any(|(hash, (count, response_type))| {
+            let most_of_another = self
+                .groups
+                .iter()
+                .filter(|(other, _)| *other != hash)
+                .map(|(_, (count, _))| *count)
+                .max()
+                .unwrap_or(0);
+
+            *count >= self.config.min_count &&
+                *count > most_of_another + missing &&
+                (!self.config.prefer_non_empty || *response_type == ResponseType::NonEmpty)
+        })
+    }
+}
+
+/// Returns the fields of responses to this method that are not compared.
+fn ignored_fields<'a>(config: &'a ConsensusConfig, method: &str) -> Option<&'a [String]> {
+    config
+        .ignore_fields
+        .get(method)
+        .map(Vec::as_slice)
+        .filter(|fields| !fields.is_empty())
+}
+
+/// Returns the hash that is the same for all responses of a group.
+fn group_hash(response: &JsonRpcResponse, ignored_fields: Option<&[String]>) -> u64 {
+    match ignored_fields {
+        Some(fields) => crate::utils::json_hash::hash_json_response_filtered(response, fields),
+        None => hash_response(response),
     }
 }
 
@@ -151,45 +191,33 @@ pub fn find_consensus(
 /// computation, allowing responses with minor differences (like timestamps) to
 /// be grouped together.
 ///
-/// # Performance
-/// - O(n) where n is the number of responses
-/// - Uses `HashMap` for O(1) group lookups
-/// - Single pass over responses
+/// The groups are in the order of their first response.
 #[must_use]
 pub fn group_responses(
     responses: Vec<(Arc<str>, JsonRpcResponse)>,
     ignore_paths: Option<&[String]>,
 ) -> Vec<ResponseGroup> {
-    let mut groups: HashMap<u64, ResponseGroup> = HashMap::with_capacity(responses.len());
+    let ignore_paths = ignore_paths.filter(|paths| !paths.is_empty());
+    let mut groups: Vec<ResponseGroup> = Vec::with_capacity(responses.len());
 
     for (upstream_name, response) in responses {
-        // Use filtered hashing when ignore_paths is configured
-        let hash = match ignore_paths {
-            Some(paths) if !paths.is_empty() => {
-                crate::utils::json_hash::hash_json_response_filtered(&response, paths)
-            }
-            _ => hash_response(&response),
-        };
-        let response_type = ResponseType::from_response(&response);
-        let response_size = calculate_response_size(&response);
-
-        groups
-            .entry(hash)
-            .and_modify(|group| {
-                group.upstreams.push(Arc::clone(&upstream_name));
-                group.count += 1;
-            })
-            .or_insert_with(|| ResponseGroup {
+        let hash = group_hash(&response, ignore_paths);
+        if let Some(group) = groups.iter_mut().find(|group| group.response_hash == hash) {
+            group.upstreams.push(upstream_name);
+            group.count += 1;
+        } else {
+            groups.push(ResponseGroup {
                 response_hash: hash,
                 upstreams: vec![upstream_name],
                 count: 1,
-                response: response.clone(),
-                response_type,
-                response_size,
+                response_type: ResponseType::from_response(&response),
+                response_size: calculate_response_size(&response),
+                response,
             });
+        }
     }
 
-    groups.into_values().collect()
+    groups
 }
 
 /// Applies preference-based sorting to response groups.
@@ -198,33 +226,31 @@ pub fn group_responses(
 /// 1. `prefer_non_empty`: Prioritize `NonEmpty` > `Empty` > `ConsensusError` > `InfraError`
 /// 2. Within same type, sort by vote count (descending)
 /// 3. `prefer_larger_responses`: Among same count, prefer larger response bodies
+/// 4. Data before empty results: an upstream without the data is often just behind
 ///
-/// # Performance
-/// - In-place sort: O(n log n)
-/// - No allocations
+/// Groups that are still equal keep their order.
 pub fn apply_preferences(groups: &mut [ResponseGroup], config: &ConsensusConfig) {
     groups.sort_by(|a, b| {
-        // Primary: If prefer_non_empty is enabled, sort by response type priority
-        if config.prefer_non_empty {
-            let type_cmp = a.response_type.priority_order().cmp(&b.response_type.priority_order());
-            if type_cmp != std::cmp::Ordering::Equal {
-                return type_cmp;
-            }
-        }
-
-        // Secondary: Always sort by vote count (descending)
-        let count_cmp = b.count.cmp(&a.count);
-        if count_cmp != std::cmp::Ordering::Equal {
-            return count_cmp;
-        }
-
-        // Tertiary: If prefer_larger_responses is enabled, sort by size (descending)
-        if config.prefer_larger_responses {
-            return b.response_size.cmp(&a.response_size);
-        }
-
-        std::cmp::Ordering::Equal
+        compare_groups(a, b, config)
+            .then_with(|| a.response_type.priority_order().cmp(&b.response_type.priority_order()))
     });
+}
+
+/// Compares two groups by the configured preferences and their votes. The better one is less.
+///
+/// If they are equal, there is no consensus about which one is right.
+fn compare_groups(a: &ResponseGroup, b: &ResponseGroup, config: &ConsensusConfig) -> Ordering {
+    let by_type = if config.prefer_non_empty {
+        a.response_type.priority_order().cmp(&b.response_type.priority_order())
+    } else {
+        Ordering::Equal
+    };
+    let by_size = if config.prefer_larger_responses {
+        b.response_size.cmp(&a.response_size)
+    } else {
+        Ordering::Equal
+    };
+    by_type.then(b.count.cmp(&a.count)).then(by_size)
 }
 
 /// Calculates the approximate size of a response in bytes.
@@ -464,7 +490,7 @@ mod tests {
         ];
 
         let config = ConsensusConfig { min_count: 2, ..Default::default() };
-        let result = find_consensus(responses, &config, "eth_getBlockByNumber").unwrap();
+        let result = find_consensus(responses, &config, "eth_getBlockByNumber", |_| 0.0).unwrap();
 
         assert!(result.consensus_achieved);
         assert_eq!(result.agreement_count, 2);
@@ -484,7 +510,7 @@ mod tests {
             dispute_behavior: DisputeBehavior::AcceptAnyValid,
             ..Default::default()
         };
-        let result = find_consensus(responses, &config, "eth_getBlockByNumber").unwrap();
+        let result = find_consensus(responses, &config, "eth_getBlockByNumber", |_| 0.0).unwrap();
 
         assert!(!result.consensus_achieved);
         assert_eq!(result.agreement_count, 1);
@@ -494,7 +520,7 @@ mod tests {
     fn test_find_consensus_empty() {
         let responses = vec![];
         let config = ConsensusConfig::default();
-        let result = find_consensus(responses, &config, "test");
+        let result = find_consensus(responses, &config, "test", |_| 0.0);
 
         assert!(result.is_err());
     }

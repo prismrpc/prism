@@ -43,11 +43,14 @@ pub struct ConsensusConfig {
     #[serde(default = "default_consensus_methods")]
     pub methods: Vec<String>,
 
-    /// Score penalty for disagreeing upstreams (default: 10.0)
+    /// Whether disagreeing upstreams are penalized (default: 10.0)
+    ///
+    /// With any value above 0, disagreeing with a quorum counts as one failed request for the
+    /// score. 0 turns this off.
     #[serde(default = "default_disagreement_penalty")]
     pub disagreement_penalty: f64,
 
-    /// Consensus query timeout in seconds (default: 10)
+    /// How long to wait for the answers of the upstreams, in seconds (default: 10)
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
 
@@ -105,7 +108,7 @@ pub struct ConsensusConfig {
     #[serde(default)]
     pub misbehavior_log_path: Option<std::path::PathBuf>,
 
-    /// Maximum log file size in bytes before rotation (default: 100MB).
+    /// Maximum log file size in bytes before rotation (default: 100MB). 0 turns rotation off.
     #[serde(default = "default_max_log_size")]
     pub misbehavior_max_log_file_size_bytes: u64,
 }
@@ -207,26 +210,27 @@ impl ConsensusConfig {
 /// Dispute resolution strategy when responses don't match.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub enum DisputeBehavior {
-    /// Prefer chain tip leader
+    /// Prefer the answer of the upstream with the highest block
     #[default]
     PreferBlockHeadLeader,
     /// Return consensus failure error
     ReturnError,
-    /// Accept any valid response
+    /// Prefer the most common answer
     AcceptAnyValid,
-    /// Prefer highest score upstream
+    /// Prefer the answer of the upstream with the highest score
     PreferHighestScore,
 }
 
 /// Failure handling strategy.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub enum FailureBehavior {
-    /// Return error on any failure
+    /// Return an error if any upstream fails or does not answer in time
     ReturnError,
-    /// Accept any valid response
+    /// Ignore failed upstreams as long as another one answers
     #[default]
     AcceptAnyValid,
-    /// Use highest-scoring upstream
+    /// Like `AcceptAnyValid`, but if an upstream failed and there is no consensus, the
+    /// highest-scoring upstream wins
     UseHighestScore,
 }
 

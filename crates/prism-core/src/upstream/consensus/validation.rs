@@ -24,9 +24,13 @@ use tracing::warn;
 /// `(successes, failures)` where each success pairs an upstream name with its response.
 ///
 /// # Errors
-/// Returns `UpstreamError::ConsensusFailure` if all queries failed and
-/// `failure_behavior` is `ReturnError`, or `UpstreamError::NoHealthyUpstreams`
-/// for other failure behaviors.
+/// - `UpstreamError::ConsensusFailure` if an upstream failed and `failure_behavior` is
+///   `ReturnError`
+/// - `UpstreamError::RpcError` with the most common error, if there is no result because the
+///   upstreams rejected the request. Clients need the original error, for example to split the
+///   block range of a log query.
+/// - `UpstreamError::Timeout` if no upstream answered in time
+/// - `UpstreamError::NoHealthyUpstreams` if there is no result for other reasons
 #[allow(clippy::type_complexity)]
 pub fn process_query_results(
     results: Vec<Option<(Arc<str>, Result<JsonRpcResponse, UpstreamError>)>>,
@@ -35,38 +39,69 @@ pub fn process_query_results(
     // Pre-allocate with expected capacity to avoid reallocations
     let expected_count = results.len();
     let mut successes: Vec<(Arc<str>, JsonRpcResponse)> = Vec::with_capacity(expected_count);
-    let mut failures: Vec<Arc<str>> = Vec::with_capacity(expected_count);
+    let mut failures: Vec<Arc<str>> = Vec::new();
+    let mut request_errors: Vec<(UpstreamError, usize)> = Vec::new();
 
-    for result in results.into_iter().flatten() {
+    let missing = results.iter().filter(|result| result.is_none()).count();
+    let mut failed = missing;
+
+    for (name, result) in results.into_iter().flatten() {
         match result {
-            (name, Ok(response)) => {
-                successes.push((name, response));
-            }
-            (name, Err(e)) => {
-                warn!(upstream = %name, error = %e, "consensus query failed");
+            Ok(response) => successes.push((name, response)),
+            Err(e) => {
+                if !is_caused_by_request(&e) {
+                    warn!(upstream = %name, error = %e, "consensus query failed");
+                    failed += 1;
+                } else if let Some((_, count)) =
+                    request_errors.iter_mut().find(|(other, _)| is_same_rpc_error(other, &e))
+                {
+                    *count += 1;
+                } else {
+                    request_errors.push((e, 1));
+                }
                 failures.push(name);
             }
         }
     }
 
-    if successes.is_empty() {
-        match config.failure_behavior {
-            FailureBehavior::ReturnError => {
-                Err(UpstreamError::ConsensusFailure("All consensus queries failed".to_string()))
-            }
-            FailureBehavior::AcceptAnyValid | FailureBehavior::UseHighestScore => {
-                Err(UpstreamError::NoHealthyUpstreams)
-            }
-        }
-    } else {
-        Ok((successes, failures))
+    if missing > 0 && missing == expected_count {
+        return Err(UpstreamError::Timeout);
+    }
+    if failed > 0 && matches!(config.failure_behavior, FailureBehavior::ReturnError) {
+        return Err(UpstreamError::ConsensusFailure(format!(
+            "{failed} of {expected_count} upstreams failed"
+        )));
+    }
+    if !successes.is_empty() {
+        return Ok((successes, failures));
+    }
+
+    // The first one wins if several are equally common
+    let most_common = request_errors.into_iter().rev().max_by_key(|(_, count)| *count);
+    Err(most_common.map_or(UpstreamError::NoHealthyUpstreams, |(error, _)| error))
+}
+
+/// Returns `true` for JSON-RPC errors that are an answer to the request, not a problem of the
+/// upstream.
+fn is_caused_by_request(error: &UpstreamError) -> bool {
+    matches!(error, UpstreamError::RpcError(..)) &&
+        !error.is_rate_limit() &&
+        !error.should_penalize_upstream()
+}
+
+fn is_same_rpc_error(a: &UpstreamError, b: &UpstreamError) -> bool {
+    match (a, b) {
+        (
+            UpstreamError::RpcError(code_a, message_a, _),
+            UpstreamError::RpcError(code_b, message_b, _),
+        ) => code_a == code_b && message_a == message_b,
+        _ => false,
     }
 }
 
 /// Selects the upstream with the highest block number.
 ///
-/// This is used for the `OnlyBlockHeadLeader` low participants behavior
-/// and `PreferBlockHeadLeader` dispute behavior.
+/// This is used for the `OnlyBlockHeadLeader` low participants behavior.
 ///
 /// # Arguments
 /// * `upstreams` - Available upstreams to choose from

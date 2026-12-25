@@ -177,6 +177,21 @@ fn parse_block_param(value: &serde_json::Value) -> Option<u64> {
     BlockParameter::parse_number(s)
 }
 
+/// Returns `true` if the response to this request contains the newest block of the upstream.
+#[must_use]
+pub fn asks_for_head(request: &JsonRpcRequest) -> bool {
+    match request.method.as_str() {
+        "eth_blockNumber" => true,
+        "eth_getBlockByNumber" => request
+            .params
+            .as_ref()
+            .and_then(|params| params.get(0))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|block| matches!(block, "latest" | "pending")),
+        _ => false,
+    }
+}
+
 /// Extracts block number from a JSON-RPC response if available.
 ///
 /// Supports extracting block numbers from:
