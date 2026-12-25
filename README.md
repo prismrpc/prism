@@ -274,6 +274,7 @@ prometheus_url = "http://localhost:9090"  # Prometheus server for historical met
 rate_limit_max_tokens = 100        # Rate limit bucket size
 rate_limit_refill_rate = 10        # Tokens per second refill rate
 dynamic_upstreams_file = "db/dynamic_upstreams.json"  # Upstreams added via the API are stored here
+alert_rules_file = "db/alert_rules.json"  # Alert rules are stored here
 ```
 
 ### API Endpoints

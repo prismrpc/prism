@@ -7,6 +7,7 @@ use axum::{
     Router,
 };
 use prism_core::{
+    alerts::AlertManager,
     auth::repository::SqliteRepository,
     cache::{reorg_manager::ReorgManager, CacheManager},
     chain::ChainState,
@@ -148,8 +149,7 @@ fn init_core_services(
         .with_reorg_manager(reorg_manager.clone()),
     );
 
-    // Create alert manager
-    let alert_manager = Arc::new(prism_core::alerts::AlertManager::new());
+    let alert_manager = Arc::new(load_alert_rules(&config.admin.alert_rules_file)?);
 
     let proxy_engine = Arc::new(ProxyEngine::new(
         cache_manager.clone(),
@@ -175,6 +175,19 @@ fn init_core_services(
         chain_state,
         alert_evaluator,
     })
+}
+
+/// Creates the alert manager with the rules from the last run. An empty path turns the storage off.
+///
+/// # Errors
+///
+/// Returns an error if the file is not valid.
+fn load_alert_rules(file: &str) -> Result<AlertManager> {
+    if file.is_empty() {
+        return Ok(AlertManager::new());
+    }
+    AlertManager::with_rules_file(file.into())
+        .map_err(|e| anyhow::anyhow!("Cannot load alert rules from '{file}': {e}"))
 }
 
 /// Binds the RPC listener to the configured address and port.
