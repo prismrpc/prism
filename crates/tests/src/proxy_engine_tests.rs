@@ -832,6 +832,11 @@ async fn test_partial_logs_hit_near_tip_returns_each_log_once() {
 
     assert_eq!(response.cache_status, Some(CacheStatus::Partial));
     assert_eq!(log_block_numbers(response.result.as_ref()), (980..=1001).collect::<Vec<_>>());
+    let metrics = engine.get_metrics_collector().get_prometheus_metrics();
+    assert!(
+        metrics.contains(r#"rpc_partial_cache_fulfillments_total{method="eth_getLogs"} "#),
+        "{metrics}"
+    );
 }
 
 const ADDRESS_A: &str = "0x00000000000000000000000000000000000000aa";

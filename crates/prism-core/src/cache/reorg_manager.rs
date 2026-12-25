@@ -163,6 +163,7 @@
 use crate::{
     cache::{types::FinalityStatus, CacheManager},
     chain::ChainState,
+    metrics::record_reorg,
     utils::hex_buffer::{parse_hex_array, parse_hex_u64},
 };
 use dashmap::DashMap;
@@ -323,6 +324,7 @@ impl ReorgManager {
             }
             Change::Reorg(first) => {
                 warn!(block = number, tip, new_hash = ?hash, "reorg detected");
+                record_reorg(first, tip.max(number));
                 // Before the invalidation, so that nobody sees the replaced tip afterwards
                 self.chain_state.force_update_tip(number, hash).await;
                 Some(first)
@@ -552,6 +554,7 @@ impl ReorgManager {
                 return;
             }
             warn!(tip, block_number, "chain was rolled back");
+            record_reorg(block_number, tip);
             self.chain_state.force_update_tip_simple(block_number).await;
             self.invalidate_from(block_number, tip.max(self.latest_known_block().unwrap_or(0)))
                 .await;

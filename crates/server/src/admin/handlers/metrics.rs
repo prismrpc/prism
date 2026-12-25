@@ -57,6 +57,14 @@ pub async fn get_kpis(State(state): State<AdminState>) -> impl IntoResponse {
         Trend::Stable
     };
 
+    let upstream_errors: u64 = state
+        .proxy_engine
+        .get_upstream_manager()
+        .get_all_upstreams()
+        .iter()
+        .map(|upstream| upstream.failed_requests())
+        .sum();
+
     let kpis = vec![
         KPIMetric {
             id: "total-requests".to_string(),
@@ -123,12 +131,12 @@ pub async fn get_kpis(State(state): State<AdminState>) -> impl IntoResponse {
         KPIMetric {
             id: "error-rate".to_string(),
             label: "Upstream Errors".to_string(),
-            value: serde_json::json!(metrics_summary.total_upstream_errors),
+            value: serde_json::json!(upstream_errors),
             unit: None,
             change: None,
-            trend: if metrics_summary.total_upstream_errors == 0 {
+            trend: if upstream_errors == 0 {
                 Trend::Up
-            } else if metrics_summary.total_upstream_errors > 100 {
+            } else if upstream_errors > 100 {
                 Trend::Down
             } else {
                 Trend::Stable
@@ -369,25 +377,19 @@ pub async fn get_error_distribution(
     }
 
     // Fallback to in-memory metrics when Prometheus is unavailable
-    let metrics_collector = state.proxy_engine.get_metrics_collector();
-    let metrics_summary = metrics_collector.get_metrics_summary().await;
-
-    // Calculate total errors for percentage calculation
-    let total_errors: u64 = metrics_summary.errors_by_upstream.values().sum();
-
-    // Convert the errors_by_upstream HashMap to ErrorDistribution with percentages
-    // Note: The in-memory metrics track errors by upstream, not by error type
-    // We use upstream name as the error type for now
-    let mut data: Vec<ErrorDistribution> = metrics_summary
-        .errors_by_upstream
+    // They are known by upstream, not by type of error, so the name is used as the type
+    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
+    let total_errors: u64 = upstreams.iter().map(|upstream| upstream.failed_requests()).sum();
+    let mut data: Vec<ErrorDistribution> = upstreams
         .iter()
-        .map(|(upstream, count)| {
-            let percentage = if total_errors > 0 {
-                (*count as f64 / total_errors as f64) * 100.0
-            } else {
-                0.0
-            };
-            ErrorDistribution { error_type: upstream.clone(), count: *count, percentage }
+        .filter(|upstream| upstream.failed_requests() > 0)
+        .map(|upstream| {
+            let count = upstream.failed_requests();
+            ErrorDistribution {
+                error_type: upstream.config().name.to_string(),
+                count,
+                percentage: count as f64 / total_errors as f64 * 100.0,
+            }
         })
         .collect();
 

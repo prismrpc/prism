@@ -7,6 +7,7 @@
 use axum::{http::StatusCode, routing::post, Json, Router};
 use prism_core::{
     chain::ChainState,
+    metrics::MetricsCollector,
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
     upstream::{
         circuit_breaker::CircuitBreakerState,
@@ -482,4 +483,51 @@ async fn hedging_asks_the_fastest_provider_first_and_replaces_failed_ones() {
     let manager_ab = manager(&[&a, &b]);
     manager_ab.update_hedge_config(HedgeConfig { enabled: true, ..HedgeConfig::default() });
     assert_eq!(served_by(&manager_ab.send_request_auto(&call()).await), "b");
+}
+
+/// Checks that the metrics of this process contain this line.
+fn assert_metric(line: &str) {
+    let output = MetricsCollector::new().unwrap().get_prometheus_metrics();
+    assert!(output.lines().any(|l| l == line), "{line} is missing in:\n{output}");
+}
+
+#[tokio::test]
+async fn errors_are_counted_for_the_provider_that_caused_them() {
+    let _metrics = MetricsCollector::new().unwrap();
+    let revert = Answer::RpcError(200, 3, "execution reverted");
+    let (a, b) = (Provider::start(Answer::Status(503)).await, Provider::start(revert).await);
+    let manager = manager(&[&a, &b]);
+
+    let result = manager.send_request_auto(&call()).await;
+    assert!(matches!(result, Err(UpstreamError::RpcError(3, ..))), "{result:?}");
+    let upstreams = manager.get_all_upstreams();
+    // The revert is an error of the request
+    assert_eq!([upstreams[0].failed_requests(), upstreams[1].failed_requests()], [1, 0]);
+    let count = |upstream, error| {
+        format!(
+            r#"rpc_upstream_errors_by_type_total{{upstream="{upstream}",error_type="{error}"}} 1"#
+        )
+    };
+    assert_metric(&count("a", "http_error"));
+    assert_metric(&count("b", "rpc_execution_error"));
+
+    // Health checks are no requests of clients
+    assert!(!upstreams[0].health_check().await);
+    assert_eq!(upstreams[0].failed_requests(), 1);
+}
+
+#[tokio::test]
+async fn hedged_requests_are_counted() {
+    let _metrics = MetricsCollector::new().unwrap();
+    let (a, b) = (Provider::start(Answer::Slow(400)).await, Provider::start(ok()).await);
+
+    let (_, result) = hedged(&[&a, &b], 2).await;
+    assert_eq!(served_by(&result), "b");
+    assert_metric(r#"rpc_hedged_requests_total{primary="a",hedged="b"} 1"#);
+    assert_metric(r#"rpc_hedge_wins_total{upstream="b",type="hedged"} 1"#);
+    assert_metric(r#"rpc_hedge_delay_seconds_count{upstream="a"} 1"#);
+
+    let (_, result) = hedged(&[&a], 2).await;
+    assert_eq!(served_by(&result), "a");
+    assert_metric(r#"rpc_hedge_skipped_total{reason="single_upstream"} 1"#);
 }

@@ -5,17 +5,18 @@ use axum::{extract::connect_info::MockConnectInfo, http::Method, response::Respo
 use prism_core::auth::{api_key::ApiKey, repository::ApiKeyRepository, ApiKeyScope};
 use serde_json::{json, Value};
 
-const TOKEN: &str = "a-token-only-for-tests";
+pub(super) const TOKEN: &str = "a-token-only-for-tests";
 
 /// The RPC and the admin server with a shared API key service, as `main` sets them up.
-struct Servers {
+pub(super) struct Servers {
+    pub(super) engine: Arc<ProxyEngine>,
     repo: Option<Arc<SqliteRepository>>,
     rpc: Router,
     admin: Router,
 }
 
 impl Servers {
-    async fn start(auth_enabled: bool, admin_token: Option<&str>) -> Self {
+    pub(super) async fn start(auth_enabled: bool, admin_token: Option<&str>) -> Self {
         let mut config = if auth_enabled {
             create_test_config_with_auth()
         } else {
@@ -28,7 +29,7 @@ impl Servers {
         let (repo, auth) = keys.unzip();
         let rpc = create_app_with_security(&engine, &config, auth.clone());
         let admin = admin::create_admin_router(admin::AdminState::new(
-            engine,
+            Arc::clone(&engine),
             Arc::new(config),
             Arc::new(ChainState::new()),
             repo.clone(),
@@ -37,7 +38,7 @@ impl Servers {
         ))
         .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
 
-        Self { repo, rpc, admin }
+        Self { engine, repo, rpc, admin }
     }
 
     /// Stores a key and returns its plaintext.
@@ -77,7 +78,7 @@ impl Servers {
         read(response).await
     }
 
-    async fn admin(
+    pub(super) async fn admin(
         &self,
         method: Method,
         path: &str,

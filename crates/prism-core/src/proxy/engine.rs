@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
     alerts::AlertManager,
     cache::CacheManager,
-    metrics::MetricsCollector,
+    metrics::{record_upstream_error, MetricsCollector},
     types::{is_method_allowed, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
     upstream::{manager::UpstreamManager, LoadBalancerStats},
 };
@@ -54,7 +54,15 @@ impl SharedContext {
                 Ok(response)
             }
             Err(e) => {
-                self.metrics_collector.record_upstream_error_typed("upstream", &e);
+                // An upstream that was asked has counted its errors already
+                if matches!(
+                    e,
+                    UpstreamError::NoHealthyUpstreams |
+                        UpstreamError::CircuitBreakerOpen |
+                        UpstreamError::ConsensusFailure(_)
+                ) {
+                    record_upstream_error("none", &e);
+                }
                 let UpstreamError::RpcError(code, message, data) = e else {
                     return Err(e.into());
                 };

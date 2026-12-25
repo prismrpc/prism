@@ -410,7 +410,9 @@ impl PrometheusClient {
         let hits = rate("rpc_cache_hits_total");
         let partial = rate("rpc_partial_cache_fulfillments_total");
         let misses = rate("rpc_cache_misses_total");
-        let queries = [("hit", &hits), ("partial", &partial), ("miss", &misses)]
+        // Partial hits are counted as hits, too
+        let full = format!("({hits} - {partial})");
+        let queries = [("hit", &full), ("partial", &partial), ("miss", &misses)]
             .map(|(label, part)| (label, format!("{part} / ({hits} + {misses}) * 100")));
 
         let mut results = Vec::new();
@@ -716,10 +718,10 @@ impl PrometheusClient {
         let skipped_query = format!("sum(increase(rpc_hedge_skipped_total[{time_secs}s]))");
 
         // Execute queries
-        let hedged_requests = self.query_instant(&hedged_query).await.unwrap_or(0.0);
-        let primary_wins = self.query_instant(&primary_wins_query).await.unwrap_or(0.0);
-        let hedged_wins = self.query_instant(&hedged_wins_query).await.unwrap_or(0.0);
-        let hedge_skipped = self.query_instant(&skipped_query).await.unwrap_or(0.0);
+        let hedged_requests = self.query_instant(&hedged_query).await?;
+        let primary_wins = self.query_instant(&primary_wins_query).await?;
+        let hedged_wins = self.query_instant(&hedged_wins_query).await?;
+        let hedge_skipped = self.query_instant(&skipped_query).await?;
 
         // Calculate percentages
         let total_wins = primary_wins + hedged_wins;
@@ -888,7 +890,17 @@ mod tests {
             r#"histogram_quantile(0.99, sum by (le) (rate(rpc_request_duration_seconds_bucket{upstream="node"}[5m])))"#
         );
         assert_eq!(queries[3], "sum(rate(rpc_requests_total[5m]))");
-        assert!(queries[4].starts_with("(sum(rate(rpc_cache_hits_total[5m])) or vector(0)) / "));
+        let partial = "(sum(rate(rpc_partial_cache_fulfillments_total[5m])) or vector(0))";
+        assert!(queries[4].starts_with(&format!(
+            "((sum(rate(rpc_cache_hits_total[5m])) or vector(0)) - {partial}) / "
+        )));
+        assert!(queries[5].starts_with(&format!("{partial} / ")));
+    }
+
+    #[tokio::test]
+    async fn test_hedging_stats_need_prometheus() {
+        let client = PrometheusClient::new("http://127.0.0.1:1".to_string()).unwrap();
+        assert!(client.get_hedging_stats(Duration::from_secs(3600)).await.is_err());
     }
 
     #[tokio::test]

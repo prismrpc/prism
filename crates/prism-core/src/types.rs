@@ -721,7 +721,6 @@ impl Default for UpstreamHealth {
 ///
 /// - `requests_total`: Total request count per RPC method
 /// - `cache_hits_total`: Cache hit count per RPC method
-/// - `upstream_errors_total`: Error count per upstream provider
 /// - `latency_histogram`: Bounded latency samples per method:upstream pair (max 10k samples)
 ///
 /// # Example
@@ -743,7 +742,6 @@ impl Default for UpstreamHealth {
 pub struct RpcMetrics {
     pub requests_total: HashMap<&'static str, u64>,
     pub cache_hits_total: HashMap<&'static str, u64>,
-    pub upstream_errors_total: HashMap<&'static str, u64>,
     pub latency_histogram: HashMap<&'static str, VecDeque<u64>>,
 }
 
@@ -753,7 +751,6 @@ impl RpcMetrics {
         Self {
             requests_total: HashMap::new(),
             cache_hits_total: HashMap::new(),
-            upstream_errors_total: HashMap::new(),
             latency_histogram: HashMap::new(),
         }
     }
@@ -772,14 +769,6 @@ impl RpcMetrics {
     #[inline]
     pub fn increment_cache_hits(&mut self, method: &str) {
         *self.cache_hits_total.entry(intern(method)).or_insert(0) += 1;
-    }
-
-    /// Increment error count for an upstream.
-    ///
-    /// Uses string interning to avoid allocation on the hot path.
-    #[inline]
-    pub fn increment_upstream_errors(&mut self, upstream: &str) {
-        *self.upstream_errors_total.entry(intern(upstream)).or_insert(0) += 1;
     }
 
     /// Record latency for a method/upstream combination.

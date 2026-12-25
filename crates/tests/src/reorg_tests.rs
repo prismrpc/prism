@@ -8,6 +8,7 @@ use prism_core::{
         CacheManager, CacheManagerConfig,
     },
     chain::ChainState,
+    metrics::MetricsCollector,
 };
 use std::{sync::Arc, time::Duration};
 
@@ -63,6 +64,23 @@ impl Setup {
     fn cached(&self) -> Vec<u64> {
         (90..=100).filter(|n| self.cache.get_header_by_number(*n).is_some()).collect()
     }
+}
+
+#[tokio::test]
+async fn reorgs_are_counted() {
+    let metrics = MetricsCollector::new().unwrap();
+    let count = || {
+        let output = metrics.get_prometheus_metrics();
+        let line = output.lines().find(|line| line.starts_with("rpc_reorgs_detected_total "));
+        line.map_or(0, |line| line.split(' ').nth(1).unwrap().parse::<u64>().unwrap())
+    };
+    let setup = Setup::new().await;
+    let before = count();
+
+    setup.reorgs.update_tip(101, hash(b'A', 101)).await;
+    assert_eq!(count(), before, "a new block is no reorg");
+    setup.reorgs.update_tip(101, hash(b'B', 101)).await;
+    assert!(count() > before);
 }
 
 #[tokio::test]

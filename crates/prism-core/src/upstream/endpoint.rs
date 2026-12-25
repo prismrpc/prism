@@ -10,6 +10,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     cache::{reorg_manager::ReorgManager, CacheManager},
+    metrics::record_upstream_error,
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig, UpstreamHealth},
     upstream::{
         circuit_breaker::{CircuitBreaker, CircuitBreakerState},
@@ -79,6 +80,8 @@ pub struct UpstreamEndpoint {
     health_cache_time: AtomicU64,
     /// Until when (ms since epoch) this upstream is avoided, see [`Self::should_be_avoided`]
     avoid_until: AtomicU64,
+    /// Requests that failed because of this upstream
+    failed_requests: AtomicU64,
 }
 
 impl UpstreamEndpoint {
@@ -110,6 +113,7 @@ impl UpstreamEndpoint {
             cached_is_healthy: AtomicBool::new(false),
             health_cache_time: AtomicU64::new(0),
             avoid_until: AtomicU64::new(0),
+            failed_requests: AtomicU64::new(0),
         }
     }
 
@@ -141,6 +145,25 @@ impl UpstreamEndpoint {
         now_ms() < self.avoid_until.load(Ordering::Relaxed)
     }
 
+    /// Counts an error of a request that a client caused. Health checks are not counted.
+    fn count_error(&self, error: &UpstreamError) {
+        // Nothing was sent in this case
+        if matches!(error, UpstreamError::CircuitBreakerOpen) {
+            return;
+        }
+        record_upstream_error(&self.config.name, error);
+        if error.is_rate_limit() || error.is_timeout() || error.should_penalize_upstream() {
+            self.failed_requests.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns how many requests failed because of this upstream, without errors that the request
+    /// itself caused.
+    #[must_use]
+    pub fn failed_requests(&self) -> u64 {
+        self.failed_requests.load(Ordering::Relaxed)
+    }
+
     /// Returns `true` for methods that take about the same time for all parameters.
     fn is_cheap_method(method: &str) -> bool {
         matches!(
@@ -168,6 +191,14 @@ impl UpstreamEndpoint {
     /// Returns `UpstreamError::InvalidResponse` if response parsing fails.
     /// Returns `UpstreamError::RpcError` if the RPC response contains an error.
     pub async fn send_request(
+        &self,
+        request: &JsonRpcRequest,
+    ) -> Result<JsonRpcResponse, UpstreamError> {
+        self.send(request).await.inspect_err(|error| self.count_error(error))
+    }
+
+    /// Like [`Self::send_request`], but does not count errors in the metrics. For health checks.
+    pub(super) async fn send(
         &self,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, UpstreamError> {
@@ -272,6 +303,7 @@ impl UpstreamEndpoint {
             Ok(bytes) => bytes,
             Err(e) => {
                 self.record_error(&e, false).await;
+                self.count_error(&e);
                 return Err(e);
             }
         };
@@ -391,7 +423,7 @@ impl UpstreamEndpoint {
         let health_request =
             JsonRpcRequest::new("eth_blockNumber", None, serde_json::Value::Number(1.into()));
 
-        match self.send_request(&health_request).await {
+        match self.send(&health_request).await {
             Ok(response) => {
                 #[allow(clippy::cast_possible_truncation)]
                 let latency_ms = start_time.elapsed().as_millis() as u64;
@@ -467,7 +499,7 @@ impl UpstreamEndpoint {
             serde_json::Value::Number(2.into()),
         );
 
-        if let Ok(response) = self.send_request(&finalized_request).await {
+        if let Ok(response) = self.send(&finalized_request).await {
             response.result.as_ref().and_then(|result| {
                 result.get("number").and_then(|num| {
                     num.as_str().and_then(|hex_str| {
