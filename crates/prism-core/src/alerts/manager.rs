@@ -142,6 +142,38 @@ impl AlertManager {
         }
     }
 
+    /// Returns `true` if the rule has an alert that is not resolved.
+    #[must_use]
+    pub fn has_open_alert(&self, rule_id: &str) -> bool {
+        self.alerts
+            .read()
+            .iter()
+            .any(|alert| alert.rule_id == rule_id && alert.is_open())
+    }
+
+    /// Resolves all open alerts of a rule and returns their number.
+    #[must_use]
+    pub fn resolve_alerts_of_rule(&self, rule_id: &str) -> usize {
+        self.resolve_alerts_if(|alert| alert.rule_id == rule_id)
+    }
+
+    /// Resolves all open alerts that do not belong to one of these rules, and returns their
+    /// number.
+    #[must_use]
+    pub fn resolve_alerts_without_rule(&self, rules: &[AlertRule]) -> usize {
+        self.resolve_alerts_if(|alert| rules.iter().all(|rule| rule.id != alert.rule_id))
+    }
+
+    fn resolve_alerts_if(&self, condition: impl Fn(&Alert) -> bool) -> usize {
+        let mut alerts = self.alerts.write();
+        let mut count = 0;
+        for alert in alerts.iter_mut().filter(|alert| alert.is_open() && condition(alert)) {
+            alert.resolve();
+            count += 1;
+        }
+        count
+    }
+
     /// Acknowledges an alert by ID.
     ///
     /// Returns `true` if the alert was acknowledged, `false` if no alert with the given ID exists.

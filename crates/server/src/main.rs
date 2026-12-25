@@ -376,6 +376,7 @@ fn create_app_with_security(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     mod access;
+    mod alerts;
 
     use super::*;
     use axum::{

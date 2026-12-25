@@ -6,6 +6,7 @@
 //! failures and the latency of a slow upstream are still recorded.
 
 use crate::{
+    metrics::{record_hedge_delay, record_hedge_skip, record_hedge_winner, record_hedged_request},
     types::{JsonRpcRequest, JsonRpcResponse},
     upstream::{
         endpoint::UpstreamEndpoint, errors::UpstreamError, latency_tracker::LatencyTracker,
@@ -179,11 +180,19 @@ impl HedgeExecutor {
 
         let config = self.config.load();
         if !config.enabled || upstreams.len() == 1 {
+            if config.enabled {
+                record_hedge_skip("single_upstream");
+            }
             return self.start(primary, &request).await;
         }
 
         let max_parallel = config.max_parallel.max(1);
         let delay = self.calculate_hedge_delay(&primary.config().name).filter(|_| max_parallel > 1);
+        match delay {
+            Some(delay) => record_hedge_delay(&primary.config().name, delay),
+            None if max_parallel > 1 => record_hedge_skip("insufficient_data"),
+            None => record_hedge_skip("max_parallel"),
+        }
         debug!(
             primary = %primary.config().name,
             hedge_delay_ms = ?delay.map(|delay| delay.as_millis()),
@@ -235,6 +244,8 @@ impl HedgeExecutor {
             next.by_ref().take(1).map(|upstream| self.start(upstream, request)).collect();
         let mut hedge_delay = std::pin::pin!(sleep_or_never(hedge_delay));
         let mut waiting_for_hedge = true;
+        let mut is_hedged = false;
+        let primary = upstreams.first().map(|upstream| &upstream.config().name);
         let mut last_error = UpstreamError::NoHealthyUpstreams;
 
         loop {
@@ -253,6 +264,10 @@ impl HedgeExecutor {
                         }
                     }
                     Some(result) => {
+                        if let (true, Ok(response), Some(primary)) = (is_hedged, &result, primary) {
+                            let winner = response.serving_upstream.as_ref().unwrap_or(primary);
+                            record_hedge_winner(winner, winner == primary);
+                        }
                         if !running.is_empty() {
                             tokio::spawn(running.for_each(|_| std::future::ready(())));
                         }
@@ -264,9 +279,13 @@ impl HedgeExecutor {
                     waiting_for_hedge = false;
                     let hedges = max_parallel.saturating_sub(running.len());
                     debug!(hedges = hedges, "hedge delay elapsed, issuing hedged requests");
-                    running.extend(
-                        next.by_ref().take(hedges).map(|upstream| self.start(upstream, request)),
-                    );
+                    for upstream in next.by_ref().take(hedges) {
+                        is_hedged = true;
+                        if let Some(primary) = primary {
+                            record_hedged_request(primary, &upstream.config().name);
+                        }
+                        running.push(self.start(upstream, request));
+                    }
                 }
             }
         }

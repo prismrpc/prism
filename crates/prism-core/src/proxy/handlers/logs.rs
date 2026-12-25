@@ -184,8 +184,15 @@ impl LogsHandler {
         self.ctx.cache_manager.log_cache.record_hit();
     }
 
-    fn record_partial_cache_hit(&self) {
-        self.ctx.metrics_collector.record_cache_hit("eth_getLogs");
+    #[allow(clippy::cast_precision_loss)]
+    fn record_partial_cache_hit(&self, cached_blocks: u64, filter: &LogFilter) {
+        let total_blocks = filter.to_block - filter.from_block + 1;
+        let metrics = &self.ctx.metrics_collector;
+        metrics.record_cache_hit("eth_getLogs");
+        metrics.record_partial_cache_fulfillment(
+            "eth_getLogs",
+            cached_blocks as f64 / total_blocks as f64 * 100.0,
+        );
         self.ctx.cache_manager.log_cache.record_partial_hit();
     }
 
@@ -300,7 +307,7 @@ impl LogsHandler {
             "partial cache hit"
         );
 
-        self.record_partial_cache_hit();
+        self.record_partial_cache_hit(cached_blocks, filter);
 
         // Use iterator adapter instead of manual loop for idiomatic Rust
         let mut all_logs: Vec<serde_json::Value> = log_records_with_ids
@@ -465,7 +472,7 @@ impl LogsHandler {
             "partial cache hit with graceful degradation"
         );
 
-        self.record_partial_cache_hit();
+        self.record_partial_cache_hit(cached_blocks, filter);
 
         // Convert cached logs to JSON
         let mut all_logs: Vec<serde_json::Value> = log_records_with_ids

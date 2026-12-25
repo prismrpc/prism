@@ -312,7 +312,7 @@ impl HealthChecker {
             Some(serde_json::json!([block, false])),
             serde_json::Value::Number(3.into()),
         );
-        let response = upstream.send_request(&request).await.ok()?;
+        let response = upstream.send(&request).await.ok()?;
         Head::from_json(response.result.as_ref()?)
     }
 

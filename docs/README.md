@@ -226,8 +226,8 @@ Prometheus metrics available at `/metrics`:
 
 - `rpc_requests_total` - Total requests by method and upstream
 - `rpc_cache_hits_total` - Cache hits by method
-- `rpc_upstream_errors_total` - Upstream errors by provider
-- `rpc_latency_seconds` - Request latency histogram
+- `rpc_upstream_errors_by_type_total` - Upstream errors by provider and type
+- `rpc_request_duration_seconds` - Request latency histogram
 
 ## Testing Infrastructure
 

@@ -40,6 +40,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Methods that Prism does not support are counted in `/metrics` as `method="unsupported"`
 * `timeRange` in the admin API is limited to one year
 * Prism does not start with `admin_token = "***"`, which is what a configuration export without secrets contains
+* Alert rules for error rate, latency and cache hit rate judge the requests since the last evaluation, normally the last 30 seconds, instead of all requests since the start. Existing thresholds can therefore fire more often. With fewer than 10 requests nothing changes
+* An alert rule has at most one open alert. A lasting problem used to create a new one after every cooldown
+* Alert rules for an upstream that does not exist, and rates that are not between 0 and 1, are rejected with HTTP 400
+* `rpc_upstream_errors_by_type_total` has the name of the provider in the label `upstream` and counts every failed attempt. The label used to be always `upstream`. It is `none` if no provider could be asked
+* In the library, `MetricsSummary` and `RpcMetrics` no longer count upstream errors. Use `UpstreamEndpoint::failed_requests`. `MetricsSummary::failed_requests` and `MetricsCollector::request_totals` are new
 
 ### Added
 * `PrismRuntime::shutdown_handle` stops the runtime from another task, and `start_head_subscriptions` keeps the WebSocket subscriptions of all providers running
@@ -111,6 +116,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Every query of the admin API was sent to Prometheus, because the cached result was never found
 * A very long `timeRange` made requests to the admin API fail
 * The rate limiter of the admin API never forgot clients
+* Alerts for error rate, latency and cache hit rate came much too late or did not end after a problem was over, and the one for the cache hit rate fired without any requests
+* Alerts are resolved when the problem is over, or when their rule is disabled or deleted
+* Alerts for upstreams that are down were missed most of the time with the default `circuit_breaker_timeout_seconds`
+* An alert rule with the upstream ID that the admin API returns was accepted but never fired
+* An alert rule from the admin API can be sent back to change it. This used to fail because of the field `cooldown_seconds`
+* The audit log contains alerts that were resolved or dismissed in bulk
+* Without Prometheus, the error distribution in the admin API did not show which provider failed
+* The Grafana panels for upstream errors and reorganizations, the statistics for hedging and the share of partial cache hits were always empty, because nothing was recorded
+* If Prometheus cannot be reached, the admin API says so for the hedging statistics instead of showing zeros
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
 ## [Released]

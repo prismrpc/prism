@@ -8,7 +8,10 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use prism_core::alerts::{Alert, AlertCondition, AlertRule, AlertSeverity, AlertStatus};
+use prism_core::{
+    alerts::{Alert, AlertCondition, AlertRule, AlertSeverity, AlertStatus},
+    upstream::UpstreamManager,
+};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
@@ -45,6 +48,46 @@ fn validate_alert_rule(name: &str, cooldown_seconds: u64) -> Result<(), String> 
     Ok(())
 }
 
+/// Checks a condition and replaces the ID of an upstream by its name.
+///
+/// The IDs of configured upstreams are their positions, which change if another one is removed.
+///
+/// # Errors
+///
+/// Returns an error if the upstream does not exist or if a rate is not between 0 and 1.
+fn resolve_condition(
+    condition: AlertCondition,
+    upstreams: &UpstreamManager,
+) -> Result<AlertCondition, String> {
+    match condition {
+        AlertCondition::UpstreamUnhealthy { upstream_id } => {
+            let configs = upstreams.get_all_upstreams();
+            let is_known = |name: &str| configs.iter().any(|u| *u.config().name == *name);
+            if is_known(&upstream_id) {
+                return Ok(AlertCondition::UpstreamUnhealthy { upstream_id });
+            }
+            let by_position = || {
+                let upstream = configs.get(upstream_id.parse::<usize>().ok()?)?;
+                Some(upstream.config().name.to_string())
+            };
+            upstreams
+                .get_dynamic_upstream(&upstream_id)
+                .map(|upstream| upstream.name)
+                .filter(|name| is_known(name))
+                .or_else(by_position)
+                .map(|upstream_id| AlertCondition::UpstreamUnhealthy { upstream_id })
+                .ok_or_else(|| format!("Upstream '{upstream_id}' does not exist"))
+        }
+        AlertCondition::HighErrorRate { threshold } |
+        AlertCondition::CacheHitRateLow { threshold }
+            if !(0.0..=1.0).contains(&threshold) =>
+        {
+            Err(format!("Threshold {threshold} is not between 0.0 and 1.0"))
+        }
+        condition => Ok(condition),
+    }
+}
+
 // ========== Request/Response Types ==========
 
 /// Query parameters for listing alerts.
@@ -62,6 +105,7 @@ pub struct CreateAlertRuleRequest {
     pub condition: AlertCondition,
     pub severity: AlertSeverity,
     pub enabled: bool,
+    #[serde(alias = "cooldown_seconds")]
     pub cooldown_seconds: u64,
 }
 
@@ -73,6 +117,7 @@ pub struct UpdateAlertRuleRequest {
     pub condition: AlertCondition,
     pub severity: AlertSeverity,
     pub enabled: bool,
+    #[serde(alias = "cooldown_seconds")]
     pub cooldown_seconds: u64,
 }
 
@@ -263,6 +308,7 @@ pub async fn resolve_alert(
 )]
 pub async fn bulk_resolve_alerts(
     State(state): State<AdminState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<BulkAlertRequest>,
 ) -> impl IntoResponse {
     let alert_manager = &state.proxy_engine.get_alert_manager();
@@ -270,9 +316,11 @@ pub async fn bulk_resolve_alerts(
     let mut resolved_count = 0;
     for alert_id in &payload.ids {
         if alert_manager.resolve_alert(alert_id) {
+            audit::log_update("alert", alert_id, Some(addr), None);
             resolved_count += 1;
         }
     }
+    tracing::info!(count = resolved_count, "resolved alerts");
 
     Json(BulkAlertResponse { success: true, resolved: Some(resolved_count), dismissed: None })
 }
@@ -331,6 +379,7 @@ pub async fn dismiss_alert(
 )]
 pub async fn bulk_dismiss_alerts(
     State(state): State<AdminState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<BulkAlertRequest>,
 ) -> impl IntoResponse {
     let alert_manager = &state.proxy_engine.get_alert_manager();
@@ -338,9 +387,11 @@ pub async fn bulk_dismiss_alerts(
     let mut dismissed_count = 0;
     for alert_id in &payload.ids {
         if alert_manager.dismiss_alert(alert_id) {
+            audit::log_delete("alert", alert_id, Some(addr));
             dismissed_count += 1;
         }
     }
+    tracing::info!(count = dismissed_count, "dismissed alerts");
 
     Json(BulkAlertResponse { success: true, resolved: None, dismissed: Some(dismissed_count) })
 }
@@ -365,7 +416,7 @@ pub async fn list_rules(State(state): State<AdminState>) -> impl IntoResponse {
 
 /// POST /admin/alerts/rules
 ///
-/// Creates a new alert rule.
+/// Creates a new alert rule. Rules are kept in memory and are lost when Prism restarts.
 #[utoipa::path(
     post,
     path = "/admin/alerts/rules",
@@ -373,6 +424,7 @@ pub async fn list_rules(State(state): State<AdminState>) -> impl IntoResponse {
     request_body = CreateAlertRuleRequest,
     responses(
         (status = 200, description = "Alert rule created", body = AlertRule),
+        (status = 400, description = "Invalid rule, for example for an unknown upstream", body = crate::admin::types::AdminApiError),
         (status = 409, description = "Rule with same ID already exists", body = crate::admin::types::AdminApiError)
     )
 )]
@@ -389,13 +441,16 @@ pub async fn create_rule(
     validate_alert_rule(&payload.name, payload.cooldown_seconds)
         .map_err(AdminApiError::validation_error)?;
 
+    let condition = resolve_condition(payload.condition, state.proxy_engine.get_upstream_manager())
+        .map_err(AdminApiError::validation_error)?;
+
     // Generate a unique ID for the rule
     let rule_id = uuid::Uuid::new_v4().to_string();
 
     let rule = AlertRule::new(
         rule_id.clone(),
         payload.name.clone(),
-        payload.condition,
+        condition,
         payload.severity,
         payload.enabled,
         payload.cooldown_seconds,
@@ -431,6 +486,7 @@ pub async fn create_rule(
     request_body = UpdateAlertRuleRequest,
     responses(
         (status = 200, description = "Alert rule updated", body = AlertRule),
+        (status = 400, description = "Invalid rule, for example for an unknown upstream", body = crate::admin::types::AdminApiError),
         (status = 404, description = "Alert rule not found", body = crate::admin::types::AdminApiError)
     )
 )]
@@ -448,10 +504,21 @@ pub async fn update_rule(
     validate_alert_rule(&payload.name, payload.cooldown_seconds)
         .map_err(AdminApiError::validation_error)?;
 
+    let Some(current) = alert_manager.get_rule(&rule_id) else {
+        return Err(AdminApiError::rule_not_found(&rule_id));
+    };
+    // The upstream of an existing rule can be gone, and the rule can still be disabled
+    let condition = if payload.condition == current.condition {
+        payload.condition
+    } else {
+        resolve_condition(payload.condition, state.proxy_engine.get_upstream_manager())
+            .map_err(AdminApiError::validation_error)?
+    };
+
     let rule = AlertRule::new(
         rule_id.clone(),
         payload.name.clone(),
-        payload.condition,
+        condition,
         payload.severity,
         payload.enabled,
         payload.cooldown_seconds,

@@ -34,20 +34,22 @@ pub enum AlertStatus {
 pub enum AlertCondition {
     /// An upstream provider is unhealthy.
     UpstreamUnhealthy {
-        /// ID of the unhealthy upstream.
+        /// Name of the upstream. The admin API also accepts its ID and stores the name.
         upstream_id: String,
     },
-    /// Error rate exceeds threshold.
+    /// The share of failed requests exceeds the threshold. Judges the requests since the last
+    /// evaluation, if there were at least 10.
     HighErrorRate {
         /// Error rate threshold (0.0-1.0).
         threshold: f64,
     },
-    /// Average latency exceeds threshold.
+    /// The average latency of the requests since the last evaluation exceeds the threshold.
     HighLatency {
         /// Latency threshold in milliseconds.
         threshold_ms: u64,
     },
-    /// Cache hit rate is below threshold.
+    /// The share of requests since the last evaluation that were answered from the cache is
+    /// below the threshold.
     CacheHitRateLow {
         /// Hit rate threshold (0.0-1.0).
         threshold: f64,
@@ -69,7 +71,8 @@ pub struct AlertRule {
     pub severity: AlertSeverity,
     /// Whether this rule is currently enabled.
     pub enabled: bool,
-    /// Minimum seconds between consecutive alerts from this rule.
+    /// Minimum seconds between two alerts from this rule. While an alert is open, there is no
+    /// second one.
     pub cooldown_seconds: u64,
 }
 
@@ -133,9 +136,17 @@ impl Alert {
         }
     }
 
-    /// Marks the alert as resolved.
+    /// Returns `true` if the alert is not resolved yet.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.status != AlertStatus::Resolved
+    }
+
+    /// Marks the alert as resolved, unless it is already.
     pub fn resolve(&mut self) {
-        self.status = AlertStatus::Resolved;
-        self.resolved_at = Some(Utc::now());
+        if self.is_open() {
+            self.status = AlertStatus::Resolved;
+            self.resolved_at = Some(Utc::now());
+        }
     }
 }

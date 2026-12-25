@@ -286,7 +286,7 @@ The Admin API provides the following endpoint groups:
 | **Upstreams** | `/admin/upstreams/*` | List, create, update, delete upstreams; health checks; circuit breaker control |
 | **Cache** | `/admin/cache/*` | Statistics, hit rates, memory usage, cache invalidation |
 | **Metrics** | `/admin/metrics/*` | KPIs, latency percentiles, request volume, error distribution |
-| **Alerts** | `/admin/alerts/*` | Alert management, rule configuration, acknowledgment |
+| **Alerts** | `/admin/alerts/*` | Alert management, rule configuration, acknowledgment. Rules are lost on restart |
 | **API Keys** | `/admin/apikeys/*` | Key management (when auth is enabled) |
 | **Logs** | `/admin/logs/*` | Log querying and export |
 | **Config** | `/admin/config/*` | Configuration export and persistence |
