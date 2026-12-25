@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The limit of 10,000 blocks for `eth_getLogs` also applies to ranges such as `0x0` to `latest`, as soon as the chain tip is known
 * `eth_getLogs` requests for a range with many small gaps in the cache fetch neighboring gaps together. Such answers can have the cache status `MISS` instead of `PARTIAL`
 * A failed request is sent to up to two more providers, so it can take longer until a client gets an error
+* If a provider answers `null` for a block, a transaction or a receipt, one other provider is asked. Clients that wait for the receipt of a pending transaction therefore cause two requests to providers each time
 * `timeout_seconds` of a provider applies as configured, and requests for logs can take 30 seconds. Both used to end after 15 seconds. The timeout includes all retries for the same provider
 * The library no longer has `UpstreamManagerConfig::max_retries` and `retry_delay_ms`, which had no effect
 * The health check sends one more request to the provider with the highest block, or two if there were several new blocks since the last one
@@ -72,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The admin API can set the limits of a new API key and returns the limits of existing ones
 
 ### Fixed
+* Clients got `null` for existing transactions, receipts and blocks if the provider that was asked did not have them, for example because it only has recent data
 * Changes of several upstreams via the admin API at the same time no longer damage the file in which they are stored
 * The Grafana panel for circuit breaker transitions shows data
 * Documentation: batches go to `POST /`, there is no `/batch`. The names of environment variables are correct, for example `PRISM__SERVER__BIND_PORT`. Lists such as the providers can only be set in the configuration file

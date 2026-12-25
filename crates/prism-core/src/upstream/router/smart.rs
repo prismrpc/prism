@@ -1,6 +1,6 @@
 //! Smart adaptive routing strategy that combines all routing approaches.
 
-use super::{asks_for_head, extract_block_number, RoutingContext};
+use super::{asks_for_head, extract_block_number, may_exist_elsewhere, RoutingContext};
 use crate::{
     types::{JsonRpcRequest, JsonRpcResponse},
     upstream::{endpoint::UpstreamEndpoint, errors::UpstreamError},
@@ -9,13 +9,16 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// How many upstreams are tried for one request.
 const MAX_ATTEMPTS: usize = 3;
 
 /// After this time no further upstream is tried. Attempts that are running can still finish.
 const FAILOVER_WINDOW: Duration = Duration::from_secs(45);
+
+/// How long a second upstream may take to find what the first one does not have.
+const SECOND_OPINION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Smart router that automatically selects the best routing strategy.
 ///
@@ -25,7 +28,8 @@ const FAILOVER_WINDOW: Duration = Duration::from_secs(45);
 /// 3. Hedged requests (if enabled and scoring disabled)
 /// 4. Response-time-aware selection (fallback)
 ///
-/// Without consensus, a request that fails because of the upstream is sent to the next one.
+/// Without consensus, a request that fails because of the upstream is sent to the next one, and one
+/// more upstream is asked if the first one does not have the block, transaction or receipt.
 pub struct SmartRouter;
 
 impl SmartRouter {
@@ -220,6 +224,38 @@ impl SmartRouter {
         result
     }
 
+    /// Asks another upstream if the first one does not have what was requested.
+    ///
+    /// Keeps the first response if the other one does not have it either, fails or is too slow.
+    async fn with_second_opinion(
+        request: &JsonRpcRequest,
+        response: JsonRpcResponse,
+        ctx: &RoutingContext,
+    ) -> JsonRpcResponse {
+        if !may_exist_elsewhere(request, &response, ctx.chain_state.current_tip()) {
+            return response;
+        }
+        let mut others = ctx.get_capable_upstreams(request).await;
+        others.retain(|other| Some(&other.config().name) != response.serving_upstream.as_ref());
+        let Some(other) = Self::select_upstream(&others, ctx).await else {
+            return response;
+        };
+
+        let second = Self::send_to_upstream(&other, request, ctx);
+        match tokio::time::timeout(SECOND_OPINION_TIMEOUT, second).await {
+            Ok(Ok(second)) if second.result.as_ref().is_some_and(|r| !r.is_null()) => {
+                debug!(
+                    missing_at = response.serving_upstream.as_deref().unwrap_or("unknown"),
+                    found_at = %other.config().name,
+                    method = %request.method,
+                    "another upstream has the requested data"
+                );
+                second
+            }
+            _ => response,
+        }
+    }
+
     /// Routes a request to the appropriate upstream(s) and returns the response.
     ///
     /// Applies routing strategies in priority order:
@@ -245,19 +281,15 @@ impl SmartRouter {
             return Self::route_with_consensus(request, ctx).await;
         }
 
-        // Priority 2: Check if scoring is enabled
-        if ctx.scoring_engine.is_enabled() {
-            return Self::route_with_failover(request, ctx).await;
-        }
-
-        // Priority 3: Check if hedging is enabled
-        let hedge_config = ctx.hedger.get_config();
-        if hedge_config.enabled {
-            return Self::route_with_hedge(request, ctx).await;
-        }
-
-        // Priority 4: Fallback to simple response-time selection
-        Self::route_with_failover(request, ctx).await
+        // Priority 2 and 4: By score if scoring is enabled, or else by response time.
+        // Priority 3: Hedging, which is not used together with scoring.
+        let hedge = !ctx.scoring_engine.is_enabled() && ctx.hedger.get_config().enabled;
+        let response = if hedge {
+            Self::route_with_hedge(request, ctx).await?
+        } else {
+            Self::route_with_failover(request, ctx).await?
+        };
+        Ok(Self::with_second_opinion(request, response, ctx).await)
     }
 }
 

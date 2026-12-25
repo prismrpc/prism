@@ -75,6 +75,14 @@ An upstream that is avoided still gets requests if there is no other one.
 
 Errors that depend on the request do not count towards the circuit breaker, because a single client could take all upstreams out of rotation with them. The exception is `-32603`, which providers use for their own failures.
 
+### Missing Data
+
+**Location**: `with_second_opinion()` in `router/smart.rs`
+
+An upstream that lags behind or lacks old data answers `null` for blocks, transactions and receipts that exist. If the answer to `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash` or `eth_getTransactionReceipt` is `null`, one other upstream is asked. It has 5 seconds. If it does not have the data either, fails or takes too long, the client gets `null`.
+
+Tags and blocks above the known chain tip are not looked up twice. With consensus, the setting for empty answers applies instead.
+
 ## SmartRouter
 
 **Location**: `crates/prism-core/src/upstream/router/smart.rs`
