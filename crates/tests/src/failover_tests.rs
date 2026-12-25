@@ -11,6 +11,7 @@ use prism_core::{
     upstream::{
         circuit_breaker::CircuitBreakerState,
         errors::UpstreamError,
+        hedging::{HedgeConfig, HedgeExecutor},
         http_client::{HttpClient, HttpClientConfig},
         scoring::ScoringConfig,
         UpstreamEndpoint, UpstreamManager, UpstreamManagerBuilder,
@@ -38,6 +39,8 @@ enum Answer {
     Hang,
     /// Answers everything but `eth_call`.
     HangOnCalls,
+    /// A successful JSON-RPC response after this many milliseconds.
+    Slow(u64),
 }
 
 /// A provider that always answers in the same way, and counts the requests it gets.
@@ -71,6 +74,10 @@ impl Provider {
                         ),
                         Answer::Status(status) => (status, json!("no JSON-RPC response")),
                         Answer::HangOnCalls if request["method"] != "eth_call" => {
+                            (200, json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}))
+                        }
+                        Answer::Slow(ms) => {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
                             (200, json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}))
                         }
                         Answer::Hang | Answer::HangOnCalls => std::future::pending().await,
@@ -386,4 +393,93 @@ async fn own_connection_limit_does_not_count_against_the_provider() {
     assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Closed);
     assert!(endpoint.is_healthy().await);
     holding.abort();
+}
+
+/// Runs a request with hedging. A backup is asked if the first provider needs more than 100 ms.
+async fn hedged(
+    providers: &[&Provider],
+    max_parallel: usize,
+) -> (HedgeExecutor, Result<JsonRpcResponse, UpstreamError>) {
+    let hedger = HedgeExecutor::new(HedgeConfig {
+        enabled: true,
+        min_delay_ms: 100,
+        max_delay_ms: 100,
+        max_parallel,
+        ..HedgeConfig::default()
+    });
+    hedger.record_latency("a", 100);
+    let upstreams = manager(providers).get_all_upstreams().to_vec();
+    let result = hedger.execute_hedged(Arc::new(call()), upstreams).await;
+    (hedger, result)
+}
+
+#[tokio::test]
+async fn hedging_does_not_repeat_the_request_to_the_first_provider() {
+    let (a, b) = (Provider::start(Answer::Slow(400)).await, Provider::start(Answer::Hang).await);
+
+    for max_parallel in [1, 2] {
+        let start = Instant::now();
+        let (_, result) = hedged(&[&a, &b], max_parallel).await;
+        assert_eq!(served_by(&result), "a");
+        assert!(start.elapsed() < Duration::from_millis(490), "took {:?}", start.elapsed());
+    }
+    assert_eq!((a.requests(), b.requests()), (2, 1), "two calls, one of them with a backup");
+}
+
+#[tokio::test]
+async fn hedging_returns_errors_caused_by_the_request() {
+    let error = Answer::RpcError(200, -32602, "invalid argument 0");
+    let (a, b) = (Provider::start(error).await, Provider::start(ok()).await);
+
+    let (_, result) = hedged(&[&a, &b], 2).await;
+    assert!(matches!(result, Err(UpstreamError::RpcError(-32602, ..))), "{result:?}");
+    assert_eq!(b.requests(), 0, "the error is the same everywhere");
+}
+
+#[tokio::test]
+async fn hedging_returns_the_last_error_if_all_providers_fail() {
+    let limited = || Provider::start(Answer::RpcError(429, -32005, "rate limit exceeded"));
+    let (a, b, c) = (limited().await, limited().await, limited().await);
+
+    for max_parallel in [1, 2] {
+        let (_, result) = hedged(&[&a, &b, &c], max_parallel).await;
+        assert!(result.as_ref().is_err_and(UpstreamError::is_rate_limit), "{result:?}");
+    }
+    assert_eq!([a.requests(), b.requests(), c.requests()], [2, 2, 2]);
+}
+
+#[tokio::test]
+async fn failures_of_a_slow_provider_count_if_a_backup_answers() {
+    let (a, b) = (Provider::start(Answer::Slow(300)).await, Provider::start(ok()).await);
+    let (hedger, result) = hedged(&[&a, &b], 2).await;
+    assert_eq!(served_by(&result), "b");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let (_, _, _, average) = hedger.get_latency_stats("a").unwrap();
+    assert!(average >= 200, "the slow answer was not recorded");
+
+    // This provider hangs, and the timeout is 1 second
+    let hanging = Provider::start(Answer::Hang).await;
+    let (_, result) = hedged(&[&hanging, &b], 2).await;
+    assert_eq!(served_by(&result), "b");
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(hanging.requests() > 1, "the timeout should have started a health check");
+}
+
+#[tokio::test]
+async fn hedging_asks_the_fastest_provider_first_and_replaces_failed_ones() {
+    let (a, b) = (Provider::start(Answer::Slow(80)).await, Provider::start(Answer::Slow(5)).await);
+    let manager_ab = manager(&[&a, &b]);
+    manager_ab.update_hedge_config(HedgeConfig { enabled: true, ..HedgeConfig::default() });
+    for upstream in &*manager_ab.get_all_upstreams() {
+        assert!(upstream.health_check().await);
+    }
+    let before = a.requests();
+    assert_eq!(served_by(&manager_ab.send_request_auto(&call()).await), "b");
+    assert_eq!(a.requests(), before, "the slower provider should not have been asked");
+
+    // Nothing is known about the latency yet
+    let (a, b) = (Provider::start(Answer::Status(503)).await, Provider::start(ok()).await);
+    let manager_ab = manager(&[&a, &b]);
+    manager_ab.update_hedge_config(HedgeConfig { enabled: true, ..HedgeConfig::default() });
+    assert_eq!(served_by(&manager_ab.send_request_auto(&call()).await), "b");
 }

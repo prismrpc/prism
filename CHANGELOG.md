@@ -96,6 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The `data` of a provider's JSON-RPC error was removed. It can contain, for example, the block range that the provider suggests for `eth_getLogs`
 * Requests without parameters were sent to providers with `"params": null`, which JSON-RPC does not allow
 * A body that is not valid JSON is answered with a JSON-RPC error instead of plain text
+* With hedging, a slow request was cancelled and sent again to the same provider instead of only asking a second one, so it took longer than without hedging
+* With hedging, clients got "No healthy upstreams available" instead of the error of the provider, and a failed request was not sent to another provider if `max_parallel` was 1 or nothing was known about the latency
+* With hedging, the first provider in the configuration was always asked first, even if it was the slowest. Its failures were not counted if another provider answered
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
 ## [Released]
