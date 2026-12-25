@@ -134,6 +134,18 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
   - Tokens refill continuously, not in discrete intervals
   - If set, `rate_limit_max_tokens` must also be set
 
+### `dynamic_upstreams_file`
+
+- **Type**: String
+- **Default**: `db/dynamic_upstreams.json`
+- **Required**: No
+- **Description**: File in which Prism stores upstreams that were added via `POST /admin/upstreams`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart.
+- **Notes**:
+  - The file contains the full URLs of these upstreams, which often include API keys. Only its owner can read it
+  - A stored upstream is deleted at the start if the configuration has one with the same name
+  - Prism does not start if the file is not valid
+  - In Docker, `/app/db` has to be a volume
+
 ## Environment Variables
 
 All configuration settings can be overridden using environment variables with the `PRISM_` prefix. Use double underscores (`__`) as separators for nested fields.
@@ -152,6 +164,7 @@ The name can start with `PRISM_` or `PRISM__`. If both are set, `PRISM__` wins.
 | `PRISM_ADMIN__PROMETHEUS_URL` | `admin.prometheus_url` | String | `http://localhost:9090` |
 | `PRISM_ADMIN__RATE_LIMIT_MAX_TOKENS` | `admin.rate_limit_max_tokens` | Integer | `100` |
 | `PRISM_ADMIN__RATE_LIMIT_REFILL_RATE` | `admin.rate_limit_refill_rate` | Integer | `10` |
+| `PRISM_ADMIN__DYNAMIC_UPSTREAMS_FILE` | `admin.dynamic_upstreams_file` | String | `db/dynamic_upstreams.json` |
 
 ### Environment Variable Precedence
 

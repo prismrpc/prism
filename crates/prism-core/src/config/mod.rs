@@ -101,8 +101,8 @@ pub struct UpstreamProvider {
     #[serde(default)]
     pub wss_url: Option<String>,
 
-    /// Load balancing weight for this provider. Higher weights receive more traffic. Defaults to
-    /// `1`.
+    /// Load balancing weight for this provider. The one with the lowest response time divided by
+    /// its weight gets the requests. Defaults to `1`.
     #[serde(default = "default_weight")]
     pub weight: u32,
 
@@ -237,6 +237,11 @@ pub struct AdminConfig {
     /// Only used if `rate_limit_max_tokens` is set. Defaults to `Some(10)`.
     #[serde(default = "default_rate_limit_refill_rate")]
     pub rate_limit_refill_rate: Option<u32>,
+
+    /// File in which upstreams are stored that were added via the admin API. Defaults to
+    /// `db/dynamic_upstreams.json`. If it is empty, these upstreams are lost on restart.
+    #[serde(default = "default_dynamic_upstreams_file")]
+    pub dynamic_upstreams_file: String,
 }
 
 /// Reads settings from variables with a single underscore after `PRISM`, such as
@@ -269,6 +274,10 @@ fn default_instance_name() -> String {
 #[allow(clippy::unnecessary_wraps)]
 fn default_rate_limit_max_tokens() -> Option<u32> {
     Some(100)
+}
+
+fn default_dynamic_upstreams_file() -> String {
+    "db/dynamic_upstreams.json".to_string()
 }
 
 #[allow(clippy::unnecessary_wraps)]
@@ -449,6 +458,7 @@ impl Default for AdminConfig {
             admin_token: None,
             rate_limit_max_tokens: default_rate_limit_max_tokens(),
             rate_limit_refill_rate: default_rate_limit_refill_rate(),
+            dynamic_upstreams_file: default_dynamic_upstreams_file(),
         }
     }
 }

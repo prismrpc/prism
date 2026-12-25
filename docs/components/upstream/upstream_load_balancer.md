@@ -4,7 +4,7 @@
 
 The `LoadBalancer` manages and distributes RPC requests across multiple upstream Ethereum RPC endpoints with sophisticated selection strategies, health monitoring, and configurable timeout behavior. It serves as the core request routing component in Prism's upstream management system, providing:
 
-- **Multiple Selection Strategies**: Round-robin, response-time-aware, and weighted selection algorithms
+- **Multiple Selection Strategies**: Round-robin and response-time-aware selection, which takes weights into account
 - **Health-Aware Routing**: Automatically skips unhealthy endpoints and respects circuit breaker states
 - **High Concurrency Support**: Optimized for 85+ parallel requests with configurable lock timeouts
 - **Dynamic Endpoint Management**: Add/remove upstreams at runtime without downtime
@@ -174,8 +174,16 @@ if let Some(upstream) = balancer.get_next_healthy().await {
 1. Acquire read lock on upstreams list with timeout (500ms)
 2. Concurrently check health of ALL upstreams in parallel using `join_all()`
 3. For each healthy upstream, retrieve its health metrics
-4. Select upstream with lowest response time
+4. Select the upstream with the lowest response time divided by its weight
 5. If no upstream has response time recorded, return first healthy upstream
+
+**Weights**: an upstream with weight 2 is preferred until it takes twice as long as one with weight 1.
+```rust
+// Upstream A: 100 ms, weight 2 → about 50
+// Upstream B: 150 ms, weight 1 → about 150
+// Upstream C:  80 ms, weight 1 → about 80
+// Selected: upstream A
+```
 
 **Concurrent Health Checks** (lines 175-198):
 - Uses `futures::future::join_all()` to check all upstreams in parallel
@@ -200,51 +208,6 @@ if let Some(upstream) = balancer.get_next_healthy_by_response_time().await {
 - Critical requests requiring lowest latency
 - When upstream response times vary significantly
 - Production environments with performance monitoring
-
-### 3. Weighted Response-Time Selection
-
-**Method**: `get_next_healthy_weighted() -> Option<Arc<UpstreamEndpoint>>`
-
-**Location**: Lines 219-248
-
-**Algorithm**:
-1. Clone upstreams list and release lock (non-blocking approach)
-2. Iterate through each upstream sequentially
-3. For healthy upstreams, calculate score: `response_time / weight`
-4. Select upstream with lowest score
-5. If no response time available, use default: `1000ms / weight`
-
-**Scoring Formula** (lines 234-238):
-```rust
-let score = if let Some(response_time) = health.response_time_ms {
-    response_time as f64 / f64::from(config.weight)
-} else {
-    1000.0 / f64::from(config.weight)
-};
-```
-
-**Example**:
-```rust
-// Upstream A: response_time=100ms, weight=2 → score = 50.0
-// Upstream B: response_time=150ms, weight=1 → score = 150.0
-// Upstream C: response_time=80ms, weight=1 → score = 80.0
-// Selected: Upstream A (lowest score)
-
-if let Some(upstream) = balancer.get_next_healthy_weighted().await {
-    let response = upstream.send_request(&request).await?;
-}
-```
-
-**Characteristics**:
-- **Weight-aware**: Higher weight upstreams receive more traffic
-- **Performance-balanced**: Combines both weight and response time
-- **Sequential checks**: O(n) time complexity (no parallelization)
-- **Flexible prioritization**: Allows manual traffic distribution via weights
-
-**When to Use**:
-- When some upstreams have higher capacity than others
-- Gradual rollout of new upstreams (assign lower weights)
-- Cost optimization (route more traffic to cheaper providers)
 
 ---
 
@@ -409,26 +372,6 @@ if let Some(fastest_upstream) = balancer.get_next_healthy_by_response_time().awa
 }
 ```
 
-#### `get_next_healthy_weighted() -> Option<Arc<UpstreamEndpoint>>`
-
-Gets the next healthy upstream using weighted response time selection.
-
-**Location**: Lines 219-248
-
-**Returns**: `Some(upstream)` with best score (response_time / weight)
-
-**Lock Strategy** (line 221):
-- Clones upstreams list and releases lock immediately
-- Allows long-running health checks without holding lock
-
-**Example**:
-```rust
-// Balance between performance and capacity
-if let Some(upstream) = balancer.get_next_healthy_weighted().await {
-    let response = upstream.send_request(&request).await?;
-}
-```
-
 ---
 
 ### Upstream Queries
@@ -445,7 +388,7 @@ let all_upstreams = balancer.get_all_upstreams().await;
 for upstream in all_upstreams {
     println!("Upstream: {}", upstream.config().name);
     println!("  URL: {}", upstream.config().url);
-    println!("  Weight: {}", upstream.config().weight);
+    println!("  Weight: {}", upstream.weight());
 }
 ```
 
@@ -974,9 +917,9 @@ balancer.add_upstream(
     http_client.clone()
 ).await;
 
-// Use weighted selection
+// The response time is divided by the weight
 // Premium provider will be preferred if response times are similar
-if let Some(upstream) = balancer.get_next_healthy_weighted().await {
+if let Some(upstream) = balancer.get_next_healthy_by_response_time().await {
     // Premium provider score: 100ms / 3 = 33.3
     // Standard provider score: 100ms / 1 = 100.0
     // New provider score: 200ms / 1 = 200.0
@@ -1174,7 +1117,6 @@ let balancer = LoadBalancer::with_config(config);
 **Endpoint Selection**:
 - `get_next_healthy()`: O(1) best case (first upstream healthy), O(n) worst case
 - `get_next_healthy_by_response_time()`: O(1) due to concurrent health checks
-- `get_next_healthy_weighted()`: O(n) sequential health checks
 
 **Upstream Management**:
 - `add_upstream()`: O(1) amortized (Vec::push)
@@ -1214,7 +1156,6 @@ let balancer = LoadBalancer::with_config(config);
 **Throughput Characteristics**:
 - Round-robin: 100k+ requests/second (atomic operations only)
 - Response-time: Limited by concurrent health check overhead
-- Weighted: Similar to round-robin (sequential but fast health checks)
 
 ### Optimization Notes
 
@@ -1314,7 +1255,7 @@ For fine-grained control, you can access the load balancer directly:
 let balancer = manager.load_balancer();
 
 // Choose specific strategy
-let upstream = balancer.get_next_healthy_weighted().await
+let upstream = balancer.get_next_healthy_by_response_time().await
     .ok_or("No healthy upstreams")?;
 
 // Send request to selected upstream
@@ -1350,7 +1291,7 @@ let response = upstream.send_request(&request).await?;
 The `LoadBalancer` is a production-ready, high-performance component that provides:
 
 **Key Features**:
-1. **Multiple selection strategies**: Round-robin, response-time, and weighted algorithms
+1. **Multiple selection strategies**: Round-robin, and response time with weights
 2. **Health integration**: Automatic failover based on health checks and circuit breakers
 3. **High concurrency**: Optimized for 85+ parallel requests with timeout protection
 4. **Dynamic management**: Add/remove upstreams at runtime without downtime
@@ -1371,7 +1312,6 @@ The `LoadBalancer` is a production-ready, high-performance component that provid
 **When to Use Each Strategy**:
 - **Round-Robin**: Default choice for fair load distribution
 - **Response-Time**: Latency-critical requests requiring fastest upstream
-- **Weighted**: Capacity-aware distribution or gradual rollouts
 
 Key implementation details:
 1. Lock timeout strategy balances responsiveness with concurrency (lines 92-108)

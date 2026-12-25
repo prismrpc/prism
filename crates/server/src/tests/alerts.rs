@@ -8,6 +8,7 @@ use axum::http::Method;
 use prism_core::{
     alerts::{Alert, AlertSeverity},
     types::UpstreamConfig,
+    upstream::CreateUpstreamRequest,
 };
 use serde_json::{json, Value};
 use server::admin::{
@@ -47,7 +48,19 @@ fn unhealthy(upstream: &str) -> Value {
 #[tokio::test]
 async fn rules_store_the_name_of_an_upstream() {
     let servers = start().await;
-    for (id, name) in [("infura", "infura"), ("0", "alchemy"), ("1", "infura")] {
+    let added = servers
+        .engine
+        .get_upstream_manager()
+        .add_dynamic_upstream(CreateUpstreamRequest {
+            name: "added".to_string(),
+            url: "http://127.0.0.1:1".to_string(),
+            ws_url: None,
+            weight: 1,
+            chain_id: 1,
+            timeout_seconds: 30,
+        })
+        .expect("can be added");
+    for (id, name) in [("infura", "infura"), (added.id.as_str(), "added")] {
         let (status, created) =
             servers.admin(Method::POST, RULES, AUTH, Some(&rule(&unhealthy(id)))).await;
         assert_eq!(status, StatusCode::OK, "{created}");
@@ -60,7 +73,7 @@ async fn rules_that_cannot_work_are_rejected() {
     let servers = start().await;
     for condition in [
         unhealthy("typo"),
-        unhealthy("2"),
+        unhealthy("0"),
         json!({"type": "high_error_rate", "threshold": 50.0}),
         json!({"type": "cache_hit_rate_low", "threshold": -0.1}),
     ] {

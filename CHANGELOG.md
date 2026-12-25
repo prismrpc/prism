@@ -45,8 +45,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Alert rules for an upstream that does not exist, and rates that are not between 0 and 1, are rejected with HTTP 400
 * `rpc_upstream_errors_by_type_total` has the name of the provider in the label `upstream` and counts every failed attempt. The label used to be always `upstream`. It is `none` if no provider could be asked
 * In the library, `MetricsSummary` and `RpcMetrics` no longer count upstream errors. Use `UpstreamEndpoint::failed_requests`. `MetricsSummary::failed_requests` and `MetricsCollector::request_totals` are new
+* The weight of a provider counts. The one with the lowest response time divided by its weight gets the requests. `weight` used to have no effect, so **requests can go to other providers if your weights differ**
+* The admin API uses stable IDs for upstreams, a UUID for added ones and the name for configured ones. They used to be positions in the list, and changing or deleting needed another ID
+* Upstreams that are added via the admin API are stored in `db/dynamic_upstreams.json` and still exist after a restart. `admin.dynamic_upstreams_file` changes the file, and an empty value turns this off
+* `POST /admin/config/persist` always writes to this file. Requests with `path` are rejected, and the response no longer contains `backupCreated`
+* In the library, `LoadBalancer::get_next_healthy_weighted`, `UpstreamSource` and `DynamicUpstreamRegistry::initialize_config_upstreams`, `is_config_upstream` and `get_source` no longer exist
 
 ### Added
+* `enabled` in the list of upstreams in the admin API, which also contains disabled ones
 * `PrismRuntime::shutdown_handle` stops the runtime from another task, and `start_head_subscriptions` keeps the WebSocket subscriptions of all providers running
 * `prism-cli auth create --scope` creates keys for the admin API. `auth list` shows scope and methods
 * `prism-cli auth stats` shows the usage of each key. It used to print only a heading
@@ -125,6 +131,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Without Prometheus, the error distribution in the admin API did not show which provider failed
 * The Grafana panels for upstream errors and reorganizations, the statistics for hedging and the share of partial cache hits were always empty, because nothing was recorded
 * If Prometheus cannot be reached, the admin API says so for the hedging statistics instead of showing zeros
+* Changing or deleting an upstream via the admin API could remove a configured one with the same name until the next restart. Names have to be unique now
+* An upstream that was disabled via the admin API still got requests
+* Changing the weight of an upstream reset its health and circuit breaker
+* After resetting its circuit breaker, a recovered upstream got no requests until the next health check
+* `POST /admin/config/persist` could overwrite any file that Prism can write, and it failed without a body
+* The configuration export ignored the parameters `include_secrets` and `dynamic_only` from its documentation, and contained wrong circuit breaker settings for added upstreams
+* `/admin/system/info` showed a wrong maximum batch size and WebSocket support that does not exist, and `/admin/system/settings` a `keepAliveTimeout` that does not exist
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
 ## [Released]

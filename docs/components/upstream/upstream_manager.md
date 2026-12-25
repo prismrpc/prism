@@ -37,7 +37,7 @@ UpstreamManager
 
 1. **LoadBalancer** (`Arc<LoadBalancer>`)
    - Maintains the pool of upstream endpoints
-   - Implements multiple selection strategies (round-robin, response-time-aware, weighted)
+   - Implements multiple selection strategies (round-robin, response time with weights)
    - Provides health-aware endpoint selection
    - Location: Line 19 (manager.rs)
 
@@ -1165,7 +1165,7 @@ let _ = health_handle.await;
 **File**: `crates/prism-core/src/upstream/load_balancer.rs`
 
 - Manages pool of UpstreamEndpoint instances
-- Implements selection strategies (round-robin, response-time, weighted)
+- Implements selection strategies (round-robin, response time with weights)
 - Provides timeout-protected lock acquisition
 - Maintains circuit breaker status for all upstreams
 

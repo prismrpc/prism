@@ -1,12 +1,18 @@
 //! Dynamic upstream registry for tracking dynamically-added upstreams.
 //!
-//! This module provides a registry to distinguish between upstreams loaded from config
-//! and those added via the admin API at runtime. Dynamic upstreams are persisted to disk
-//! for restart survival.
+//! Dynamic upstreams are added via the admin API at runtime. They are stored in a file, so that
+//! they are still there after a restart.
 
+use crate::types::UpstreamConfig;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use tracing::{debug, error, info};
 
 /// Configuration for a dynamically-added upstream.
@@ -27,24 +33,36 @@ pub struct DynamicUpstreamConfig {
     pub updated_at: String,
 }
 
-/// Source of an upstream configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UpstreamSource {
-    /// Loaded from TOML configuration file.
-    Config,
-    /// Added via admin API at runtime (dynamic).
-    Dynamic,
+impl DynamicUpstreamConfig {
+    /// Failures after which the circuit breaker of a dynamic upstream opens.
+    pub const CIRCUIT_BREAKER_THRESHOLD: u32 = 5;
+    /// Seconds until a dynamic upstream is tried again after its circuit breaker opened.
+    pub const CIRCUIT_BREAKER_TIMEOUT_SECONDS: u64 = 60;
+
+    /// Returns the configuration for the load balancer.
+    #[must_use]
+    pub fn to_upstream_config(&self) -> UpstreamConfig {
+        UpstreamConfig {
+            name: Arc::from(self.name.as_str()),
+            url: self.url.clone(),
+            ws_url: self.ws_url.clone(),
+            weight: self.weight,
+            chain_id: self.chain_id,
+            timeout_seconds: self.timeout_seconds,
+            supports_websocket: self.ws_url.is_some(),
+            circuit_breaker_threshold: Self::CIRCUIT_BREAKER_THRESHOLD,
+            circuit_breaker_timeout_seconds: Self::CIRCUIT_BREAKER_TIMEOUT_SECONDS,
+        }
+    }
 }
 
 /// Registry for tracking dynamically-added upstreams.
 ///
-/// Maintains separation between config-based and dynamically-added upstreams,
-/// providing persistence for dynamic upstreams.
+/// It only knows dynamic upstreams. `UpstreamManager` makes sure that they do not use the name of
+/// a configured one.
 pub struct DynamicUpstreamRegistry {
     /// Dynamically-added upstreams indexed by ID.
     dynamic_upstreams: RwLock<HashMap<String, DynamicUpstreamConfig>>,
-    /// Names of upstreams from config (for source checking).
-    config_upstream_names: RwLock<Vec<String>>,
     /// Optional file path for persistence.
     storage_path: Option<PathBuf>,
 }
@@ -57,20 +75,13 @@ impl DynamicUpstreamRegistry {
     /// * `storage_path` - Optional path to JSON file for persisting dynamic upstreams
     #[must_use]
     pub fn new(storage_path: Option<PathBuf>) -> Self {
-        Self {
-            dynamic_upstreams: RwLock::new(HashMap::new()),
-            config_upstream_names: RwLock::new(Vec::new()),
-            storage_path,
-        }
+        Self { dynamic_upstreams: RwLock::new(HashMap::new()), storage_path }
     }
 
-    /// Initializes the registry with config upstream names.
-    ///
-    /// This should be called during startup after loading config upstreams.
-    pub fn initialize_config_upstreams(&self, names: Vec<String>) {
-        let mut config_names = self.config_upstream_names.write();
-        *config_names = names;
-        debug!(count = config_names.len(), "initialized config upstream names");
+    /// Returns the file in which dynamic upstreams are stored, if there is one.
+    #[must_use]
+    pub fn storage_path(&self) -> Option<&Path> {
+        self.storage_path.as_deref()
     }
 
     /// Adds a dynamic upstream to the registry.
@@ -79,33 +90,16 @@ impl DynamicUpstreamRegistry {
     ///
     /// Returns an error if:
     /// - An upstream with the same name already exists
-    /// - The upstream ID conflicts with an existing dynamic upstream
-    /// - Persistence fails
     pub fn add(&self, config: &DynamicUpstreamConfig) -> Result<String, String> {
-        // Check if name conflicts with config upstreams
-        if self.is_config_upstream(&config.name) {
-            return Err(format!(
-                "Cannot add dynamic upstream '{}': name conflicts with config upstream",
-                config.name
-            ));
-        }
-
-        // Check if name conflicts with existing dynamic upstreams
+        let id = config.id.clone();
         {
-            let upstreams = self.dynamic_upstreams.read();
+            let mut upstreams = self.dynamic_upstreams.write();
             if upstreams.values().any(|u| u.name == config.name) {
                 return Err(format!(
                     "Cannot add dynamic upstream '{}': name already exists",
                     config.name
                 ));
             }
-        }
-
-        let id = config.id.clone();
-
-        // Add to registry
-        {
-            let mut upstreams = self.dynamic_upstreams.write();
             upstreams.insert(id.clone(), config.clone());
         }
 
@@ -125,36 +119,15 @@ impl DynamicUpstreamRegistry {
     ///
     /// Returns an error if:
     /// - The upstream ID doesn't exist
-    /// - The new name conflicts with another upstream
-    /// - Persistence fails
+    /// - The new name conflicts with another dynamic upstream
     pub fn update(&self, id: &str, updates: DynamicUpstreamUpdate) -> Result<(), String> {
-        // Check for name conflicts first, before acquiring write lock
+        let mut upstreams = self.dynamic_upstreams.write();
+
         if let Some(ref new_name) = updates.name {
-            let upstreams = self.dynamic_upstreams.read();
-
-            // Get current name
-            let current_name = upstreams
-                .get(id)
-                .map(|u| u.name.clone())
-                .ok_or_else(|| format!("Dynamic upstream '{id}' not found"))?;
-
-            if new_name != &current_name {
-                // Check config upstreams
-                if self.is_config_upstream(new_name) {
-                    return Err(format!(
-                        "Cannot rename to '{new_name}': conflicts with config upstream"
-                    ));
-                }
-
-                // Check other dynamic upstreams
-                if upstreams.values().any(|u| u.id != id && &u.name == new_name) {
-                    return Err(format!("Cannot rename to '{new_name}': name already exists"));
-                }
+            if upstreams.values().any(|u| u.id != id && &u.name == new_name) {
+                return Err(format!("Cannot rename to '{new_name}': name already exists"));
             }
         }
-
-        // Now acquire write lock and apply updates
-        let mut upstreams = self.dynamic_upstreams.write();
 
         let config = upstreams
             .get_mut(id)
@@ -221,33 +194,18 @@ impl DynamicUpstreamRegistry {
         upstreams.get(id).cloned()
     }
 
-    /// Lists all dynamic upstreams.
+    /// Gets a dynamic upstream by name.
+    #[must_use]
+    pub fn get_by_name(&self, name: &str) -> Option<DynamicUpstreamConfig> {
+        self.dynamic_upstreams.read().values().find(|u| u.name == name).cloned()
+    }
+
+    /// Lists all dynamic upstreams, oldest first.
     #[must_use]
     pub fn list_all(&self) -> Vec<DynamicUpstreamConfig> {
-        let upstreams = self.dynamic_upstreams.read();
-        upstreams.values().cloned().collect()
-    }
-
-    /// Checks if an upstream name belongs to a config upstream.
-    #[must_use]
-    pub fn is_config_upstream(&self, name: &str) -> bool {
-        let config_names = self.config_upstream_names.read();
-        config_names.contains(&name.to_string())
-    }
-
-    /// Determines the source of an upstream by name.
-    #[must_use]
-    pub fn get_source(&self, name: &str) -> Option<UpstreamSource> {
-        if self.is_config_upstream(name) {
-            Some(UpstreamSource::Config)
-        } else {
-            let upstreams = self.dynamic_upstreams.read();
-            if upstreams.values().any(|u| u.name == name) {
-                Some(UpstreamSource::Dynamic)
-            } else {
-                None
-            }
-        }
+        let mut upstreams: Vec<_> = self.dynamic_upstreams.read().values().cloned().collect();
+        upstreams.sort_by(|a, b| (&a.created_at, &a.id).cmp(&(&b.created_at, &b.id)));
+        upstreams
     }
 
     /// Loads dynamic upstreams from disk.
@@ -284,7 +242,7 @@ impl DynamicUpstreamRegistry {
         Ok(())
     }
 
-    /// Saves dynamic upstreams to disk.
+    /// Saves dynamic upstreams to disk. This also happens after every change.
     ///
     /// # Errors
     ///
@@ -294,9 +252,7 @@ impl DynamicUpstreamRegistry {
             return Ok(()); // No storage path configured
         };
 
-        let upstreams = self.dynamic_upstreams.read();
-        let configs: Vec<DynamicUpstreamConfig> = upstreams.values().cloned().collect();
-        drop(upstreams);
+        let configs = self.list_all();
 
         // Create parent directory if needed
         if let Some(parent) = path.parent() {
@@ -306,7 +262,16 @@ impl DynamicUpstreamRegistry {
         let contents = serde_json::to_string_pretty(&configs)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
-        fs::write(path, contents)?;
+        // A crash must not leave half a file, and URLs often contain keys
+        let temp_path = path.with_extension("tmp");
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&temp_path)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temp_path, path)?;
 
         debug!(
             count = configs.len(),
@@ -374,18 +339,6 @@ mod tests {
     }
 
     #[test]
-    fn test_config_upstream_conflict() {
-        let registry = DynamicUpstreamRegistry::new(None);
-        registry.initialize_config_upstreams(vec!["config-upstream".to_string()]);
-
-        let config = create_test_config("1", "config-upstream");
-        let result = registry.add(&config);
-
-        assert!(result.is_err());
-        assert!(result.unwrap_err().contains("conflicts with config upstream"));
-    }
-
-    #[test]
     fn test_update_upstream() {
         let registry = DynamicUpstreamRegistry::new(None);
         let config = create_test_config("1", "test-upstream");
@@ -434,19 +387,6 @@ mod tests {
     }
 
     #[test]
-    fn test_get_source() {
-        let registry = DynamicUpstreamRegistry::new(None);
-        registry.initialize_config_upstreams(vec!["config-upstream".to_string()]);
-
-        let config = create_test_config("1", "dynamic-upstream");
-        registry.add(&config).unwrap();
-
-        assert_eq!(registry.get_source("config-upstream"), Some(UpstreamSource::Config));
-        assert_eq!(registry.get_source("dynamic-upstream"), Some(UpstreamSource::Dynamic));
-        assert_eq!(registry.get_source("non-existent"), None);
-    }
-
-    #[test]
     fn test_persistence() {
         let temp_dir = TempDir::new().unwrap();
         let storage_path = temp_dir.path().join("dynamic_upstreams.json");
@@ -467,5 +407,18 @@ mod tests {
             assert_eq!(upstreams.len(), 1);
             assert_eq!(upstreams[0].name, "test-upstream");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_owner_can_read_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("new/upstreams.json");
+        let registry = DynamicUpstreamRegistry::new(Some(path.clone()));
+        registry.add(&create_test_config("1", "test-upstream")).unwrap();
+
+        assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

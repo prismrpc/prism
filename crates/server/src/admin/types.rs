@@ -73,7 +73,7 @@ pub struct SystemInfo {
 pub struct Capabilities {
     pub supports_web_socket: bool,
     pub supports_batch: bool,
-    pub max_batch_size: u32,
+    pub max_batch_size: usize,
 }
 
 /// Simple health check response.
@@ -91,7 +91,6 @@ pub struct ServerSettings {
     pub port: u16,
     pub max_concurrent_requests: usize,
     pub request_timeout: u64,
-    pub keep_alive_timeout: u64,
 }
 
 /// Request body for updating server settings.
@@ -122,6 +121,8 @@ pub struct Upstream {
     pub id: String,
     pub name: String,
     pub url: String,
+    /// Whether the upstream is used. Disabled upstreams are always `unhealthy`.
+    pub enabled: bool,
     pub status: UpstreamStatus,
     pub circuit_breaker_state: CircuitBreakerState,
     pub composite_score: f64,

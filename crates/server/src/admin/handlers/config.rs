@@ -3,22 +3,22 @@
 #![allow(clippy::missing_errors_doc)]
 
 use axum::{
-    extract::{Query, State},
+    extract::{rejection::JsonRejection, ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::net::SocketAddr;
 use utoipa::ToSchema;
 
-use crate::admin::AdminState;
+use crate::admin::{audit, AdminState};
 use prism_core::{
     config::{
         AdminConfig, AuthConfig, CacheConfig, HealthCheckConfig, LoggingConfig, MetricsConfig,
         ServerConfig, UpstreamProvider, UpstreamsConfig,
     },
-    upstream::{ConsensusConfig, HedgeConfig, ScoringConfig},
+    upstream::{ConsensusConfig, DynamicUpstreamConfig, HedgeConfig, ScoringConfig},
     utils::{mask_url, MASKED},
 };
 
@@ -31,11 +31,11 @@ pub struct ConfigExportQuery {
     pub format: String,
 
     /// Include unmasked secrets (credentials in URLs and the admin token). Defaults to false.
-    #[serde(default)]
+    #[serde(default, alias = "include_secrets")]
     pub include_secrets: bool,
 
     /// Export only dynamic/runtime upstreams. Defaults to false.
-    #[serde(default)]
+    #[serde(default, alias = "dynamic_only")]
     pub dynamic_only: bool,
 }
 
@@ -97,7 +97,7 @@ impl ConfigExport {
     /// * `dynamic_only` - Whether to export only dynamic upstreams
     fn from_app_config(
         app_config: &prism_core::config::AppConfig,
-        dynamic_upstreams: Vec<prism_core::upstream::DynamicUpstreamConfig>,
+        dynamic_upstreams: Vec<DynamicUpstreamConfig>,
         include_secrets: bool,
         dynamic_only: bool,
     ) -> Self {
@@ -123,8 +123,9 @@ impl ConfigExport {
                 wss_url: dynamic_upstream.ws_url,
                 weight: dynamic_upstream.weight,
                 timeout_seconds: dynamic_upstream.timeout_seconds,
-                circuit_breaker_threshold: 2, // Default from config
-                circuit_breaker_timeout_seconds: 1, // Default from config
+                circuit_breaker_threshold: DynamicUpstreamConfig::CIRCUIT_BREAKER_THRESHOLD,
+                circuit_breaker_timeout_seconds:
+                    DynamicUpstreamConfig::CIRCUIT_BREAKER_TIMEOUT_SECONDS,
             });
         }
 
@@ -167,8 +168,8 @@ impl ConfigExport {
     tag = "Config",
     params(
         ("format" = Option<String>, Query, description = "Export format: 'toml' or 'json' (default: toml)"),
-        ("include_secrets" = Option<bool>, Query, description = "Include unmasked secrets (default: false)"),
-        ("dynamic_only" = Option<bool>, Query, description = "Export only dynamic/runtime upstreams (default: false)")
+        ("includeSecrets" = Option<bool>, Query, description = "Include unmasked secrets (default: false)"),
+        ("dynamicOnly" = Option<bool>, Query, description = "Export only dynamic/runtime upstreams (default: false)")
     ),
     responses(
         (status = 200, description = "Configuration exported successfully"),
@@ -257,17 +258,11 @@ pub async fn export_config(
 }
 
 /// Request body for config persist endpoint.
-#[derive(Debug, Clone, Deserialize, ToSchema)]
-#[serde(rename_all = "camelCase")]
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
 pub struct PersistConfigRequest {
-    /// Path to persist the dynamic upstreams JSON file.
-    /// Defaults to "`data/dynamic_upstreams.json`".
-    #[serde(default = "default_persist_path")]
-    pub path: String,
-}
-
-fn default_persist_path() -> String {
-    "data/dynamic_upstreams.json".to_string()
+    /// No longer supported. The file is the setting `admin.dynamic_upstreams_file`.
+    #[serde(default)]
+    pub path: Option<String>,
 }
 
 /// Response for config persist operation.
@@ -277,156 +272,115 @@ pub struct PersistConfigResponse {
     pub success: bool,
     pub upstreams_persisted: usize,
     pub path: String,
-    pub backup_created: bool,
+}
+
+/// Rejects requests that want to choose the file. A body is not needed.
+fn check_persist_request(
+    body: Result<Json<Option<PersistConfigRequest>>, JsonRejection>,
+) -> Result<(), String> {
+    match body {
+        Ok(Json(Some(PersistConfigRequest { path: Some(_) }))) => {
+            Err("The path cannot be chosen. Use the setting admin.dynamic_upstreams_file"
+                .to_string())
+        }
+        // Most clients do not set this content type if they send no body
+        Ok(_) | Err(JsonRejection::MissingJsonContentType(_)) => Ok(()),
+        Err(rejection) => Err(rejection.body_text()),
+    }
 }
 
 /// POST /admin/config/persist
 ///
-/// Persists dynamic upstreams to a JSON file for persistence across restarts.
-/// Creates a backup of the existing file if it exists.
+/// Stores the dynamic upstreams in the file from the setting `admin.dynamic_upstreams_file`. This
+/// also happens after every change, so it is only needed if the file could not be written before.
 #[utoipa::path(
     post,
     path = "/admin/config/persist",
     tag = "Config",
-    request_body(content = Option<PersistConfigRequest>, description = "Optional persist configuration"),
+    request_body(content = Option<PersistConfigRequest>, description = "Not needed"),
     responses(
         (status = 200, description = "Dynamic upstreams persisted successfully", body = PersistConfigResponse),
+        (status = 400, description = "The request contains a path, or no file is configured"),
         (status = 500, description = "Failed to persist configuration")
     )
 )]
-#[allow(clippy::too_many_lines)]
 pub async fn persist_config(
     State(state): State<AdminState>,
     headers: HeaderMap,
-    Json(request): Json<Option<PersistConfigRequest>>,
-) -> Result<impl IntoResponse, (StatusCode, String)> {
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    body: Result<Json<Option<PersistConfigRequest>>, JsonRejection>,
+) -> Result<Json<PersistConfigResponse>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
-    // Use default path if not provided
-    let persist_path = request.as_ref().map_or_else(default_persist_path, |r| r.path.clone());
+    check_persist_request(body).map_err(|reason| (StatusCode::BAD_REQUEST, reason))?;
 
-    tracing::info!(
-        correlation_id = ?correlation_id,
-        path = %persist_path,
-        "config persist requested"
-    );
-
-    // Get dynamic upstreams from the registry
-    let dynamic_registry = state.proxy_engine.get_upstream_manager().get_dynamic_registry();
-    let dynamic_upstreams = dynamic_registry.list_all();
-
-    let upstreams_count = dynamic_upstreams.len();
-
-    // Serialize to JSON
-    let json_data = serde_json::to_string_pretty(&dynamic_upstreams).map_err(|e| {
-        tracing::error!(
-            correlation_id = ?correlation_id,
-            error = %e,
-            "failed to serialize dynamic upstreams to JSON"
-        );
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed to serialize dynamic upstreams to JSON: {e}"),
-        )
-    })?;
-
-    // Ensure the directory exists
-    let path = PathBuf::from(&persist_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| {
-            tracing::error!(
-                correlation_id = ?correlation_id,
-                error = %e,
-                directory = ?parent,
-                "failed to create data directory"
-            );
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create data directory: {e}"))
-        })?;
-    }
-
-    // Create backup if file exists
-    let backup_created = if path.exists() {
-        let backup_path = path.with_extension("json.bak");
-        std::fs::rename(&path, &backup_path).map_err(|e| {
-            tracing::error!(
-                correlation_id = ?correlation_id,
-                error = %e,
-                from = ?path,
-                to = ?backup_path,
-                "failed to create backup file"
-            );
-            (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to create backup file: {e}"))
-        })?;
-        tracing::info!(
-            correlation_id = ?correlation_id,
-            backup_path = ?backup_path,
-            "created backup of existing file"
-        );
-        true
-    } else {
-        false
+    let registry = state.proxy_engine.get_upstream_manager().get_dynamic_registry();
+    let Some(path) = registry.storage_path().map(|path| path.display().to_string()) else {
+        let reason = "The setting admin.dynamic_upstreams_file is empty";
+        return Err((StatusCode::BAD_REQUEST, reason.to_string()));
     };
-
-    // Write to temp file then rename for atomic operation
-    let temp_path = path.with_extension("json.tmp");
-    std::fs::write(&temp_path, &json_data).map_err(|e| {
+    registry.save_to_disk().map_err(|e| {
         tracing::error!(
             correlation_id = ?correlation_id,
             error = %e,
-            temp_path = ?temp_path,
-            "failed to write temporary file"
+            path = %path,
+            "failed to store dynamic upstreams"
         );
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to write temporary file: {e}"))
+        (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to write '{path}': {e}"))
     })?;
 
-    // Atomic rename
-    std::fs::rename(&temp_path, &path).map_err(|e| {
-        tracing::error!(
-            correlation_id = ?correlation_id,
-            error = %e,
-            from = ?temp_path,
-            to = ?path,
-            "failed to rename temporary file to final path"
-        );
-        (StatusCode::INTERNAL_SERVER_ERROR, format!("Failed to rename temporary file: {e}"))
-    })?;
-
+    let upstreams_persisted = registry.list_all().len();
+    audit::log_update("dynamic_upstreams_file", &path, Some(addr), None);
     tracing::info!(
         correlation_id = ?correlation_id,
-        path = %persist_path,
-        upstreams_count = upstreams_count,
-        backup_created = backup_created,
-        "dynamic upstreams persisted successfully"
+        path = %path,
+        upstreams_persisted,
+        "dynamic upstreams persisted"
     );
 
-    // Audit log the operation
-    if let Some(_api_key_repo) = &state.api_key_repo {
-        // Note: In a real implementation, we'd extract the admin user/key from auth middleware
-        // For now, we log it as an admin operation
-        tracing::info!(
-            correlation_id = ?correlation_id,
-            action = "config.persist",
-            upstreams_count = upstreams_count,
-            path = %persist_path,
-            "audit: config persist operation"
-        );
-    }
-
-    Ok((
-        StatusCode::OK,
-        Json(PersistConfigResponse {
-            success: true,
-            upstreams_persisted: upstreams_count,
-            path: persist_path,
-            backup_created,
-        }),
-    ))
+    Ok(Json(PersistConfigResponse { success: true, upstreams_persisted, path }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::Body,
+        extract::{FromRequest, Request},
+    };
     use prism_core::config::AppConfig;
+
+    #[test]
+    fn test_export_accepts_both_spellings_of_its_parameters() {
+        for query in
+            ["includeSecrets=true&dynamicOnly=true", "include_secrets=true&dynamic_only=true"]
+        {
+            let uri = format!("/admin/config/export?{query}").parse().expect("valid URI");
+            let Query(query) = Query::<ConfigExportQuery>::try_from_uri(&uri).expect("valid query");
+            assert!(query.include_secrets && query.dynamic_only);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_persist_needs_no_body_and_rejects_a_path() {
+        let check = |content_type: Option<&'static str>, body: &'static str| async move {
+            let mut request = Request::builder().method("POST");
+            if let Some(content_type) = content_type {
+                request = request.header("Content-Type", content_type);
+            }
+            let request = request.body(Body::from(body)).expect("valid request");
+            check_persist_request(Json::from_request(request, &()).await)
+        };
+
+        assert_eq!(check(None, "").await, Ok(()));
+        assert_eq!(check(Some("application/x-www-form-urlencoded"), "").await, Ok(()));
+        for body in ["null", "{}", r#"{"path": null}"#] {
+            assert_eq!(check(Some("application/json"), body).await, Ok(()), "{body}");
+        }
+        for body in [r#"{"path": "config.toml"}"#, "no JSON"] {
+            assert!(check(Some("application/json"), body).await.is_err(), "{body}");
+        }
+    }
 
     #[test]
     fn test_export_contains_secrets_only_on_request() {

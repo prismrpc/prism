@@ -28,7 +28,7 @@ Defines the configuration for an RPC provider endpoint.
 | `ws_url` | `Option<String>` | WebSocket URL for subscriptions (optional) |
 | `name` | `String` | Unique identifier for the upstream provider |
 | `chain_id` | `u64` | Ethereum chain ID (e.g., 1 for mainnet, 11155111 for sepolia) |
-| `weight` | `u32` | Load balancing weight (higher = more requests) |
+| `weight` | `u32` | Load balancing weight at the start, see `UpstreamEndpoint::weight()` |
 | `timeout_seconds` | `u64` | Default timeout for requests in seconds |
 | `supports_websocket` | `bool` | Whether this endpoint supports WebSocket subscriptions |
 | `circuit_breaker_threshold` | `u32` | Number of failures before circuit breaker opens |

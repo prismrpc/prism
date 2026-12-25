@@ -50,8 +50,6 @@ fn validate_alert_rule(name: &str, cooldown_seconds: u64) -> Result<(), String> 
 
 /// Checks a condition and replaces the ID of an upstream by its name.
 ///
-/// The IDs of configured upstreams are their positions, which change if another one is removed.
-///
 /// # Errors
 ///
 /// Returns an error if the upstream does not exist or if a rate is not between 0 and 1.
@@ -61,20 +59,7 @@ fn resolve_condition(
 ) -> Result<AlertCondition, String> {
     match condition {
         AlertCondition::UpstreamUnhealthy { upstream_id } => {
-            let configs = upstreams.get_all_upstreams();
-            let is_known = |name: &str| configs.iter().any(|u| *u.config().name == *name);
-            if is_known(&upstream_id) {
-                return Ok(AlertCondition::UpstreamUnhealthy { upstream_id });
-            }
-            let by_position = || {
-                let upstream = configs.get(upstream_id.parse::<usize>().ok()?)?;
-                Some(upstream.config().name.to_string())
-            };
-            upstreams
-                .get_dynamic_upstream(&upstream_id)
-                .map(|upstream| upstream.name)
-                .filter(|name| is_known(name))
-                .or_else(by_position)
+            super::upstreams::resolve_name(upstreams, &upstream_id)
                 .map(|upstream_id| AlertCondition::UpstreamUnhealthy { upstream_id })
                 .ok_or_else(|| format!("Upstream '{upstream_id}' does not exist"))
         }

@@ -75,9 +75,7 @@ pub use consensus::{
     ConsensusConfig, ConsensusEngine, ConsensusMetadata, ConsensusResult, DisputeBehavior,
     FailureBehavior, LowParticipantsBehavior, ResponseGroup, SelectionMethod,
 };
-pub use dynamic_registry::{
-    DynamicUpstreamConfig, DynamicUpstreamRegistry, DynamicUpstreamUpdate, UpstreamSource,
-};
+pub use dynamic_registry::{DynamicUpstreamConfig, DynamicUpstreamRegistry, DynamicUpstreamUpdate};
 pub use endpoint::UpstreamEndpoint;
 pub use errors::{RpcErrorCategory, UpstreamError};
 pub use hedging::{HedgeConfig, HedgeExecutor};

@@ -274,6 +274,7 @@ admin_token = "your-secure-token"  # Authentication token (required in productio
 prometheus_url = "http://localhost:9090"  # Prometheus server for historical metrics
 rate_limit_max_tokens = 100        # Rate limit bucket size
 rate_limit_refill_rate = 10        # Tokens per second refill rate
+dynamic_upstreams_file = "db/dynamic_upstreams.json"  # Upstreams added via the API are stored here
 ```
 
 ### API Endpoints
@@ -283,7 +284,7 @@ The Admin API provides the following endpoint groups:
 | Group | Endpoints | Description |
 |-------|-----------|-------------|
 | **System** | `/admin/system/*` | Health checks, version info, uptime, settings |
-| **Upstreams** | `/admin/upstreams/*` | List, create, update, delete upstreams; health checks; circuit breaker control |
+| **Upstreams** | `/admin/upstreams/*` | List, create, update, delete upstreams; health checks; circuit breaker control. Upstreams that were added are still there after a restart |
 | **Cache** | `/admin/cache/*` | Statistics, hit rates, memory usage, cache invalidation |
 | **Metrics** | `/admin/metrics/*` | KPIs, latency percentiles, request volume, error distribution |
 | **Alerts** | `/admin/alerts/*` | Alert management, rule configuration, acknowledgment. Rules are lost on restart |

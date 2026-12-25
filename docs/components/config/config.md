@@ -143,19 +143,19 @@ Configuration for a single RPC provider endpoint.
 - `chain_id: u64` - Ethereum chain ID (1 for mainnet, 1337 for devnet, etc.)
 - `https_url: String` - HTTP(S) endpoint URL for JSON-RPC requests
 - `wss_url: Option<String>` - Optional WebSocket URL for subscriptions
-- `weight: u32` - Load balancing weight, higher values receive more traffic (default: 1)
+- `weight: u32` - Load balancing weight (default: 1). The provider with the lowest response time divided by its weight gets the requests
 - `timeout_seconds: u64` - Request timeout for this provider (default: 30)
 - `circuit_breaker_threshold: u32` - Consecutive failures before circuit breaks (default: 2)
 - `circuit_breaker_timeout_seconds: u64` - Seconds to wait before retrying (default: 1)
 
 **Default Values (Lines 75-89 in `crates/prism-core/src/config/mod.rs`):**
-- `weight`: 1 (equal distribution)
+- `weight`: 1 (only the response time counts)
 - `timeout_seconds`: 30 seconds
 - `circuit_breaker_threshold`: 2 consecutive failures
 - `circuit_breaker_timeout_seconds`: 1 second cooldown
 
 **Functionality:**
-Each provider represents a distinct RPC endpoint. The `weight` field enables weighted round-robin load balancing. Circuit breaker parameters prevent cascading failures by temporarily disabling unhealthy providers. WebSocket URLs enable chain tip subscriptions for cache invalidation.
+Each provider represents a distinct RPC endpoint. With `weight = 2`, a provider is preferred until it takes twice as long as one with weight 1. Circuit breaker parameters prevent cascading failures by temporarily disabling unhealthy providers. WebSocket URLs enable chain tip subscriptions for cache invalidation.
 
 ### UpstreamsConfig
 
@@ -873,7 +873,7 @@ name = "primary-provider"
 chain_id = 1
 https_url = "https://eth-mainnet.primary.com/v1/YOUR_API_KEY"
 wss_url = "wss://eth-mainnet.primary.com/v1/YOUR_API_KEY"
-weight = 3  # Primary receives 3x traffic
+weight = 3  # Preferred until it takes 3x as long as the fallback
 timeout_seconds = 30
 circuit_breaker_threshold = 3
 circuit_breaker_timeout_seconds = 5
@@ -883,7 +883,7 @@ name = "secondary-provider"
 chain_id = 1
 https_url = "https://eth-mainnet.secondary.com/v2/YOUR_API_KEY"
 wss_url = "wss://eth-mainnet.secondary.com/v2/YOUR_API_KEY"
-weight = 2  # Secondary receives 2x traffic
+weight = 2  # Preferred until it takes 2x as long as the fallback
 timeout_seconds = 30
 circuit_breaker_threshold = 3
 circuit_breaker_timeout_seconds = 5
@@ -892,7 +892,7 @@ circuit_breaker_timeout_seconds = 5
 name = "fallback-provider"
 chain_id = 1
 https_url = "https://eth-mainnet.fallback.com"
-weight = 1  # Fallback receives 1x traffic
+weight = 1
 timeout_seconds = 45
 circuit_breaker_threshold = 5
 circuit_breaker_timeout_seconds = 10

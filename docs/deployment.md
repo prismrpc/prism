@@ -242,7 +242,7 @@ name = "primary"
 chain_id = 1
 https_url = "https://eth-mainnet.your-provider.com/KEY"
 wss_url = "wss://eth-mainnet.your-provider.com/KEY"
-weight = 2  # Higher weight = more traffic
+weight = 2  # Preferred until it takes 2x as long as a provider with weight 1
 timeout_seconds = 30
 circuit_breaker_threshold = 3  # Failures before circuit opens
 

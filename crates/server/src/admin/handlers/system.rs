@@ -10,13 +10,16 @@ use axum::{
 };
 use std::net::SocketAddr;
 
-use crate::admin::{
-    audit,
-    types::{
-        Capabilities, HealthCheck, ServerSettings, SystemHealth, SystemInfo, SystemStatus,
-        UpdateServerSettingsRequest, UpdateSettingsResponse,
+use crate::{
+    admin::{
+        audit,
+        types::{
+            Capabilities, HealthCheck, ServerSettings, SystemHealth, SystemInfo, SystemStatus,
+            UpdateServerSettingsRequest, UpdateSettingsResponse,
+        },
+        AdminState,
     },
-    AdminState,
+    router::MAX_BATCH_ITEMS,
 };
 
 /// GET /admin/system/status
@@ -84,9 +87,9 @@ pub async fn get_info(State(state): State<AdminState>) -> impl IntoResponse {
             "circuit-breaker".to_string(),
         ],
         capabilities: Capabilities {
-            supports_web_socket: true,
+            supports_web_socket: false,
             supports_batch: true,
-            max_batch_size: 100,
+            max_batch_size: MAX_BATCH_ITEMS,
         },
         environment: state.config.environment.clone(),
     };
@@ -144,7 +147,6 @@ pub async fn get_settings(State(state): State<AdminState>) -> impl IntoResponse 
         port: state.config.server.bind_port,
         max_concurrent_requests: state.config.server.max_concurrent_requests,
         request_timeout: state.config.server.request_timeout_seconds * 1000,
-        keep_alive_timeout: 5,
     };
 
     Json(settings)
