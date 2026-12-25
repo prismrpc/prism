@@ -1,5 +1,5 @@
 use clap::Subcommand;
-use prism_core::config::AppConfig;
+use prism_core::{config::AppConfig, utils::mask_url};
 use std::path::Path;
 
 use super::utils::{print_error, print_info, print_success, CliResult};
@@ -19,7 +19,7 @@ pub enum ConfigCommands {
         #[arg(short, long, default_value = "config/config.toml")]
         file: String,
 
-        /// Show sensitive values (like database URLs)
+        /// Show sensitive values (API keys in provider URLs and the database URL)
         #[arg(long)]
         show_sensitive: bool,
     },
@@ -109,51 +109,70 @@ fn show_config(file: &str, show_sensitive: bool) -> CliResult<()> {
         AppConfig::from_file(file).map_err(|e| super::utils::CliError::Config(e.to_string()))?;
 
     println!("Configuration from {file}:");
+    println!("{}", render_config(&config, show_sensitive));
+
+    Ok(())
+}
+
+fn render_config(config: &AppConfig, show_sensitive: bool) -> String {
+    let url = |url: &str| {
+        if show_sensitive {
+            url.to_string()
+        } else {
+            mask_url(url)
+        }
+    };
+    let mut lines = Vec::new();
 
     // Server config
-    println!("\n[Server]");
-    println!("  Bind Address: {}", config.server.bind_address);
-    println!("  Bind Port: {}", config.server.bind_port);
-    println!("  Max Concurrent Requests: {}", config.server.max_concurrent_requests);
-    println!("  Request Timeout: {}s", config.server.request_timeout_seconds);
+    lines.push("\n[Server]".to_string());
+    lines.push(format!("  Bind Address: {}", config.server.bind_address));
+    lines.push(format!("  Bind Port: {}", config.server.bind_port));
+    lines.push(format!("  Max Concurrent Requests: {}", config.server.max_concurrent_requests));
+    lines.push(format!("  Request Timeout: {}s", config.server.request_timeout_seconds));
 
     // Upstreams
-    println!("\n[Upstreams] ({} providers)", config.upstreams.providers.len());
+    lines.push(format!("\n[Upstreams] ({} providers)", config.upstreams.providers.len()));
     for provider in &config.upstreams.providers {
-        println!("  {}: {} (chain {})", provider.name, provider.https_url, provider.chain_id);
+        lines.push(format!(
+            "  {}: {} (chain {})",
+            provider.name,
+            url(&provider.https_url),
+            provider.chain_id
+        ));
         if let Some(ws_url) = &provider.wss_url {
-            println!("    WebSocket: {ws_url}");
+            lines.push(format!("    WebSocket: {}", url(ws_url)));
         }
     }
 
     // Cache
-    println!("\n[Cache]");
-    println!("  Enabled: {}", config.cache.enabled);
-    println!("  TTL: {}s", config.cache.cache_ttl_seconds);
-    println!("  Retain Blocks: {}", config.cache.manager_config.retain_blocks);
+    lines.push("\n[Cache]".to_string());
+    lines.push(format!("  Enabled: {}", config.cache.enabled));
+    lines.push(format!("  TTL: {}s", config.cache.cache_ttl_seconds));
+    lines.push(format!("  Retain Blocks: {}", config.cache.manager_config.retain_blocks));
 
     // Auth
-    println!("\n[Authentication]");
-    println!("  Enabled: {}", config.auth.enabled);
+    lines.push("\n[Authentication]".to_string());
+    lines.push(format!("  Enabled: {}", config.auth.enabled));
     if show_sensitive || !config.auth.enabled {
-        println!("  Database URL: {}", config.auth.database_url);
+        lines.push(format!("  Database URL: {}", config.auth.database_url));
     } else {
-        println!("  Database URL: [hidden - use --show-sensitive to reveal]");
+        lines.push("  Database URL: [hidden - use --show-sensitive to reveal]".to_string());
     }
 
     // Metrics
-    println!("\n[Metrics]");
-    println!("  Enabled: {}", config.metrics.enabled);
+    lines.push("\n[Metrics]".to_string());
+    lines.push(format!("  Enabled: {}", config.metrics.enabled));
     if let Some(port) = config.metrics.prometheus_port {
-        println!("  Prometheus Port: {port}");
+        lines.push(format!("  Prometheus Port: {port}"));
     }
 
     // Logging
-    println!("\n[Logging]");
-    println!("  Level: {}", config.logging.level);
-    println!("  Format: {}", config.logging.format);
+    lines.push("\n[Logging]".to_string());
+    lines.push(format!("  Level: {}", config.logging.level));
+    lines.push(format!("  Format: {}", config.logging.format));
 
-    Ok(())
+    lines.join("\n")
 }
 
 fn generate_config(output: &str, force: bool) -> CliResult<()> {
@@ -294,7 +313,7 @@ async fn test_upstreams(file: &str, timeout: u64) -> CliResult<()> {
                 }
             }
             Err(e) => {
-                println!("[ERROR] Failed: {e}");
+                println!("[ERROR] Failed: {}", e.without_url());
                 failed += 1;
             }
         }
@@ -317,6 +336,18 @@ async fn test_upstreams(file: &str, timeout: u64) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_show_config_prints_api_keys_only_on_request() {
+        let mut config = AppConfig::default();
+        config.upstreams.providers[0].https_url = "https://a.io/v3/provider-key-123456789".into();
+        config.upstreams.providers[0].wss_url = Some("wss://a.io/ws/ws-key-123456789".into());
+
+        for key in ["provider-key-123456789", "ws-key-123456789"] {
+            assert!(!render_config(&config, false).contains(key));
+            assert!(render_config(&config, true).contains(key));
+        }
+    }
 
     #[test]
     fn test_generate_config_creates_sample_content() {

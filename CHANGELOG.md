@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Prism checks the configuration at the start and stops if it is invalid, for example without providers or with an empty `admin_token`
 * JSON-RPC error responses contain the `id` of the request. It used to be `null`
 * A block that was requested by hash can belong to an abandoned fork. It is used to answer requests for its number only once a cached block above it names it as its parent
+* `prism-cli config show` hides API keys in provider URLs. Use `--show-sensitive` to print them
+* Prism does not start with `admin_token = "***"`, which is what a configuration export without secrets contains
 
 ### Added
 * `prism-cli auth create --scope` creates keys for the admin API. `auth list` shows scope and methods
@@ -38,6 +40,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * A block could be returned without its transactions for a moment while it was being cached, or with the transactions of another block at the same height
 * Receipts of blocks removed by a reorganization are dropped from the cache, also if their transactions were not cached
 * `max_headers` and `max_bodies` limit the memory of the block cache. It used to grow without limit
+* The log, and with it `/admin/logs`, contained the full provider URLs with their API keys, and the password of `prometheus_url`
+* `/admin/config/export` without `includeSecrets` contained the admin token and the password of `prometheus_url`
+* Keys in provider URLs were shown in the admin API if they were followed by a slash or another path segment, used as username or shorter than 21 characters
+* `prism-cli config test-upstreams` printed the API key when a request failed
 
 ## [Released]
 

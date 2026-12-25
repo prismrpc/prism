@@ -22,9 +22,12 @@ use crate::admin::{
     },
     AdminState,
 };
-use prism_core::upstream::{
-    CreateUpstreamRequest as CoreCreateUpstreamRequest,
-    UpdateUpstreamRequest as CoreUpdateUpstreamRequest,
+use prism_core::{
+    upstream::{
+        CreateUpstreamRequest as CoreCreateUpstreamRequest,
+        UpdateUpstreamRequest as CoreUpdateUpstreamRequest,
+    },
+    utils::mask_url,
 };
 use std::net::SocketAddr;
 
@@ -92,58 +95,6 @@ fn validate_weight(weight: u32) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Masks sensitive parts of URLs (API keys, etc.).
-fn mask_url(url: &str) -> String {
-    let Ok(mut parsed) = url::Url::parse(url) else {
-        // Parse failed - return masked placeholder for safety
-        return "[invalid-url]".to_string();
-    };
-
-    // Mask password if present
-    if parsed.password().is_some() {
-        let _ = parsed.set_password(Some("***"));
-    }
-
-    // Mask sensitive query parameters
-    let sensitive_keys = ["key", "apikey", "api_key", "token", "secret", "password", "auth"];
-    let query_pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(key, value)| {
-            let key_lower = key.to_lowercase();
-            if sensitive_keys.iter().any(|s| key_lower.contains(s)) {
-                (key.to_string(), "***".to_string())
-            } else {
-                (key.to_string(), value.to_string())
-            }
-        })
-        .collect();
-
-    if !query_pairs.is_empty() {
-        let new_query: String = query_pairs
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        parsed.set_query(Some(&new_query));
-    }
-
-    // Mask long path segments (likely API keys) - existing logic
-    let path = parsed.path().to_string();
-    let parts: Vec<&str> = path.split('/').collect();
-    if let Some(last) = parts.last() {
-        if last.len() > 20 {
-            // Use safe slicing (already fixed by another agent)
-            if last.len() >= 8 {
-                let masked = format!("{}...{}", &last[..4], &last[last.len() - 4..]);
-                let new_path = format!("{}/{masked}", parts[..parts.len() - 1].join("/"));
-                parsed.set_path(&new_path);
-            }
-        }
-    }
-
-    parsed.to_string()
 }
 
 /// Converts internal circuit breaker state to API type.

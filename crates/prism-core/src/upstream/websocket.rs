@@ -17,6 +17,7 @@ use crate::{
 };
 
 use super::errors::UpstreamError;
+use crate::utils::mask_url;
 
 /// Tracks WebSocket connection failures to avoid endless retry loops.
 ///
@@ -228,9 +229,9 @@ impl WebSocketHandler {
         }
 
         if !ws_url.starts_with("ws://") && !ws_url.starts_with("wss://") {
-            return Err(UpstreamError::InvalidResponse(format!(
-                "Invalid WebSocket URL format: {ws_url}"
-            )));
+            return Err(UpstreamError::InvalidResponse(
+                "Invalid WebSocket URL format: must start with ws:// or wss://".to_string(),
+            ));
         }
 
         Ok(ws_url)
@@ -252,7 +253,7 @@ impl WebSocketHandler {
         >,
         UpstreamError,
     > {
-        tracing::info!(ws_url = ws_url, upstream = %self.config.name, "connecting to websocket");
+        tracing::info!(ws_url = %mask_url(ws_url), upstream = %self.config.name, "connecting to websocket");
 
         let result = tokio_tungstenite::connect_async(ws_url).await;
 

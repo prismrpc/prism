@@ -85,7 +85,10 @@ impl AdminState {
         let prometheus_client = config.admin.prometheus_url.as_ref().and_then(|url| {
             match prometheus::PrometheusClient::new(url) {
                 Ok(client) => {
-                    tracing::info!("initialized Prometheus client for {}", url);
+                    tracing::info!(
+                        "initialized Prometheus client for {}",
+                        prism_core::utils::mask_url(url)
+                    );
                     Some(Arc::new(client))
                 }
                 Err(e) => {

@@ -40,7 +40,7 @@ fn sanitize_label_value(s: &str) -> String {
 #[derive(Debug, Error)]
 pub enum PrometheusError {
     #[error("HTTP request failed: {0}")]
-    RequestFailed(#[from] reqwest::Error),
+    RequestFailed(reqwest::Error),
 
     #[error("Invalid response format: {0}")]
     InvalidResponse(String),
@@ -50,6 +50,13 @@ pub enum PrometheusError {
 
     #[error("Failed to parse metric value: {0}")]
     ParseError(String),
+}
+
+impl From<reqwest::Error> for PrometheusError {
+    /// Drops the URL, because it can contain credentials.
+    fn from(error: reqwest::Error) -> Self {
+        Self::RequestFailed(error.without_url())
+    }
 }
 
 /// Prometheus query response structure.

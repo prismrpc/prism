@@ -2,7 +2,7 @@ use reqwest::{Client, ClientBuilder};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::upstream::UpstreamError;
+use crate::{upstream::UpstreamError, utils::mask_url};
 
 /// Configuration for HTTP client concurrency and timeout behavior.
 ///
@@ -171,7 +171,7 @@ impl HttpClient {
         .await
         .map_err(|_| {
             tracing::warn!(
-                url = url,
+                url = %mask_url(url),
                 available_permits = self.concurrent_limit.available_permits(),
                 "http client semaphore acquisition timeout"
             );
@@ -179,11 +179,11 @@ impl HttpClient {
         })?
         .map_err(|_| {
             tracing::warn!(
-                url = url,
+                url = %mask_url(url),
                 available_permits = self.concurrent_limit.available_permits(),
                 "http client concurrency limit reached"
             );
-            UpstreamError::ConcurrencyLimit(url.to_string())
+            UpstreamError::ConcurrencyLimit(mask_url(url))
         })?;
 
         let permit_guard = PermitGuard::new(permit, self.concurrent_limit.clone());
