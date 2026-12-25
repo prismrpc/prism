@@ -3,8 +3,7 @@
 #![allow(clippy::missing_errors_doc)]
 
 use axum::{
-    body::Bytes,
-    extract::{ConnectInfo, Query, State},
+    extract::{rejection::JsonRejection, ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
@@ -275,19 +274,19 @@ pub struct PersistConfigResponse {
     pub path: String,
 }
 
-/// Rejects requests that want to choose the file. The body can be empty.
-fn check_persist_request(body: &[u8]) -> Result<(), String> {
-    if body.is_empty() {
-        return Ok(());
+/// Rejects requests that want to choose the file. A body is not needed.
+fn check_persist_request(
+    body: Result<Json<Option<PersistConfigRequest>>, JsonRejection>,
+) -> Result<(), String> {
+    match body {
+        Ok(Json(Some(PersistConfigRequest { path: Some(_) }))) => {
+            Err("The path cannot be chosen. Use the setting admin.dynamic_upstreams_file"
+                .to_string())
+        }
+        // Most clients do not set this content type if they send no body
+        Ok(_) | Err(JsonRejection::MissingJsonContentType(_)) => Ok(()),
+        Err(rejection) => Err(rejection.body_text()),
     }
-    let request: Option<PersistConfigRequest> =
-        serde_json::from_slice(body).map_err(|e| format!("Invalid request: {e}"))?;
-    if request.is_some_and(|request| request.path.is_some()) {
-        return Err(
-            "The path cannot be chosen. Use the setting admin.dynamic_upstreams_file".to_string()
-        );
-    }
-    Ok(())
 }
 
 /// POST /admin/config/persist
@@ -309,11 +308,11 @@ pub async fn persist_config(
     State(state): State<AdminState>,
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    body: Bytes,
+    body: Result<Json<Option<PersistConfigRequest>>, JsonRejection>,
 ) -> Result<Json<PersistConfigResponse>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
-    check_persist_request(&body).map_err(|reason| (StatusCode::BAD_REQUEST, reason))?;
+    check_persist_request(body).map_err(|reason| (StatusCode::BAD_REQUEST, reason))?;
 
     let registry = state.proxy_engine.get_upstream_manager().get_dynamic_registry();
     let Some(path) = registry.storage_path().map(|path| path.display().to_string()) else {
@@ -345,6 +344,10 @@ pub async fn persist_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::Body,
+        extract::{FromRequest, Request},
+    };
     use prism_core::config::AppConfig;
 
     #[test]
@@ -358,13 +361,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_persist_needs_no_body_and_rejects_a_path() {
-        for body in ["", "null", "{}", r#"{"path": null}"#] {
-            assert_eq!(check_persist_request(body.as_bytes()), Ok(()), "{body}");
+    #[tokio::test]
+    async fn test_persist_needs_no_body_and_rejects_a_path() {
+        let check = |content_type: Option<&'static str>, body: &'static str| async move {
+            let mut request = Request::builder().method("POST");
+            if let Some(content_type) = content_type {
+                request = request.header("Content-Type", content_type);
+            }
+            let request = request.body(Body::from(body)).expect("valid request");
+            check_persist_request(Json::from_request(request, &()).await)
+        };
+
+        assert_eq!(check(None, "").await, Ok(()));
+        assert_eq!(check(Some("application/x-www-form-urlencoded"), "").await, Ok(()));
+        for body in ["null", "{}", r#"{"path": null}"#] {
+            assert_eq!(check(Some("application/json"), body).await, Ok(()), "{body}");
         }
         for body in [r#"{"path": "config.toml"}"#, "no JSON"] {
-            assert!(check_persist_request(body.as_bytes()).is_err(), "{body}");
+            assert!(check(Some("application/json"), body).await.is_err(), "{body}");
         }
     }
 
