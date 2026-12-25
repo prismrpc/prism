@@ -167,8 +167,9 @@ Stores API key records with rate limiting, quota, and metadata.
 ```sql
 CREATE TABLE api_keys (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    key_hash TEXT NOT NULL UNIQUE,          -- SHA-256 hash of the actual key
-    name TEXT NOT NULL,                      -- Human-readable identifier
+    key_hash TEXT NOT NULL UNIQUE,          -- Argon2 hash of the actual key
+    blind_index TEXT NOT NULL UNIQUE,       -- SHA-256 (hex) used to look up the key
+    name TEXT NOT NULL UNIQUE,              -- Human-readable identifier
     description TEXT,                         -- Optional description
 
     -- Rate limiting configuration
@@ -185,12 +186,14 @@ CREATE TABLE api_keys (
     updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     last_used_at TIMESTAMP,
     is_active BOOLEAN NOT NULL DEFAULT 1,
-    expires_at TIMESTAMP                     -- NULL means never expires
+    expires_at TIMESTAMP,                    -- NULL means never expires
+    scope TEXT NOT NULL DEFAULT 'rpc'        -- 'rpc', 'admin' or 'full'
 );
 ```
 
 **Key Columns:**
-- `key_hash`: SHA-256 hash of the raw API key (64 hex characters). The raw key is NEVER stored.
+- `key_hash`: Argon2 hash of the raw API key. The raw key is NEVER stored.
+- `blind_index`: SHA-256 hash of the raw API key (64 hex characters), used to find the key
 - `name`: Unique human-readable name for administrative purposes (e.g., "production-app")
 - `rate_limit_max_tokens`: Maximum tokens in the rate limiter bucket (burst capacity)
 - `rate_limit_refill_rate`: Tokens added per second (sustained rate)
@@ -201,7 +204,8 @@ CREATE TABLE api_keys (
 - `expires_at`: Hard expiration date (NULL = never expires)
 
 **Indexes:**
-- `idx_api_keys_hash`: Fast lookup by key hash (used on every authentication)
+- `idx_api_keys_blind_index`: Fast lookup by blind index (used on every authentication)
+- `idx_api_keys_hash`: Fast lookup by key hash
 - `idx_api_keys_active`: Filter active keys efficiently
 
 ### `api_key_methods` Table
@@ -765,15 +769,15 @@ The repository does NOT automatically create the database schema. You must run t
 **Initialization Steps:**
 ```bash
 # For file-based SQLite
-sqlite3 api_keys.db < db/init.sql
+sqlite3 db/auth.db < db/init.sql
 
 # For application initialization
-cat db/init.sql | sqlite3 api_keys.db
+cat db/init.sql | sqlite3 db/auth.db
 ```
 
 **Schema Components:**
 1. **Tables**: `api_keys`, `api_key_methods`, `api_key_usage`
-2. **Indexes**: 4 indexes for performance
+2. **Indexes**: 5 indexes for performance
 3. **Constraints**: Foreign keys, unique constraints
 
 **Why Manual?**
