@@ -435,8 +435,12 @@ mod tests {
         config.upstreams.providers[0].wss_url = Some("wss://ws-user-key@a.io/".into());
         config.admin.admin_token = Some("secret-admin-token".into());
         config.admin.prometheus_url = Some("http://me:prom-password@localhost:9090".into());
-        let secrets =
-            ["provider-key-123456789", "ws-user-key", "secret-admin-token", "prom-password"];
+        let expected = [
+            ("https_url", "provider-key-123456789"),
+            ("wss_url", "ws-user-key"),
+            ("admin_token", "secret-admin-token"),
+            ("prometheus_url", "prom-password"),
+        ];
 
         let export = |include_secrets| {
             let export = ConfigExport::from_app_config(&config, Vec::new(), include_secrets, false);
@@ -445,12 +449,9 @@ mod tests {
                 serde_json::to_string_pretty(&export).expect("JSON"),
             ]
         };
-        for secret in secrets {
-            assert!(
-                export(false).iter().all(|text| !text.contains(secret)),
-                "{secret} is exported"
-            );
-            assert!(export(true).iter().all(|text| text.contains(secret)), "{secret} is missing");
+        for (field, value) in expected {
+            assert!(export(false).iter().all(|text| !text.contains(value)), "{field} is exported");
+            assert!(export(true).iter().all(|text| text.contains(value)), "{field} is missing");
         }
     }
 }
