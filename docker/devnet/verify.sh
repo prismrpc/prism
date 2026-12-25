@@ -294,7 +294,7 @@ batch='[
     {"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":2},
     {"jsonrpc":"2.0","method":"eth_gasPrice","params":[],"id":3}
 ]'
-result=$(curl -s -X POST "$PRISM_URL/batch" -H "Content-Type: application/json" -d "$batch")
+result=$(curl -s -X POST "$PRISM_URL/" -H "Content-Type: application/json" -d "$batch")
 if echo "$result" | grep -q '"id":1' && echo "$result" | grep -q '"id":2' && echo "$result" | grep -q '"id":3'; then
     log_result pass "All 3 batch responses received"
 else
@@ -306,7 +306,7 @@ batch='[
     {"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1},
     {"jsonrpc":"2.0","method":"invalid_method","params":[],"id":2}
 ]'
-result=$(curl -s -X POST "$PRISM_URL/batch" -H "Content-Type: application/json" -d "$batch")
+result=$(curl -s -X POST "$PRISM_URL/" -H "Content-Type: application/json" -d "$batch")
 if echo "$result" | grep -q '"id":1' && echo "$result" | grep -q '"error"'; then
     log_result pass "Batch handles mixed valid/invalid requests"
 else

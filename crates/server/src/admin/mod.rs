@@ -308,6 +308,7 @@ pub fn create_admin_router(state: AdminState) -> Router {
         .config
         .admin
         .rate_limit_max_tokens
+        .filter(|&max| max > 0)
         .zip(state.config.admin.rate_limit_refill_rate)
         .map(|(max, rate)| Arc::new(rate_limit::RateLimiter::new(max, rate)));
 

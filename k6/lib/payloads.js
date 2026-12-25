@@ -13,20 +13,25 @@ export function randomIntBetween(min, max) {
   return Math.floor(Math.random() * (max - min + 1)) + min;
 }
 
+// The blocks to query, for a chain with this newest block. Call it in setup(), as the
+// result has to be passed on to the virtual users
+export function blockRangeAt(latestBlock) {
+  return { min: Math.max(1, latestBlock - CHAIN.blockRange), max: Math.max(1, latestBlock) };
+}
+
 // Get random block number as hex string
-export function getRandomBlock(min, max) {
-  const blockNum = randomIntBetween(min || CHAIN.blockMin, max || CHAIN.blockMax);
+export function getRandomBlock(blocks) {
+  const blockNum = randomIntBetween(blocks.min, blocks.max);
   return `0x${blockNum.toString(16)}`;
 }
 
 // Get random block range for eth_getLogs
-export function getRandomBlockRange(maxRange) {
-  const rangeSize = randomIntBetween(
-    CONFIG.LOG_RANGE_MIN_BLOCKS,
-    maxRange || CONFIG.LOG_RANGE_MAX_BLOCKS
+export function getRandomBlockRange(blocks) {
+  const rangeSize = Math.min(
+    randomIntBetween(CONFIG.LOG_RANGE_MIN_BLOCKS, CONFIG.LOG_RANGE_MAX_BLOCKS),
+    blocks.max - blocks.min
   );
-  const maxStart = Math.max(CHAIN.blockMin, CHAIN.blockMax - rangeSize);
-  const from = randomIntBetween(CHAIN.blockMin, maxStart);
+  const from = randomIntBetween(blocks.min, blocks.max - rangeSize);
   return {
     fromBlock: `0x${from.toString(16)}`,
     toBlock: `0x${(from + rangeSize).toString(16)}`,

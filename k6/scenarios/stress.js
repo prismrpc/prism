@@ -135,15 +135,15 @@ export function setup() {
   console.log('');
 
   // Seed caches aggressively
-  seedCaches(params, useUltra ? 100 : 50);
+  const blocks = seedCaches(params, useUltra ? 100 : 50);
 
-  return { startTime: Date.now() };
+  return { startTime: Date.now(), blocks };
 }
 
 // Traffic Pattern Implementations
 
-function randomBlocks() {
-  const payload = JSON.stringify(ethGetBlockByNumber(getRandomBlock(), true));
+function randomBlocks(blocks) {
+  const payload = JSON.stringify(ethGetBlockByNumber(getRandomBlock(blocks), true));
   const res = http.post(PRISM_URL, payload, params);
 
   if (res.status === 200) {
@@ -157,22 +157,22 @@ function randomBlocks() {
   return { res, method: 'eth_getBlockByNumber' };
 }
 
-function randomLogs() {
-  const { fromBlock, toBlock } = getRandomBlockRange();
+function randomLogs(blocks) {
+  const { fromBlock, toBlock } = getRandomBlockRange(blocks);
   const payload = JSON.stringify(ethGetLogs(fromBlock, toBlock));
   return { res: http.post(PRISM_URL, payload, params), method: 'eth_getLogs' };
 }
 
-function randomReceipts() {
+function randomReceipts(blocks) {
   const txHash = getRandomTxHash();
-  if (!txHash) return randomBlocks();
+  if (!txHash) return randomBlocks(blocks);
 
   const payload = JSON.stringify(ethGetTransactionReceipt(txHash));
   return { res: http.post(PRISM_URL, payload, params), method: 'eth_getTransactionReceipt' };
 }
 
-function blockByHash() {
-  if (!hasBlockHashes()) return randomBlocks();
+function blockByHash(blocks) {
+  if (!hasBlockHashes()) return randomBlocks(blocks);
 
   const hash = getRandomBlockHash();
   const payload = JSON.stringify(ethGetBlockByHash(hash, false));
@@ -218,7 +218,7 @@ function accountBalance() {
 
 // Main Test Function
 
-export default function () {
+export default function ({ blocks }) {
   const rand = Math.random() * 100;
   let cumulativeWeight = 0;
   let result;
@@ -230,16 +230,16 @@ export default function () {
       pattern = p;
       switch (p) {
         case 'RANDOM_BLOCKS':
-          result = randomBlocks();
+          result = randomBlocks(blocks);
           break;
         case 'RANDOM_LOGS':
-          result = randomLogs();
+          result = randomLogs(blocks);
           break;
         case 'RANDOM_RECEIPTS':
-          result = randomReceipts();
+          result = randomReceipts(blocks);
           break;
         case 'BLOCK_BY_HASH':
-          result = blockByHash();
+          result = blockByHash(blocks);
           break;
         case 'BLOCK_NUMBER':
           result = blockNumber();

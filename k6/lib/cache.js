@@ -1,8 +1,8 @@
 // Prism k6 Load Testing - Block/Transaction Cache
 
 import http from 'k6/http';
-import { PRISM_URL, CHAIN, CONFIG } from './config.js';
-import { ethGetBlockByNumber, parseBlockResponse, generateId } from './payloads.js';
+import { PRISM_URL, CONFIG } from './config.js';
+import { blockRangeAt, ethGetBlockByNumber, parseBlockResponse, generateId } from './payloads.js';
 
 const blockHashPool = [];
 
@@ -12,8 +12,6 @@ let latestBlockCache = {
   block: null,
   timestamp: 0,
 };
-
-let dynamicBlockMax = CHAIN.blockMax;
 
 export function addBlockHash(hash) {
   if (!hash) return;
@@ -107,11 +105,6 @@ export function getLatestBlock(params) {
   latestBlockCache.block = block;
   latestBlockCache.timestamp = now;
 
-  const blockNum = parseInt(block.number, 16);
-  if (blockNum > dynamicBlockMax) {
-    dynamicBlockMax = blockNum;
-  }
-
   if (block.transactions && block.transactions.length > 0) {
     addTxHashes(block.transactions);
   }
@@ -123,26 +116,13 @@ export function getLatestBlock(params) {
   return block;
 }
 
-export function getDynamicBlockMax() {
-  return dynamicBlockMax;
-}
-
-export function updateBlockMax(blockNumber) {
-  if (typeof blockNumber === 'string') {
-    blockNumber = parseInt(blockNumber, 16);
-  }
-  if (blockNumber > dynamicBlockMax) {
-    dynamicBlockMax = blockNumber;
-  }
-}
-
+// Fills the cache of Prism with some blocks. Returns the range of blocks to query
 export function seedCaches(params, numBlocks = 10) {
   console.log(`Seeding caches with ${numBlocks} blocks...`);
 
   const latest = getLatestBlock(params);
   if (!latest) {
-    console.warn('Could not get latest block for seeding');
-    return;
+    throw new Error(`Could not get the latest block from ${PRISM_URL}`);
   }
 
   const latestNum = parseInt(latest.number, 16);
@@ -158,11 +138,11 @@ export function seedCaches(params, numBlocks = 10) {
       if (block) {
         addBlockHash(block.hash);
         addTxHashes(block.transactions);
-        updateBlockMax(block.number);
       }
     }
   }
 
   const sizes = getPoolSizes();
   console.log(`Seeding complete: ${sizes.blockHashes} block hashes, ${sizes.txHashes} tx hashes`);
+  return blockRangeAt(latestNum);
 }

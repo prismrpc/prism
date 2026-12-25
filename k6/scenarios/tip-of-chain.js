@@ -56,11 +56,14 @@ const executor = EXECUTORS[executorName] || EXECUTORS.load;
 
 // Override rate for tip-of-chain (higher throughput, but realistic)
 // Tip-of-chain typically sees 1.5-2x the load of historical queries
-const tipExecutor = {
-  ...executor,
-  rate: executor.rate ? Math.min(executor.rate * 1.5, 1000) : 750,
-  maxVUs: executor.maxVUs ? Math.max(executor.maxVUs, 1000) : 1000,
-};
+const tipRate = (rate) => Math.min(rate * 1.5, 1000);
+const tipExecutor = { ...executor, maxVUs: Math.max(executor.maxVUs, 1000) };
+if (executor.stages) {
+  tipExecutor.startRate = tipRate(executor.startRate);
+  tipExecutor.stages = executor.stages.map((s) => ({ ...s, target: tipRate(s.target) }));
+} else {
+  tipExecutor.rate = tipRate(executor.rate);
+}
 
 export const options = {
   scenarios: {
@@ -89,7 +92,7 @@ const params = {
 export function setup() {
   console.log('=== Prism Tip-of-Chain Load Test ===');
   console.log(`Target: ${PRISM_URL}`);
-  console.log(`Executor: ${executorName} (rate: ${tipExecutor.rate} RPS)`);
+  console.log(`Executor: ${executorName} (rate: ${tipExecutor.rate || tipExecutor.startRate} RPS)`);
   console.log('');
 
   // Get initial latest block to seed the cache

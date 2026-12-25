@@ -107,9 +107,9 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 ### `rate_limit_max_tokens`
 
 - **Type**: Integer (u32, optional)
-- **Default**: `Some(100)`
+- **Default**: `100`
 - **Required**: No
-- **Description**: Maximum number of tokens in the rate limiter token bucket (burst capacity). Determines how many requests can be made in a short burst before rate limiting kicks in. Must be set together with `rate_limit_refill_rate`. Set to `None` or omit both rate limit settings to disable rate limiting.
+- **Description**: Maximum number of tokens in the rate limiter token bucket (burst capacity). Determines how many requests can be made in a short burst before rate limiting kicks in. Set it to `0` to disable rate limiting.
 - **Example**:
   ```toml
   rate_limit_max_tokens = 100  # Allow bursts of up to 100 requests
@@ -117,14 +117,13 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Notes**:
   - Uses a token bucket algorithm
   - Each request consumes 1 token
-  - If set, `rate_limit_refill_rate` must also be set
 
 ### `rate_limit_refill_rate`
 
 - **Type**: Integer (u32, optional)
-- **Default**: `Some(10)`
+- **Default**: `10`
 - **Required**: No
-- **Description**: Number of tokens added to the bucket per second (sustained rate limit). Controls the long-term request rate. Must be set together with `rate_limit_max_tokens`. Set to `None` or omit both rate limit settings to disable rate limiting.
+- **Description**: Number of tokens added to the bucket per second (sustained rate limit). Controls the long-term request rate.
 - **Example**:
   ```toml
   rate_limit_refill_rate = 10  # Allow sustained rate of 10 requests/second
@@ -132,7 +131,6 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Notes**:
   - Uses a token bucket algorithm
   - Tokens refill continuously, not in discrete intervals
-  - If set, `rate_limit_max_tokens` must also be set
 
 ### `dynamic_upstreams_file`
 
@@ -280,9 +278,7 @@ enabled = true
 bind_address = "127.0.0.1"
 port = 3031
 admin_token = "my-token"
-# Omit rate limit settings to disable
-# rate_limit_max_tokens = <not set>
-# rate_limit_refill_rate = <not set>
+rate_limit_max_tokens = 0
 ```
 
 ## Security Recommendations

@@ -40,39 +40,13 @@ async fn test_multiple_upstreams_available() {
 }
 
 #[tokio::test]
-async fn test_requests_distributed_to_multiple_upstreams() {
+async fn test_sequential_requests_succeed() {
     let (client, _fixtures) = setup().await;
 
-    // Make many requests to trigger distribution across upstreams
-    let request_count = 50;
-    let mut success_count = 0;
-
-    for _ in 0..request_count {
-        if client.get_block_number().await.is_ok() {
-            success_count += 1;
-        }
+    for i in 0..50 {
+        let result = client.get_block_number().await;
+        assert!(result.is_ok(), "request {i} failed: {:?}", result.err());
     }
-
-    // Check metrics to see if requests went to different upstreams
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Count metrics with different upstream labels
-    let upstream_metrics: Vec<&str> = metrics
-        .lines()
-        .filter(|line| line.contains("upstream=") && line.contains("rpc_requests"))
-        .collect();
-
-    println!(
-        "{success_count}/{request_count} requests succeeded, {} upstream metric entries",
-        upstream_metrics.len()
-    );
-
-    for metric in &upstream_metrics {
-        println!("Upstream metric: {metric}");
-    }
-
-    // Most requests should succeed
-    assert!(success_count >= request_count * 9 / 10, "At least 90% of requests should succeed");
 }
 
 #[tokio::test]
@@ -228,34 +202,6 @@ async fn test_slow_upstream_handling() {
     // If load balancing is working well, average should be reasonable
     // (not dominated by the slow node) - increased to 15s for concurrent test load
     assert!(avg < Duration::from_secs(15), "Average response time should be under 15s");
-}
-
-#[tokio::test]
-#[serial]
-async fn test_weighted_distribution() {
-    let (client, _fixtures) = setup().await;
-
-    // Make many requests and check metrics for distribution
-    let request_count = 100;
-
-    for _ in 0..request_count {
-        let _ = client.get_block_number().await;
-    }
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Extract upstream request counts from metrics
-    println!("Upstream distribution metrics:");
-    for line in metrics.lines() {
-        if line.contains("rpc_requests_total") && line.contains("upstream=") {
-            println!("  {line}");
-        }
-    }
-
-    // The distribution depends on weights and response times
-    // Just verify that metrics are being recorded
 }
 
 #[tokio::test]

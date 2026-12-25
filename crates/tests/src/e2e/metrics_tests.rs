@@ -2,14 +2,19 @@
 //!
 //! Tests for verifying the Prometheus metrics endpoint functionality
 //! and metric accuracy.
+//!
+//! Other tests use the same server at the same time, so the tests compare values before and
+//! after their own requests and expect at least the difference they caused.
 
 use super::{
-    client::{format_hex_u64, E2eClient},
+    client::{format_hex_u64, E2eClient, RpcRequest},
     config::E2eConfig,
-    fixtures::TestFixtures,
+    fixtures::{metric_sum, metric_value, TestFixtures},
 };
-use serial_test::serial;
 use std::time::Duration;
+
+/// Upstreams in `docker/devnet/config.test.toml`
+const UPSTREAMS: [&str; 4] = ["geth-sealer", "geth-rpc-1", "geth-rpc-2", "geth-rpc-3"];
 
 /// Setup function for tests
 async fn setup() -> (E2eClient, TestFixtures) {
@@ -25,420 +30,213 @@ async fn setup() -> (E2eClient, TestFixtures) {
     (client, fixtures)
 }
 
-/// Parse Prometheus metrics text format to find a specific metric value
-#[allow(dead_code)]
-fn find_metric_value(metrics: &str, metric_name: &str) -> Option<f64> {
-    for line in metrics.lines() {
-        if line.starts_with('#') {
-            continue;
-        }
-        if line.starts_with(metric_name) {
-            // Handle metrics with labels: metric_name{labels} value
-            // and without labels: metric_name value
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(value) = parts.last()?.parse::<f64>() {
-                    return Some(value);
-                }
-            }
-        }
-    }
-    None
+async fn get_metrics(client: &E2eClient) -> String {
+    client.get_metrics().await.expect("Failed to get metrics")
 }
 
-/// Count occurrences of a metric family
-fn count_metric_occurrences(metrics: &str, metric_name: &str) -> usize {
-    metrics
-        .lines()
-        .filter(|line| !line.starts_with('#') && line.starts_with(metric_name))
-        .count()
+/// Asserts that a counter grew by at least `expected` between two scrapes
+fn assert_increased(before: &str, after: &str, name: &str, labels: &[(&str, &str)], expected: f64) {
+    let increase = metric_sum(after, name, labels) - metric_sum(before, name, labels);
+    assert!(
+        increase >= expected,
+        "{name} {labels:?} grew by {increase}, expected at least {expected}"
+    );
 }
 
 #[tokio::test]
 async fn test_metrics_endpoint_available() {
     let (client, _fixtures) = setup().await;
+    client.get_block_number().await.expect("Request failed");
 
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Should return non-empty response
-    assert!(!metrics.is_empty(), "Metrics should not be empty");
-
-    // Should be in Prometheus text format (contains # HELP or # TYPE)
-    let has_prometheus_format = metrics.contains("# HELP") || metrics.contains("# TYPE");
-    println!(
-        "Metrics endpoint returned {} bytes, Prometheus format: {}",
-        metrics.len(),
-        has_prometheus_format
-    );
+    let metrics = get_metrics(&client).await;
+    assert!(metrics.contains("# TYPE rpc_requests_total counter"), "no type line in: {metrics}");
 }
 
 #[tokio::test]
 async fn test_request_metrics_increment() {
     let (client, _fixtures) = setup().await;
+    let before = get_metrics(&client).await;
 
-    // Get metrics before making requests
-    let metrics_before = client.get_metrics().await.expect("Failed to get metrics before");
-
-    // Count request metrics before
-    let requests_before = count_metric_occurrences(&metrics_before, "rpc_requests_total");
-
-    // Make some requests
     for _ in 0..5 {
-        let _ = client.get_block_number().await;
+        client.get_block_number().await.expect("Request failed");
     }
 
-    // Small delay to ensure metrics are updated
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Get metrics after
-    let metrics_after = client.get_metrics().await.expect("Failed to get metrics after");
-
-    // Count request metrics after
-    let requests_after = count_metric_occurrences(&metrics_after, "rpc_requests_total");
-
-    println!("Request metric occurrences: before={requests_before}, after={requests_after}");
-
-    // Should have metrics entries (counts may or may not increase depending on setup)
-    // The main check is that the endpoint works and returns metrics
+    let after = get_metrics(&client).await;
+    let labels = [("method", "eth_blockNumber")];
+    assert_increased(&before, &after, "rpc_requests_total", &labels, 5.0);
+    assert_increased(&before, &after, "rpc_requests_success_total", &labels, 5.0);
 }
 
 #[tokio::test]
 async fn test_cache_metrics_present() {
     let (client, fixtures) = setup().await;
-
-    // Make some requests that should populate cache metrics
     let block_num = fixtures.get_finalized_block().await.expect("Failed to get block");
     let block_hex = format_hex_u64(block_num);
+    let before = get_metrics(&client).await;
 
-    // First request - cache miss
-    let _ = client.get_block_by_number(&block_hex, false).await;
-
-    // Second request - should be cache hit
-    let _ = client.get_block_by_number(&block_hex, false).await;
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Check for cache-related metrics
-    let has_cache_hits = metrics.contains("rpc_cache_hits_total") || metrics.contains("cache_hit");
-    let has_cache_misses =
-        metrics.contains("rpc_cache_misses_total") || metrics.contains("cache_miss");
-
-    println!("Cache metrics present: hits={has_cache_hits}, misses={has_cache_misses}");
-
-    // Print cache-related lines for debugging
-    for line in metrics.lines() {
-        if line.to_lowercase().contains("cache") && !line.starts_with('#') {
-            println!("Cache metric: {line}");
-        }
+    // The first request may already be a hit because of other tests, the second one must be
+    for _ in 0..2 {
+        client.get_block_by_number(&block_hex, false).await.expect("Request failed");
     }
+
+    let after = get_metrics(&client).await;
+    let labels = [("method", "eth_getBlockByNumber")];
+    assert_increased(&before, &after, "rpc_cache_hits_total", &labels, 1.0);
+
+    let lookups = |metrics: &str| {
+        metric_sum(metrics, "rpc_cache_hits_total", &labels) +
+            metric_sum(metrics, "rpc_cache_misses_total", &labels)
+    };
+    assert!(lookups(&after) - lookups(&before) >= 2.0, "every lookup is a hit or a miss");
 }
 
 #[tokio::test]
 async fn test_upstream_metrics_present() {
     let (client, _fixtures) = setup().await;
+    let answered = |metrics: &str| -> f64 {
+        UPSTREAMS
+            .iter()
+            .map(|name| metric_sum(metrics, "rpc_requests_success_total", &[("upstream", name)]))
+            .sum()
+    };
+    let before = answered(&get_metrics(&client).await);
 
-    // Make some requests to populate upstream metrics
+    // The block number is never served from the cache
     for _ in 0..3 {
-        let _ = client.get_block_number().await;
+        client.get_block_number().await.expect("Request failed");
     }
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Check for upstream-related metrics
-    let has_upstream_metrics =
-        metrics.contains("upstream") || metrics.contains("rpc_requests_total");
-
-    println!("Upstream metrics present: {has_upstream_metrics}");
-
-    // Print upstream-related lines
-    for line in metrics.lines() {
-        if (line.to_lowercase().contains("upstream") || line.contains("rpc_requests")) &&
-            !line.starts_with('#')
-        {
-            println!("Upstream metric: {line}");
-        }
-    }
+    let after = answered(&get_metrics(&client).await);
+    assert!(after - before >= 3.0, "answers per upstream: {before} before, {after} after");
 }
 
 #[tokio::test]
 async fn test_latency_metrics_present() {
     let (client, _fixtures) = setup().await;
+    let before = get_metrics(&client).await;
 
-    // Make some requests
     for _ in 0..5 {
-        let _ = client.get_block_number().await;
+        client.get_block_number().await.expect("Request failed");
     }
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Check for latency/duration metrics (histograms)
-    let has_latency = metrics.contains("duration") || metrics.contains("latency");
-    let has_histogram =
-        metrics.contains("_bucket") || metrics.contains("_sum") || metrics.contains("_count");
-
-    println!("Latency metrics: present={has_latency}, histogram={has_histogram}");
-
-    // Print histogram metrics
-    for line in metrics.lines() {
-        if (line.contains("duration") || line.contains("latency")) && !line.starts_with('#') {
-            println!("Latency metric: {line}");
-        }
-    }
+    let after = get_metrics(&client).await;
+    let labels = [("method", "eth_blockNumber")];
+    assert_increased(&before, &after, "rpc_request_duration_seconds_count", &labels, 5.0);
+    assert_increased(&before, &after, "rpc_request_duration_seconds_bucket", &labels, 5.0);
+    assert!(metric_sum(&after, "rpc_request_duration_seconds_sum", &labels) > 0.0);
 }
 
 #[tokio::test]
 async fn test_health_metrics_present() {
     let (client, _fixtures) = setup().await;
+    let block_number = client.get_block_number().await.expect("Request failed");
+    let metrics = get_metrics(&client).await;
 
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
+    let healthy = metric_value(&metrics, "rpc_healthy_upstreams", &[]);
+    assert!(healthy.is_some_and(|count| count >= 1.0), "healthy upstreams: {healthy:?}");
 
-    // Check for health-related metrics
-    let has_health = metrics.contains("health") || metrics.contains("healthy");
-
-    println!("Health metrics present: {has_health}");
-
-    // Print health-related lines
-    for line in metrics.lines() {
-        if line.to_lowercase().contains("health") && !line.starts_with('#') {
-            println!("Health metric: {line}");
-        }
+    for upstream in UPSTREAMS {
+        let labels = [("upstream", upstream)];
+        assert!(
+            metric_value(&metrics, "rpc_upstream_health", &labels).is_some(),
+            "no health of {upstream}"
+        );
+        assert!(
+            metric_sum(&metrics, "rpc_health_check_success_total", &labels) >= 1.0,
+            "no successful health check of {upstream}"
+        );
     }
+
+    #[allow(clippy::cast_precision_loss)]
+    let expected_tip = block_number as f64 - 2.0;
+    let tip = metric_value(&metrics, "rpc_chain_tip_block", &[]);
+    assert!(tip.is_some_and(|tip| tip >= expected_tip), "tip {tip:?}, block {block_number}");
 }
 
 #[tokio::test]
 async fn test_error_metrics_increment_on_invalid_request() {
     let (client, _fixtures) = setup().await;
+    let before = get_metrics(&client).await;
 
-    // Get metrics before
-    let metrics_before = client.get_metrics().await.expect("Failed to get metrics");
+    let result = client
+        .proxy_request::<serde_json::Value>("eth_unsupportedMethod", serde_json::json!([]))
+        .await;
+    assert!(result.is_err(), "unsupported method was accepted");
 
-    // Try to make an invalid request (unsupported method)
-    // This should increment error metrics
-    let request = serde_json::json!({
-        "jsonrpc": "2.0",
-        "method": "eth_unsupportedMethod",
-        "params": [],
-        "id": 1
-    });
-
-    let http_client = reqwest::Client::new();
-    let _ = http_client.post(&client.config().proxy_url).json(&request).send().await;
-
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Get metrics after
-    let metrics_after = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Check for error-related metrics
-    let errors_before = count_metric_occurrences(&metrics_before, "error");
-    let errors_after = count_metric_occurrences(&metrics_after, "error");
-
-    println!("Error metric occurrences: before={errors_before}, after={errors_after}");
+    let after = get_metrics(&client).await;
+    assert_increased(
+        &before,
+        &after,
+        "rpc_validation_errors_by_type_total",
+        &[("error_type", "method_not_allowed")],
+        1.0,
+    );
 }
 
 #[tokio::test]
 async fn test_metrics_method_labels() {
     let (client, _fixtures) = setup().await;
+    let before = get_metrics(&client).await;
 
-    // Make requests with different methods
-    let _ = client.get_block_number().await;
-    let _ = client.get_chain_id().await;
-    let _ = client.get_balance(&client.config().test_account).await;
+    client.get_block_number().await.expect("Request failed");
+    client.get_chain_id().await.expect("Request failed");
+    client.get_balance(&client.config().test_account).await.expect("Request failed");
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Check that metrics have method labels
-    let has_method_labels = metrics.contains("method=") || metrics.contains("method=\"");
-
-    println!("Method labels present: {has_method_labels}");
-
-    // Print lines with method labels
-    for line in metrics.lines() {
-        if line.contains("method=") && !line.starts_with('#') {
-            println!("Method-labeled metric: {line}");
-        }
+    let after = get_metrics(&client).await;
+    for method in ["eth_blockNumber", "eth_chainId", "eth_getBalance"] {
+        assert_increased(&before, &after, "rpc_requests_total", &[("method", method)], 1.0);
     }
 }
 
 #[tokio::test]
-#[serial]
+async fn test_batch_metrics_increment() {
+    let (client, _fixtures) = setup().await;
+    let before = get_metrics(&client).await;
+
+    let requests = vec![
+        RpcRequest::with_id("eth_blockNumber", serde_json::json!([]), 1),
+        RpcRequest::with_id("eth_chainId", serde_json::json!([]), 2),
+    ];
+    client.proxy_batch_request(requests).await.expect("Batch request failed");
+
+    let after = get_metrics(&client).await;
+    assert_increased(&before, &after, "rpc_batch_requests_total", &[], 1.0);
+}
+
+#[tokio::test]
 async fn test_metrics_concurrent_requests() {
     let (client, _fixtures) = setup().await;
+    let before = get_metrics(&client).await;
 
-    // Make many concurrent requests
     let handles: Vec<_> = (0..20)
         .map(|_| {
             let client = client.clone();
             tokio::spawn(async move { client.get_block_number().await })
         })
         .collect();
-
     for handle in handles {
-        let _ = handle.await;
+        handle.await.expect("Request task panicked").expect("Request failed");
     }
 
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    // Get metrics - should not crash or return errors under concurrent load
-    let metrics = client
-        .get_metrics()
-        .await
-        .expect("Metrics endpoint should handle concurrent load");
-
-    assert!(!metrics.is_empty(), "Metrics should be returned after concurrent requests");
-
-    println!("Metrics endpoint handled concurrent requests (returned {} bytes)", metrics.len());
+    // No request may get lost in the counters
+    let after = get_metrics(&client).await;
+    let labels = [("method", "eth_blockNumber")];
+    assert_increased(&before, &after, "rpc_requests_total", &labels, 20.0);
 }
 
 #[tokio::test]
 async fn test_metrics_format_valid() {
     let (client, _fixtures) = setup().await;
+    client.get_block_number().await.expect("Request failed");
 
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Basic Prometheus format validation
-    let mut valid_format = true;
+    let metrics = get_metrics(&client).await;
     let mut metric_count = 0;
-
-    for line in metrics.lines() {
-        if line.is_empty() {
-            continue;
-        }
-
-        if line.starts_with('#') {
-            // Comment line - should be # HELP or # TYPE
-            if !line.starts_with("# HELP") && !line.starts_with("# TYPE") {
-                // Allow other comment formats
-            }
-            continue;
-        }
-
-        // Metric line should have format: metric_name{labels} value timestamp?
-        // or: metric_name value timestamp?
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() < 2 {
-            println!("Invalid metric line (too few parts): {line}");
-            valid_format = false;
-            continue;
-        }
-
-        // Value should be parseable as number
-        if parts[parts.len() - 1].parse::<f64>().is_err() &&
-            parts.len() > 2 &&
-            parts[parts.len() - 2].parse::<f64>().is_err()
-        {
-            println!("Invalid metric value: {line}");
-            valid_format = false;
-        } else {
-            metric_count += 1;
-        }
+    for line in metrics.lines().filter(|line| !line.is_empty() && !line.starts_with('#')) {
+        // metric_name{labels} value, or metric_name value
+        let (name, value) = line.rsplit_once(' ').expect("metric line without a value");
+        assert!(value.parse::<f64>().is_ok(), "Invalid metric value: {line}");
+        assert_eq!(name.contains('{'), name.ends_with('}'), "Invalid labels: {line}");
+        metric_count += 1;
     }
-
-    println!("Metrics format valid: {valid_format}, metric count: {metric_count}");
-    assert!(valid_format, "Metrics should be in valid Prometheus format");
-}
-
-#[tokio::test]
-async fn test_rate_limit_metrics() {
-    let (client, _fixtures) = setup().await;
-
-    // Make many rapid requests (might trigger rate limiting)
-    for _ in 0..50 {
-        let _ = client.get_block_number().await;
-    }
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Check for rate limit metrics
-    let has_rate_limit = metrics.contains("rate_limit") || metrics.contains("ratelimit");
-
-    println!("Rate limit metrics present: {has_rate_limit}");
-
-    // Print rate limit related metrics
-    for line in metrics.lines() {
-        if (line.to_lowercase().contains("rate") || line.to_lowercase().contains("limit")) &&
-            !line.starts_with('#')
-        {
-            println!("Rate limit metric: {line}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_connection_metrics() {
-    let (client, _fixtures) = setup().await;
-
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Check for connection-related metrics
-    let has_connections = metrics.contains("connection") || metrics.contains("active");
-
-    println!("Connection metrics present: {has_connections}");
-
-    for line in metrics.lines() {
-        if line.to_lowercase().contains("connection") && !line.starts_with('#') {
-            println!("Connection metric: {line}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn test_metrics_stability_over_time() {
-    let (client, _fixtures) = setup().await;
-
-    // Get metrics multiple times to ensure stability
-    let mut sizes = Vec::new();
-
-    for i in 0..5 {
-        let metrics = client.get_metrics().await.expect("Failed to get metrics");
-        sizes.push(metrics.len());
-        println!("Metrics fetch {}: {} bytes", i + 1, metrics.len());
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-
-    // All fetches should return similar-sized responses
-    let min_size = sizes.iter().min().unwrap();
-    let max_size = sizes.iter().max().unwrap();
-
-    println!("Metrics size range: {min_size} - {max_size} bytes");
-
-    // Allow some variance but should be within reasonable bounds
-    assert!(*min_size > 0, "Metrics should always have content");
-}
-
-#[tokio::test]
-async fn test_specific_metric_values() {
-    let (client, _fixtures) = setup().await;
-
-    // Make known number of requests
-    let request_count = 10;
-    for _ in 0..request_count {
-        let _ = client.get_block_number().await;
-    }
-
-    tokio::time::sleep(Duration::from_millis(200)).await;
-
-    let metrics = client.get_metrics().await.expect("Failed to get metrics");
-
-    // Try to find and parse specific metrics
-    println!("Looking for specific metric values...");
-
-    // Print all non-comment lines for inspection
-    println!("\n=== All Metric Lines ===");
-    for line in metrics.lines() {
-        if !line.starts_with('#') && !line.is_empty() {
-            println!("{line}");
-        }
-    }
-    println!("=== End Metric Lines ===\n");
+    assert!(metric_count > 0, "Metrics should not be empty");
 }

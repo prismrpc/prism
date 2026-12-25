@@ -65,7 +65,7 @@ cargo make k6-smoke
 Simulates backfilling/indexer access patterns.
 
 - **Duration:** 10 minutes
-- **Load:** 200 RPS
+- **Load:** 500 RPS
 - **Traffic patterns:**
   - 50% `eth_getLogs` (Prism's strength!)
   - 25% `eth_getBlockByNumber`
@@ -82,7 +82,7 @@ cargo make k6-historical
 Simulates real-time wallet/explorer access patterns.
 
 - **Duration:** 10 minutes
-- **Load:** 400 RPS (2x historical)
+- **Load:** 750 RPS (1.5x historical)
 - **Traffic patterns:**
   - 25% Recent blocks
   - 25% Latest logs
@@ -124,10 +124,10 @@ Defined in `lib/config.js`:
 
 | Preset | RPS | Duration | VUs |
 |--------|-----|----------|-----|
-| `smoke` | 10 | 1m | 10-50 |
-| `load` | 200 | 10m | 100-500 |
-| `stress` | 500 | 5m | 200-1000 |
-| `spike` | 50-500 | 5m | 200-1000 |
+| `smoke` | 50 | 1m | 50-200 |
+| `load` | 500 | 10m | 200-1000 |
+| `stress` | 1000 | 5m | 400-1500 |
+| `spike` | 200-1000 | 5m | 400-1500 |
 
 Override with environment variable:
 
