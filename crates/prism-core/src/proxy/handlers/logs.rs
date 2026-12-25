@@ -5,11 +5,12 @@ use tracing::{debug, error, warn};
 
 use crate::{
     cache::{
-        converter::{json_log_to_log_record, log_record_to_json_log},
+        converter::{is_exact_log_filter, json_log_to_log_record, log_record_to_json_log},
         types::{LogFilter, LogId, LogRecord},
     },
     proxy::engine::SharedContext,
-    types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
+    types::{CacheStatus, JsonRpcError, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
+    upstream::errors::UpstreamError,
 };
 
 use super::super::{
@@ -47,6 +48,15 @@ impl LogsHandler {
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
         let filter = Self::parse_log_filter_from_request(&request)?;
+
+        // `LogFilter` ignores conditions it cannot hold, such as a list of addresses. Using the
+        // cache would mix up the logs of this filter with those of a broader one.
+        if !request.params.as_ref().is_some_and(is_exact_log_filter) {
+            debug!("eth_getLogs filter not supported by the cache, forwarding to upstream");
+            self.ctx.metrics_collector.record_cache_miss("eth_getLogs");
+            return self.ctx.forward_to_upstream(&request).await;
+        }
+
         let current_tip = self.ctx.cache_manager.get_current_tip();
 
         debug!(
@@ -60,8 +70,14 @@ impl LogsHandler {
             "processing eth_getLogs request"
         );
 
-        let (log_records_with_ids, missing_ranges) =
+        let (mut log_records_with_ids, missing_ranges) =
             self.ctx.cache_manager.get_logs_with_ids(&filter, current_tip).await;
+
+        // The cache returns the logs it holds even for blocks it reports as missing, which it does
+        // for blocks near the tip because they can still be reorged. Those blocks are fetched
+        // again, so keeping the cached copies would return the same logs twice.
+        log_records_with_ids
+            .retain(|(log_id, _)| !Self::is_in_ranges(log_id.block_number, &missing_ranges));
 
         match (log_records_with_ids.is_empty(), missing_ranges.is_empty()) {
             (false, true) => {
@@ -83,6 +99,12 @@ impl LogsHandler {
             }
             (true, false) => self.handle_cache_miss(&request, &filter).await,
         }
+    }
+
+    /// Checks whether a block lies in one of the given inclusive ranges, which must be sorted.
+    fn is_in_ranges(block_number: u64, ranges: &[(u64, u64)]) -> bool {
+        let next = ranges.partition_point(|(from, _)| *from <= block_number);
+        next > 0 && block_number <= ranges[next - 1].1
     }
 
     /// Parses and validates log filter from JSON-RPC request parameters.
@@ -157,6 +179,10 @@ impl LogsHandler {
     /// Handles partial cache hit where some logs are cached but ranges are missing.
     ///
     /// Fetches missing ranges concurrently, merges with cached logs, and sorts the result.
+    ///
+    /// The response is all or nothing: `eth_getLogs` has no way to mark a result as incomplete,
+    /// so if any missing range cannot be fetched the client gets that error instead of a list
+    /// with silent gaps. Upstream RPC errors keep their code and message, as on a cache miss.
     async fn handle_partial_cache_hit(
         &self,
         log_records_with_ids: Vec<(LogId, Arc<LogRecord>)>,
@@ -188,7 +214,20 @@ impl LogsHandler {
 
         let t_fetch_start = std::time::Instant::now();
         let fetched =
-            self.fetch_missing_ranges_concurrent(missing_ranges, filter, request, 6).await?;
+            match self.fetch_missing_ranges_concurrent(missing_ranges, filter, request, 6).await {
+                Ok(logs) => logs,
+                Err(ProxyError::Upstream(UpstreamError::RpcError(code, message))) => {
+                    return Ok(JsonRpcResponse {
+                        jsonrpc: JSONRPC_VERSION_COW,
+                        result: None,
+                        error: Some(JsonRpcError { code, message, data: None }),
+                        id: Arc::clone(&request.id),
+                        cache_status: Some(CacheStatus::Miss),
+                        serving_upstream: None,
+                    });
+                }
+                Err(e) => return Err(e),
+            };
         let fetch_ms = t_fetch_start.elapsed().as_millis();
 
         all_logs.extend(fetched);
@@ -475,7 +514,8 @@ impl LogsHandler {
 
     /// Fetches logs for a single block range from upstream.
     ///
-    /// On success, caches the logs and returns them. On failure, returns the error.
+    /// On success, caches the logs and returns them. A response that carries a JSON-RPC error
+    /// or no log array is a failure, not an empty range.
     async fn fetch_single_range(
         &self,
         range_request: JsonRpcRequest,
@@ -484,28 +524,28 @@ impl LogsHandler {
         let from_block = range_filter.from_block;
         let to_block = range_filter.to_block;
 
+        // Before the request: blocks that appear while it runs may be missing in the response.
+        let current_tip = self.ctx.cache_manager.get_current_tip();
+
         let t0 = std::time::Instant::now();
-        let res = self.ctx.forward_to_upstream(&range_request).await;
+        let res = self
+            .ctx
+            .forward_to_upstream(&range_request)
+            .await
+            .and_then(Self::into_range_logs);
         let upstream_ms = t0.elapsed().as_millis();
 
         match res {
-            Ok(range_response) => {
-                let mut out = Vec::new();
-                if let Some(result) = range_response.result.as_ref() {
-                    if let Some(logs_array) = result.as_array() {
-                        debug!(
-                            logs_count = logs_array.len(),
-                            from_block = from_block,
-                            to_block = to_block,
-                            fetch_time_ms = upstream_ms,
-                            "range fetch complete"
-                        );
-
-                        out.extend(logs_array.iter().cloned());
-                        self.cache_logs_from_response(logs_array, &range_filter).await;
-                    }
-                }
-                Ok(out)
+            Ok(logs) => {
+                debug!(
+                    logs_count = logs.len(),
+                    from_block = from_block,
+                    to_block = to_block,
+                    fetch_time_ms = upstream_ms,
+                    "range fetch complete"
+                );
+                self.cache_logs_from_response(&logs, &range_filter, current_tip).await;
+                Ok(logs)
             }
             Err(e) => {
                 error!(
@@ -520,33 +560,49 @@ impl LogsHandler {
         }
     }
 
+    /// Extracts the log array from an upstream range response.
+    fn into_range_logs(response: JsonRpcResponse) -> Result<Vec<serde_json::Value>, ProxyError> {
+        if let Some(error) = response.error {
+            return Err(UpstreamError::RpcError(error.code, error.message).into());
+        }
+
+        match response.result {
+            Some(serde_json::Value::Array(logs)) => Ok(logs),
+            _ => Err(UpstreamError::InvalidResponse(
+                "eth_getLogs result is not an array".to_string(),
+            )
+            .into()),
+        }
+    }
+
     /// Collects results from a buffered stream of range fetch results.
     ///
-    /// Processes results and accumulates them. Logs warnings for any errors
-    /// but continues processing remaining ranges.
+    /// Waits for every range, so those that succeed are cached for a retry, then returns the
+    /// first error if any range failed.
     async fn collect_range_results(
         &self,
         mut buffered: impl stream::Stream<Item = Result<Vec<serde_json::Value>, ProxyError>> + Unpin,
     ) -> Result<Vec<serde_json::Value>, ProxyError> {
         let mut all = Vec::new();
         let mut errors = 0usize;
+        let mut first_error = None;
 
         while let Some(res) = buffered.next().await {
             match res {
                 Ok(mut logs) => all.append(&mut logs),
                 Err(e) => {
                     errors += 1;
-                    error!(error = %e, "range fetch error");
+                    first_error.get_or_insert(e);
                 }
             }
         }
 
-        if errors > 0 {
-            warn!(error_count = errors, "completed concurrent range fetch with errors");
-        } else {
-            debug!("concurrent range fetch completed successfully");
+        if let Some(e) = first_error {
+            warn!(error_count = errors, "concurrent range fetch failed");
+            return Err(e);
         }
 
+        debug!("concurrent range fetch completed successfully");
         Ok(all)
     }
 
@@ -606,39 +662,9 @@ impl LogsHandler {
         let from_block = range_filter.from_block;
         let to_block = range_filter.to_block;
 
-        let t0 = std::time::Instant::now();
-        let res = self.ctx.forward_to_upstream(&range_request).await;
-        let upstream_ms = t0.elapsed().as_millis();
-
-        match res {
-            Ok(range_response) => {
-                let mut out = Vec::new();
-                if let Some(result) = range_response.result.as_ref() {
-                    if let Some(logs_array) = result.as_array() {
-                        debug!(
-                            logs_count = logs_array.len(),
-                            from_block = from_block,
-                            to_block = to_block,
-                            fetch_time_ms = upstream_ms,
-                            "range fetch complete"
-                        );
-
-                        out.extend(logs_array.iter().cloned());
-                        self.cache_logs_from_response(logs_array, &range_filter).await;
-                    }
-                }
-                RangeFetchResult::success(from_block, to_block, out)
-            }
-            Err(e) => {
-                error!(
-                    from_block = from_block,
-                    to_block = to_block,
-                    error = %e,
-                    fetch_time_ms = upstream_ms,
-                    "failed to fetch range"
-                );
-                RangeFetchResult::failure(from_block, to_block, e)
-            }
+        match self.fetch_single_range(range_request, range_filter).await {
+            Ok(logs) => RangeFetchResult::success(from_block, to_block, logs),
+            Err(e) => RangeFetchResult::failure(from_block, to_block, e),
         }
     }
 
@@ -948,6 +974,9 @@ impl LogsHandler {
 
         self.ctx.metrics_collector.record_cache_miss("eth_getLogs");
 
+        // Before the request: blocks that appear while it runs may be missing in the response.
+        let current_tip = self.ctx.cache_manager.get_current_tip();
+
         debug!("forwarding eth_getLogs request to upstream");
         let response = self.ctx.forward_to_upstream(request).await?;
 
@@ -959,7 +988,7 @@ impl LogsHandler {
                     to_block = filter.to_block,
                     "caching logs from upstream response"
                 );
-                self.cache_logs_from_response(logs_array, filter).await;
+                self.cache_logs_from_response(logs_array, filter, current_tip).await;
                 debug!("logs caching completed successfully");
             }
         }
@@ -970,9 +999,15 @@ impl LogsHandler {
     /// Caches logs from upstream response with validation.
     ///
     /// Marks the fetched range as covered, enabling the cache to distinguish
-    /// "no logs exist" from "not yet fetched". Uses parallel processing for
+    /// "no logs exist" from "not yet fetched". Blocks that can still be reorged, or that did not
+    /// exist yet at `current_tip`, stay uncovered. Uses parallel processing for
     /// large log sets (>1000 logs) via `spawn_blocking`.
-    async fn cache_logs_from_response(&self, logs_array: &[serde_json::Value], filter: &LogFilter) {
+    async fn cache_logs_from_response(
+        &self,
+        logs_array: &[serde_json::Value],
+        filter: &LogFilter,
+        current_tip: u64,
+    ) {
         use crate::cache::validation::validate_logs_response;
 
         if !validate_logs_response(logs_array, filter) {
@@ -1001,17 +1036,33 @@ impl LogsHandler {
                 .unzip()
         };
 
-        self.ctx
-            .cache_manager
-            .log_cache
-            .mark_range_covered(filter.from_block, filter.to_block);
+        let cache_manager = &self.ctx.cache_manager;
+        let has_all_logs = log_records.len() == logs_array.len();
+        let safe_filter = LogFilter {
+            to_block: filter.to_block.min(cache_manager.log_cache.safe_block(current_tip)),
+            ..filter.clone()
+        };
+
+        if has_all_logs {
+            for block_number in cache_manager.log_cache.find_replaced_blocks(filter, &log_records) {
+                debug!(block = block_number, "cached logs belong to a replaced block");
+                cache_manager.invalidate_block(block_number).await;
+            }
+        }
 
         if !log_records.is_empty() {
-            self.ctx.cache_manager.insert_logs_bulk_no_stats(log_records).await;
-            self.ctx.cache_manager.cache_exact_result(filter, log_ids).await;
-            if self.ctx.cache_manager.should_update_stats().await {
-                self.ctx.cache_manager.update_stats_on_demand().await;
+            cache_manager.insert_logs_bulk_no_stats(log_records).await;
+            if has_all_logs && safe_filter.to_block == filter.to_block {
+                cache_manager.cache_exact_result(filter, log_ids).await;
             }
+            if cache_manager.should_update_stats().await {
+                cache_manager.update_stats_on_demand().await;
+            }
+        }
+
+        // Last, so that a concurrent query never finds the range covered before its logs are in.
+        if has_all_logs && safe_filter.from_block <= safe_filter.to_block {
+            cache_manager.log_cache.mark_filter_covered(&safe_filter);
         }
     }
 }
@@ -1020,6 +1071,68 @@ impl LogsHandler {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn test_caching_logs_refreshes_outdated_stats() {
+        use crate::{
+            alerts::AlertManager,
+            cache::{CacheManager, CacheManagerConfig},
+            chain::ChainState,
+            metrics::MetricsCollector,
+            upstream::UpstreamManagerBuilder,
+        };
+        use std::time::{Duration, Instant};
+
+        let chain_state = Arc::new(ChainState::new());
+        let cache_manager = Arc::new(
+            CacheManager::new(&CacheManagerConfig::default(), Arc::clone(&chain_state))
+                .expect("valid test cache config"),
+        );
+        let handler = LogsHandler::new(Arc::new(SharedContext {
+            cache_manager: Arc::clone(&cache_manager),
+            upstream_manager: Arc::new(
+                UpstreamManagerBuilder::new()
+                    .chain_state(chain_state)
+                    .build()
+                    .expect("valid test upstream config"),
+            ),
+            metrics_collector: Arc::new(MetricsCollector::new().expect("valid test metrics")),
+            alert_manager: Arc::new(AlertManager::new()),
+        }));
+
+        let ten_minutes_ago = Instant::now()
+            .checked_sub(Duration::from_secs(600))
+            .expect("the clock should reach back ten minutes");
+        *cache_manager.log_cache.last_stats_update.write().await = ten_minutes_ago;
+
+        let log = json!({
+            "address": format!("0x{:040x}", 1),
+            "blockNumber": "0x64",
+            "blockHash": format!("0x{:064x}", 2),
+            "logIndex": "0x0",
+            "transactionHash": format!("0x{:064x}", 3),
+            "transactionIndex": "0x0",
+            "topics": [],
+            "data": "0x"
+        });
+        handler.cache_logs_from_response(&[log], &LogFilter::new(100, 100), 1000).await;
+
+        assert!(!cache_manager.should_update_stats().await, "the stats were just refreshed");
+        assert_eq!(cache_manager.log_cache.get_stats().await.log_store_size, 1);
+    }
+
+    #[test]
+    fn test_is_in_ranges() {
+        let ranges = [(100, 104), (110, 110), (115, 119)];
+
+        for block in [100, 104, 110, 115, 119] {
+            assert!(LogsHandler::is_in_ranges(block, &ranges), "{block} is in a range");
+        }
+        for block in [0, 99, 105, 109, 111, 114, 120] {
+            assert!(!LogsHandler::is_in_ranges(block, &ranges), "{block} is in no range");
+        }
+        assert!(!LogsHandler::is_in_ranges(100, &[]));
+    }
 
     /// Test parsing log filter from request parameters
     #[test]

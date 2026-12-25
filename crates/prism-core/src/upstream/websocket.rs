@@ -894,6 +894,17 @@ impl WebSocketHandler {
         }
     }
 
+    /// Checks whether every log of a block was read from its receipts.
+    ///
+    /// Without receipts the answer is `false`, because the upstream may not have them yet.
+    fn is_complete_log_set(receipts: &[serde_json::Value], log_count: usize) -> bool {
+        let expected: Option<usize> = receipts
+            .iter()
+            .map(|receipt| receipt.get("logs")?.as_array().map(Vec::len))
+            .sum();
+        !receipts.is_empty() && expected == Some(log_count)
+    }
+
     /// Fetches and caches receipts and logs for a block.
     ///
     /// Makes an `eth_getBlockReceipts` request and caches both receipts
@@ -934,16 +945,13 @@ impl WebSocketHandler {
             let t_conv_start = Instant::now();
             for receipt_json in receipts_array {
                 if let Some(logs) = receipt_json.get("logs").and_then(|v| v.as_array()) {
-                    for log in logs {
-                        if let Some((log_id, log_record)) = json_log_to_log_record(log) {
-                            log_records.push((log_id, log_record));
-                        }
-                    }
+                    log_records.extend(logs.iter().filter_map(json_log_to_log_record));
                 }
                 if let Some(receipt) = json_receipt_to_receipt_record(receipt_json) {
                     receipts_vec.push(receipt);
                 }
             }
+            let has_all_logs = Self::is_complete_log_set(receipts_array, log_records.len());
             let conv_ms = t_conv_start.elapsed().as_millis();
             tracing::debug!(
                 block_number = block_number,
@@ -995,6 +1003,10 @@ impl WebSocketHandler {
 
             let (logs_result, receipts_result) = tokio::join!(logs_fut, receipts_fut);
 
+            if has_all_logs {
+                cache_manager.log_cache.mark_range_covered(block_number, block_number);
+            }
+
             if let Some((insert_ms, stats_ms)) = logs_result {
                 tracing::debug!(
                     block_number = block_number,
@@ -1019,6 +1031,88 @@ impl WebSocketHandler {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn test_is_complete_log_set() {
+        let receipts = [
+            serde_json::json!({"logs": [{}, {}]}),
+            serde_json::json!({"logs": []}),
+            serde_json::json!({"logs": [{}]}),
+        ];
+        assert!(WebSocketHandler::is_complete_log_set(&receipts, 3));
+        assert!(!WebSocketHandler::is_complete_log_set(&receipts, 2), "a log was not parsed");
+
+        let without_logs = [receipts[0].clone(), serde_json::json!({"status": "0x1"})];
+        assert!(!WebSocketHandler::is_complete_log_set(&without_logs, 2));
+        assert!(!WebSocketHandler::is_complete_log_set(&[], 0));
+    }
+
+    /// Fetches the receipts of block 100 from a mock provider into a new cache.
+    async fn cache_receipts(receipts: serde_json::Value) -> Arc<CacheManager> {
+        let mut server = mockito::Server::new_async().await;
+        let mock = server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::PartialJson(serde_json::json!({
+                "method": "eth_getBlockReceipts",
+                "params": ["0x64"]
+            })))
+            .with_body(
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": receipts}).to_string(),
+            )
+            .create_async()
+            .await;
+
+        let cache_manager = Arc::new(
+            CacheManager::new(
+                &crate::cache::CacheManagerConfig::default(),
+                Arc::new(crate::chain::ChainState::new()),
+            )
+            .expect("valid test cache config"),
+        );
+        WebSocketHandler::fetch_and_cache_receipts_for_block(
+            &Arc::new(HttpClient::new().expect("valid test client")),
+            &server.url(),
+            100,
+            "test-upstream",
+            &cache_manager,
+        )
+        .await;
+        mock.assert_async().await;
+        cache_manager
+    }
+
+    fn receipt_log(log_index: u32) -> serde_json::Value {
+        serde_json::json!({
+            "address": format!("0x{:040x}", 1),
+            "blockNumber": "0x64",
+            "blockHash": format!("0x{:064x}", 2),
+            "logIndex": format!("0x{log_index:x}"),
+            "transactionHash": format!("0x{:064x}", 3),
+            "transactionIndex": "0x0",
+            "topics": [],
+            "data": "0x"
+        })
+    }
+
+    #[tokio::test]
+    async fn test_receipts_cover_a_block_only_if_every_log_was_read() {
+        let filter = crate::cache::types::LogFilter::new(100, 100);
+
+        let cache = cache_receipts(serde_json::json!([
+            {"logs": [receipt_log(0), receipt_log(1)]},
+            {"logs": []}
+        ]))
+        .await;
+        let (logs, missing) = cache.log_cache.query_logs(&filter, 1000).await;
+        assert_eq!((logs.len(), missing), (2, vec![]));
+
+        let mut unreadable = receipt_log(1);
+        unreadable["data"] = serde_json::Value::Null;
+        let cache =
+            cache_receipts(serde_json::json!([{"logs": [receipt_log(0), unreadable]}])).await;
+        let (_, missing) = cache.log_cache.query_logs(&filter, 1000).await;
+        assert_eq!(missing, vec![(100, 100)], "a missing log must not be hidden");
+    }
 
     #[test]
     fn test_failure_tracker_default() {

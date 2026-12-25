@@ -22,6 +22,13 @@ impl LogCache {
     pub fn invalidate_block(&self, block_number: u64) {
         info!(block = block_number, "invalidating logs");
 
+        // Also for blocks without cached logs: the replacement block may have some.
+        self.clear_block_coverage(block_number);
+        self.remove_block_logs(block_number);
+    }
+
+    /// Removes the logs of a block from the store and all indexes, but keeps its coverage.
+    fn remove_block_logs(&self, block_number: u64) {
         // O(1) lookup using block_index instead of O(n) scan
         let Some((_, log_ids)) = self.block_index.remove(&block_number) else {
             // No logs cached for this block - just clear exact results
@@ -45,7 +52,7 @@ impl LogCache {
         for log_id in &log_ids {
             if let Some((_, log_record)) = self.log_store.remove(log_id) {
                 // Pack the log_id for bitmap removal
-                if let Ok(packed_id) = log_id.pack() {
+                if let Ok(packed_id) = log_id.pack_with_chunk_size(self.config.chunk_size) {
                     packed_ids_to_remove.push((packed_id, log_record));
                 }
             }
@@ -66,29 +73,29 @@ impl LogCache {
         // Remove from address and topic indexes - only for affected entries
         for (packed_id, log_record) in &packed_ids_to_remove {
             // Remove from address index
-            if let Some(mut addr_bitmap) = self.address_index.get_mut(&log_record.address) {
+            let address_key = (chunk_id, log_record.address);
+            if let Some(mut addr_bitmap) = self.address_index.get_mut(&address_key) {
                 Arc::make_mut(&mut addr_bitmap).remove(*packed_id);
                 if addr_bitmap.is_empty() {
                     drop(addr_bitmap);
-                    self.address_index.remove(&log_record.address);
+                    self.address_index.remove(&address_key);
                 }
             }
 
             // Remove from topic indexes
             for (i, topic) in log_record.topics.iter().enumerate() {
                 if let Some(topic) = topic {
-                    if let Some(mut topic_bitmap) = self.topic_indexes[i].get_mut(topic) {
+                    let topic_key = (chunk_id, *topic);
+                    if let Some(mut topic_bitmap) = self.topic_indexes[i].get_mut(&topic_key) {
                         Arc::make_mut(&mut topic_bitmap).remove(*packed_id);
                         if topic_bitmap.is_empty() {
                             drop(topic_bitmap);
-                            self.topic_indexes[i].remove(topic);
+                            self.topic_indexes[i].remove(&topic_key);
                         }
                     }
                 }
             }
         }
-
-        self.clear_block_coverage(block_number);
 
         self.clear_affected_exact_results(block_number);
 
@@ -114,7 +121,9 @@ impl LogCache {
         self.chunk_index.clear();
         self.block_index.clear();
         self.covered_blocks.clear();
+        self.filtered_coverage.invalidate_all();
         self.exact_results.invalidate_all();
+        self.clear_overflow_tracking();
 
         {
             let mut stats = self.stats.write().await;
@@ -266,9 +275,16 @@ impl LogCache {
             .map(|e| *e.key())
             .collect();
 
+        // By chunk, because blocks without logs are not in the block index. Coverage goes first so
+        // that no query finds a block covered after its logs are gone.
+        self.clear_coverage_before_chunk(keep_chunk);
+
         for block_number in old_blocks {
-            self.invalidate_block(block_number);
+            self.remove_block_logs(block_number);
         }
+
+        self.overflow_addresses.retain(|(chunk_id, _)| *chunk_id >= keep_chunk);
+        self.overflow_topics.retain(|(chunk_id, _, _)| *chunk_id >= keep_chunk);
 
         self.update_stats().await;
     }

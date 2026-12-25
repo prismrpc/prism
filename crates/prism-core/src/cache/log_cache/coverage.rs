@@ -4,12 +4,116 @@
 //! distinction between "fetched but empty" and "not yet fetched".
 
 use super::LogCache;
+use crate::cache::types::LogFilter;
 use roaring::RoaringBitmap;
 use std::sync::Arc;
 use tracing::trace;
 
+/// The part of a [`LogFilter`] that decides which logs of a block were fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CoverageKey {
+    address: Option<[u8; 20]>,
+    topics: [Option<[u8; 32]>; 4],
+}
+
+impl CoverageKey {
+    fn new(filter: &LogFilter) -> Self {
+        Self { address: filter.address, topics: filter.topics }
+    }
+
+    fn is_unfiltered(&self) -> bool {
+        self.address.is_none() && self.topics.iter().all(Option::is_none)
+    }
+
+    /// Returns the key of every filter whose logs include all logs of `filter`: the filter
+    /// itself, and each one that drops some of its conditions.
+    ///
+    /// The key without any condition is left out, because `covered_blocks` tracks that one.
+    pub(crate) fn covering(filter: &LogFilter) -> Vec<Self> {
+        let mut keys = vec![Self::new(filter)];
+
+        if filter.address.is_some() {
+            keys.push(Self { address: None, ..keys[0] });
+        }
+        for position in 0..filter.topics.len() {
+            if filter.topics[position].is_some() {
+                for i in 0..keys.len() {
+                    let mut key = keys[i];
+                    key.topics[position] = None;
+                    keys.push(key);
+                }
+            }
+        }
+
+        keys.retain(|key| !key.is_unfiltered());
+        keys
+    }
+}
+
 impl LogCache {
-    /// Marks a block range as successfully covered (fetched with or without logs).
+    /// Marks the block range of a filter as fetched, for the logs that match the filter.
+    ///
+    /// Later queries can use this range if their filter is the same or narrower. A range that was
+    /// fetched for one address is still missing for every other address.
+    pub fn mark_filter_covered(&self, filter: &LogFilter) {
+        // Not a standard field, so it is unknown whether the upstream applied it.
+        if !filter.topics_anywhere.is_empty() {
+            return;
+        }
+
+        let key = CoverageKey::new(filter);
+        if key.is_unfiltered() {
+            self.mark_range_covered(filter.from_block, filter.to_block);
+            return;
+        }
+
+        for chunk_id in self.get_chunk_id(filter.from_block)..=self.get_chunk_id(filter.to_block) {
+            let (chunk_start, chunk_end) = self.get_chunk_range(chunk_id);
+            let range_start = filter.from_block.max(chunk_start);
+            let range_end = filter.to_block.min(chunk_end);
+
+            self.filtered_coverage.entry((key, chunk_id)).and_upsert_with(|entry| {
+                let mut bitmap = entry.map_or_else(Arc::default, moka::Entry::into_value);
+                let blocks: &mut RoaringBitmap = Arc::make_mut(&mut bitmap);
+                for block in range_start..=range_end {
+                    #[allow(clippy::cast_possible_truncation)]
+                    blocks.insert((block % self.config.chunk_size) as u32);
+                }
+                bitmap
+            });
+        }
+    }
+
+    /// Removes blocks from the coverage of every filter in one chunk.
+    fn clear_filtered_coverage(&self, chunk_id: u64, from_block: u64, to_block: u64) {
+        for (key, _) in &self.filtered_coverage {
+            if key.1 != chunk_id {
+                continue;
+            }
+            self.filtered_coverage.entry_by_ref(&*key).and_upsert_with(|entry| {
+                let mut bitmap = entry.map_or_else(Arc::default, moka::Entry::into_value);
+                let blocks: &mut RoaringBitmap = Arc::make_mut(&mut bitmap);
+                for block in from_block..=to_block {
+                    #[allow(clippy::cast_possible_truncation)]
+                    blocks.remove((block % self.config.chunk_size) as u32);
+                }
+                bitmap
+            });
+        }
+    }
+
+    /// Drops all coverage of chunks older than `chunk_id`.
+    pub(crate) fn clear_coverage_before_chunk(&self, chunk_id: u64) {
+        self.covered_blocks.retain(|chunk, _| *chunk >= chunk_id);
+        for (key, _) in &self.filtered_coverage {
+            if key.1 < chunk_id {
+                self.filtered_coverage.invalidate(&*key);
+            }
+        }
+    }
+
+    /// Marks a block range as successfully covered (fetched without a filter, with or without
+    /// logs). Use [`Self::mark_filter_covered`] for ranges fetched with an address or topics.
     ///
     /// Call this after successfully fetching logs for a range, even if the result
     /// was empty. This allows the cache to distinguish "no logs exist" from
@@ -126,6 +230,8 @@ impl LogCache {
         #[allow(clippy::cast_possible_truncation)]
         let block_offset = (block_number % self.config.chunk_size) as u32;
 
+        self.clear_filtered_coverage(chunk_id, block_number, block_number);
+
         if let Some(mut bitmap) = self.covered_blocks.get_mut(&chunk_id) {
             Arc::make_mut(&mut bitmap).remove(block_offset);
 
@@ -151,11 +257,13 @@ impl LogCache {
         let end_chunk = self.get_chunk_id(to_block);
 
         for chunk_id in start_chunk..=end_chunk {
-            if let Some(mut bitmap) = self.covered_blocks.get_mut(&chunk_id) {
-                let (chunk_start, chunk_end) = self.get_chunk_range(chunk_id);
-                let range_start = from_block.max(chunk_start);
-                let range_end = to_block.min(chunk_end);
+            let (chunk_start, chunk_end) = self.get_chunk_range(chunk_id);
+            let range_start = from_block.max(chunk_start);
+            let range_end = to_block.min(chunk_end);
 
+            self.clear_filtered_coverage(chunk_id, range_start, range_end);
+
+            if let Some(mut bitmap) = self.covered_blocks.get_mut(&chunk_id) {
                 let bm = Arc::make_mut(&mut bitmap);
                 for block in range_start..=range_end {
                     #[allow(clippy::cast_possible_truncation)]
@@ -177,17 +285,35 @@ impl LogCache {
     pub fn covered_block_count(&self) -> u64 {
         self.covered_blocks.iter().map(|entry| entry.value().len()).sum()
     }
+}
 
-    /// Marks a single block as covered (internal helper).
-    pub(crate) fn mark_block_covered(&self, block_number: u64) {
-        let chunk_id = self.get_chunk_id(block_number);
-        #[allow(clippy::cast_possible_truncation)]
-        let block_offset = (block_number % self.config.chunk_size) as u32;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-        let mut entry = self
-            .covered_blocks
-            .entry(chunk_id)
-            .or_insert_with(|| Arc::new(RoaringBitmap::new()));
-        Arc::make_mut(&mut entry).insert(block_offset);
+    #[test]
+    fn test_covering_returns_the_filter_and_every_broader_one() {
+        let (address, topic0, topic2) = ([1u8; 20], [2u8; 32], [3u8; 32]);
+        let filter = LogFilter::new(1, 2)
+            .with_address(address)
+            .with_topic(0, topic0)
+            .with_topic(2, topic2);
+
+        let keys = CoverageKey::covering(&filter);
+
+        // Each of the three conditions kept or dropped, without the key that has none.
+        let mut expected = Vec::new();
+        for address in [Some(address), None] {
+            for first in [Some(topic0), None] {
+                for third in [Some(topic2), None] {
+                    expected.push(CoverageKey { address, topics: [first, None, third, None] });
+                }
+            }
+        }
+        expected.retain(|key| !key.is_unfiltered());
+        assert_eq!(keys.len(), 7);
+        assert!(expected.iter().all(|key| keys.contains(key)));
+
+        assert!(CoverageKey::covering(&LogFilter::new(1, 2)).is_empty());
     }
 }

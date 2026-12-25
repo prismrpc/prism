@@ -1,5 +1,5 @@
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2021"
 rust-version = "1.93.0"
 authors = ["Redisun <anon@anon.anon>"]
@@ -33,7 +33,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
 metrics = "0.24.2"
 metrics-exporter-prometheus = "0.17.2"
-moka = { version = "0.12", features = ["future"]}
+moka = { version = "0.12", features = ["future", "sync"]}
 thiserror = "2.0.16"
 anyhow = "1.0.0"
 config = "0.15.14"

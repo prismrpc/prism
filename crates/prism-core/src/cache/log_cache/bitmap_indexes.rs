@@ -34,9 +34,6 @@ impl LogCache {
         self.update_chunk_index(log_id);
         self.update_block_index(log_id);
 
-        // Automatically mark the block as covered when inserting a log
-        self.mark_block_covered(log_id.block_number);
-
         if !update_stats {
             // Mark stats as dirty for lazy computation (standardized pattern)
             self.stats_dirty.store(true, Ordering::Relaxed);
@@ -76,23 +73,23 @@ impl LogCache {
     // ===== Index Update Helpers =====
 
     fn update_address_index(&self, log_id: LogId, log_record: &LogRecord) {
-        match log_id.pack() {
+        let key = (self.get_chunk_id(log_id.block_number), log_record.address);
+
+        match log_id.pack_with_chunk_size(self.config.chunk_size) {
             Ok(packed_id) => {
-                let mut entry = self
-                    .address_index
-                    .entry(log_record.address)
-                    .or_insert_with(|| Arc::new(RoaringBitmap::new()));
+                let mut entry =
+                    self.address_index.entry(key).or_insert_with(|| Arc::new(RoaringBitmap::new()));
                 let max_u64 = u64::try_from(self.config.max_bitmap_entries).unwrap_or(u64::MAX);
                 if entry.len() < max_u64 {
                     Arc::make_mut(&mut entry).insert(packed_id);
                 } else {
-                    self.overflow_addresses.insert(log_record.address);
+                    self.overflow_addresses.insert(key);
                     error!(
                         address = ?log_record.address,
                         cap = self.config.max_bitmap_entries,
                         block = log_id.block_number,
                         log_index = log_id.log_index,
-                        "address index bitmap overflow - queries for this address may return incomplete results"
+                        "address index bitmap overflow - queries for this address will not use the cache for these blocks"
                     );
                 }
             }
@@ -103,12 +100,14 @@ impl LogCache {
     }
 
     fn update_topic_indexes(&self, log_id: LogId, log_record: &LogRecord) {
-        match log_id.pack() {
+        let chunk_id = self.get_chunk_id(log_id.block_number);
+
+        match log_id.pack_with_chunk_size(self.config.chunk_size) {
             Ok(packed_id) => {
                 for (i, topic) in log_record.topics.iter().enumerate() {
                     if let Some(topic) = topic {
                         let mut entry = self.topic_indexes[i]
-                            .entry(*topic)
+                            .entry((chunk_id, *topic))
                             .or_insert_with(|| Arc::new(RoaringBitmap::new()));
                         let max_u64 =
                             u64::try_from(self.config.max_bitmap_entries).unwrap_or(u64::MAX);
@@ -116,14 +115,14 @@ impl LogCache {
                             Arc::make_mut(&mut entry).insert(packed_id);
                         } else {
                             #[allow(clippy::cast_possible_truncation)]
-                            self.overflow_topics.insert((i as u8, *topic));
+                            self.overflow_topics.insert((chunk_id, i as u8, *topic));
                             error!(
                                 topic = ?topic,
                                 topic_position = i,
                                 cap = self.config.max_bitmap_entries,
                                 block = log_id.block_number,
                                 log_index = log_id.log_index,
-                                "topic index bitmap overflow - queries for this topic may return incomplete results"
+                                "topic index bitmap overflow - queries for this topic will not use the cache for these blocks"
                             );
                         }
                     }
@@ -138,7 +137,7 @@ impl LogCache {
     fn update_chunk_index(&self, log_id: LogId) {
         let chunk_id = self.get_chunk_id(log_id.block_number);
 
-        match log_id.pack() {
+        match log_id.pack_with_chunk_size(self.config.chunk_size) {
             Ok(packed_id) => {
                 let mut entry = self
                     .chunk_index
@@ -161,24 +160,26 @@ impl LogCache {
 
     /// Checks if an address index has overflowed its bitmap capacity.
     ///
-    /// Returns `true` if the address bitmap exceeded `max_bitmap_entries`,
-    /// indicating that queries filtering by this address may return incomplete results.
+    /// Returns `true` if the address bitmap of any chunk exceeded `max_bitmap_entries`. Queries
+    /// for this address do not use the cache for those chunks.
     #[must_use]
     pub fn is_address_overflowed(&self, address: &[u8; 20]) -> bool {
-        self.overflow_addresses.contains(address)
+        self.overflow_addresses.iter().any(|entry| entry.1 == *address)
     }
 
     /// Checks if a topic index has overflowed its bitmap capacity.
     ///
-    /// Returns `true` if the topic bitmap exceeded `max_bitmap_entries`,
-    /// indicating that queries filtering by this topic may return incomplete results.
+    /// Returns `true` if the topic bitmap of any chunk exceeded `max_bitmap_entries`. Queries for
+    /// this topic do not use the cache for those chunks.
     ///
     /// # Arguments
     /// * `position` - Topic position (0-3)
     /// * `topic` - Topic value
     #[must_use]
     pub fn is_topic_overflowed(&self, position: u8, topic: &[u8; 32]) -> bool {
-        self.overflow_topics.contains(&(position, *topic))
+        self.overflow_topics
+            .iter()
+            .any(|entry| entry.1 == position && entry.2 == *topic)
     }
 
     /// Returns the number of overflowed addresses.

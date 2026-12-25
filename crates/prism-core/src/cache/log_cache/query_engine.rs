@@ -3,11 +3,11 @@
 //! Handles log queries, bitmap filtering, exact result caching,
 //! and log retrieval operations.
 
-use super::LogCache;
+use super::{coverage::CoverageKey, LogCache};
 use crate::cache::types::{LogFilter, LogId, LogRecord};
 use roaring::RoaringBitmap;
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashMap, HashSet},
     sync::{atomic::Ordering, Arc},
 };
 use tracing::{debug, trace};
@@ -54,29 +54,21 @@ impl LogCache {
         let start_chunk = self.get_chunk_id(filter.from_block);
         let end_chunk = self.get_chunk_id(filter.to_block);
 
-        let mut filter_bitmaps = self.prepare_filter_bitmaps(filter);
+        let coverage_keys = CoverageKey::covering(filter);
 
         for chunk_id in start_chunk..=end_chunk {
-            self.add_chunk_coverage(
-                chunk_id,
-                filter.from_block,
-                effective_to_block,
-                &mut covered_blocks,
-            );
-
-            if let Some(chunk_bitmap) = self.chunk_index.get(&chunk_id) {
-                if let Some(ref mut bitmaps) = filter_bitmaps {
-                    let filtered = Self::intersect_filters_in_order(&chunk_bitmap, bitmaps);
-                    if !filtered.is_empty() {
-                        Self::collect_matching_logs_for_chunk(
-                            chunk_id,
-                            &filtered,
-                            filter,
-                            &mut log_ids,
-                        );
-                    }
-                }
+            // An overflowed index does not know all logs, so leave the chunk uncovered.
+            if !self.is_index_overflowed(chunk_id, filter) {
+                self.add_chunk_coverage(
+                    chunk_id,
+                    filter.from_block,
+                    effective_to_block,
+                    &coverage_keys,
+                    &mut covered_blocks,
+                );
             }
+
+            self.collect_cached_logs(chunk_id, filter, &mut log_ids);
         }
 
         let missing_ranges =
@@ -98,8 +90,70 @@ impl LogCache {
         (log_ids, missing_ranges)
     }
 
+    /// Adds the cached logs of a chunk that match the filter, whether or not their blocks are
+    /// covered.
+    fn collect_cached_logs(&self, chunk_id: u64, filter: &LogFilter, out: &mut Vec<LogId>) {
+        let Some(chunk_bitmap) = self.chunk_index.get(&chunk_id) else {
+            return;
+        };
+        let Some(mut bitmaps) = self.prepare_filter_bitmaps(chunk_id, filter) else {
+            return;
+        };
+
+        let filtered = Self::intersect_filters_in_order(&chunk_bitmap, &mut bitmaps);
+        self.collect_matching_logs_for_chunk(chunk_id, &filtered, filter, out);
+    }
+
+    /// Finds blocks whose cached logs contradict the logs that were just fetched for a filter.
+    ///
+    /// This happens when a block was replaced and no reorg was reported, for example without a
+    /// `WebSocket` connection. Its old logs would otherwise stay in the indexes next to the new
+    /// ones.
+    #[must_use]
+    pub fn find_replaced_blocks(
+        &self,
+        filter: &LogFilter,
+        fetched: &[(LogId, LogRecord)],
+    ) -> BTreeSet<u64> {
+        let fetched_ids: HashSet<LogId> = fetched.iter().map(|(log_id, _)| *log_id).collect();
+        let block_hashes: HashMap<u64, [u8; 32]> = fetched
+            .iter()
+            .map(|(log_id, log_record)| (log_id.block_number, log_record.block_hash))
+            .collect();
+
+        let mut cached_ids = Vec::new();
+        for chunk_id in self.get_chunk_id(filter.from_block)..=self.get_chunk_id(filter.to_block) {
+            self.collect_cached_logs(chunk_id, filter, &mut cached_ids);
+        }
+
+        let mut replaced: BTreeSet<u64> = cached_ids
+            .iter()
+            .filter(|log_id| !fetched_ids.contains(log_id))
+            .map(|log_id| log_id.block_number)
+            .collect();
+
+        for (block_number, block_hash) in block_hashes {
+            let has_other_hash = self.block_index.get(&block_number).is_some_and(|log_ids| {
+                log_ids.iter().any(|log_id| {
+                    self.log_store.get(log_id).is_some_and(|log| log.block_hash != block_hash)
+                })
+            });
+            if has_other_hash {
+                replaced.insert(block_number);
+            }
+        }
+
+        replaced
+    }
+
+    /// Returns the newest block that is deep enough below the tip to be served from the cache.
+    #[must_use]
+    pub fn safe_block(&self, current_tip: u64) -> u64 {
+        current_tip.saturating_sub(self.config.safety_depth)
+    }
+
     fn effective_to_block(&self, filter: &LogFilter, current_tip: u64) -> u64 {
-        let safe_upper = current_tip.saturating_sub(self.config.safety_depth);
+        let safe_upper = self.safe_block(current_tip);
         if filter.from_block > safe_upper {
             filter.from_block.saturating_sub(1)
         } else {
@@ -107,14 +161,27 @@ impl LogCache {
         }
     }
 
+    /// Checks if an index that the filter needs has overflowed in this chunk.
+    fn is_index_overflowed(&self, chunk_id: u64, filter: &LogFilter) -> bool {
+        let address_overflowed = filter
+            .address
+            .is_some_and(|addr| self.overflow_addresses.contains(&(chunk_id, addr)));
+
+        address_overflowed ||
+            (0u8..).zip(&filter.topics).any(|(position, topic)| {
+                topic.is_some_and(|t| self.overflow_topics.contains(&(chunk_id, position, t)))
+            })
+    }
+
     fn prepare_filter_bitmaps(
         &self,
+        chunk_id: u64,
         filter: &LogFilter,
     ) -> Option<Vec<(usize, Arc<RoaringBitmap>)>> {
         let mut filters: Vec<(usize, Arc<RoaringBitmap>)> = Vec::new();
 
         if let Some(addr) = filter.address {
-            if let Some(addr_bitmap) = self.address_index.get(&addr) {
+            if let Some(addr_bitmap) = self.address_index.get(&(chunk_id, addr)) {
                 filters.push((
                     usize::try_from(addr_bitmap.len()).unwrap_or(usize::MAX),
                     Arc::clone(&addr_bitmap),
@@ -126,7 +193,7 @@ impl LogCache {
 
         for (i, filter_topic) in filter.topics.iter().enumerate() {
             if let Some(topic) = filter_topic {
-                if let Some(topic_bitmap) = self.topic_indexes[i].get(topic) {
+                if let Some(topic_bitmap) = self.topic_indexes[i].get(&(chunk_id, *topic)) {
                     filters.push((
                         usize::try_from(topic_bitmap.len()).unwrap_or(usize::MAX),
                         Arc::clone(&topic_bitmap),
@@ -140,9 +207,9 @@ impl LogCache {
         Some(filters)
     }
 
-    /// Adds covered blocks from the explicit coverage bitmap for a chunk.
+    /// Adds covered blocks from the explicit coverage bitmaps for a chunk.
     ///
-    /// This method uses the `covered_blocks` bitmap (explicit coverage tracking)
+    /// This method uses `covered_blocks` and the `filtered_coverage` of the given keys
     /// to determine which blocks have been fetched. This enables distinguishing
     /// "no logs exist" from "not yet fetched".
     fn add_chunk_coverage(
@@ -150,15 +217,20 @@ impl LogCache {
         chunk_id: u64,
         from_block: u64,
         effective_to_block: u64,
+        coverage_keys: &[CoverageKey],
         covered_blocks_out: &mut HashSet<u64>,
     ) {
-        if let Some(coverage_bitmap) = self.covered_blocks.get(&chunk_id) {
-            let (chunk_start, chunk_end) = self.get_chunk_range(chunk_id);
+        let unfiltered = self.covered_blocks.get(&chunk_id).map(|bitmap| Arc::clone(&bitmap));
+        let filtered = coverage_keys
+            .iter()
+            .filter_map(|key| self.filtered_coverage.get(&(*key, chunk_id)));
 
-            // Only check blocks within the query range and chunk bounds
-            let range_start = from_block.max(chunk_start);
-            let range_end = effective_to_block.min(chunk_end);
+        // Only check blocks within the query range and chunk bounds
+        let (chunk_start, chunk_end) = self.get_chunk_range(chunk_id);
+        let range_start = from_block.max(chunk_start);
+        let range_end = effective_to_block.min(chunk_end);
 
+        for coverage_bitmap in unfiltered.into_iter().chain(filtered) {
             for block in range_start..=range_end {
                 #[allow(clippy::cast_possible_truncation)]
                 let block_offset = (block % self.config.chunk_size) as u32;
@@ -189,13 +261,15 @@ impl LogCache {
     }
 
     fn collect_matching_logs_for_chunk(
+        &self,
         chunk_id: u64,
         bitmap: &RoaringBitmap,
         filter: &LogFilter,
         out: &mut Vec<LogId>,
     ) {
         for packed_id in bitmap {
-            let log_id = LogId::unpack_with_chunk(packed_id, chunk_id);
+            let log_id =
+                LogId::unpack_with_chunk_and_size(packed_id, chunk_id, self.config.chunk_size);
             if log_id.block_number >= filter.from_block && log_id.block_number <= filter.to_block {
                 out.push(log_id);
             }

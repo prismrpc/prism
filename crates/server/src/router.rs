@@ -45,6 +45,7 @@ fn extract_request_id(payload: &Value) -> Arc<Value> {
 }
 
 type BatchResponse = (StatusCode, [(&'static str, String); 1], Json<Value>);
+const MAX_BATCH_ITEMS: usize = 1000;
 
 /// Handles JSON-RPC requests (single or batched).
 ///
@@ -234,6 +235,28 @@ async fn handle_batch_request(proxy_engine: Arc<ProxyEngine>, payload: Value) ->
     let start_time = std::time::Instant::now();
     let batch_size = items.len();
     info!("Received batched RPC request with {} items", batch_size);
+
+    if batch_size > MAX_BATCH_ITEMS {
+        let error_response = JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION_COW,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32600,
+                message: format!(
+                    "Invalid Request: batch size {batch_size} exceeds maximum of {MAX_BATCH_ITEMS}"
+                ),
+                data: None,
+            }),
+            id: Arc::new(Value::Null),
+            cache_status: None,
+            serving_upstream: None,
+        };
+        return (
+            StatusCode::BAD_REQUEST,
+            [("x-cache-status", "MISS".to_string())],
+            Json(serialize_response(&error_response)),
+        );
+    }
 
     // Pre-allocate response vector with exact capacity to avoid reallocation
     let mut futures = Vec::with_capacity(batch_size);
@@ -651,6 +674,33 @@ mod tests {
 
         let responses: Vec<Value> = body_to_json(body).await.as_array().unwrap().clone();
         assert_eq!(responses.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_handle_rpc_batch_size_limit() {
+        // Unsupported methods, so that no item needs an upstream.
+        let batch = |size: usize| {
+            let item = serde_json::json!({"jsonrpc": "2.0", "method": "unsupported", "id": 1});
+            Json(Value::Array(vec![item; size]))
+        };
+        let proxy_engine = create_test_proxy_engine();
+
+        let response = handle_rpc(State(Arc::clone(&proxy_engine)), batch(MAX_BATCH_ITEMS)).await;
+        let (parts, body) = response.into_response().into_parts();
+        assert_eq!(parts.status, StatusCode::OK);
+        assert_eq!(body_to_json(body).await.as_array().map(Vec::len), Some(MAX_BATCH_ITEMS));
+
+        let response = handle_rpc(State(proxy_engine), batch(MAX_BATCH_ITEMS + 1)).await;
+        let (parts, body) = response.into_response().into_parts();
+        assert_eq!(parts.status, StatusCode::BAD_REQUEST);
+        assert_eq!(parts.headers.get("x-cache-status").unwrap(), "MISS");
+        let error = body_to_json(body).await;
+        assert_eq!(error["error"]["code"], -32600);
+        assert_eq!(
+            error["error"]["message"],
+            "Invalid Request: batch size 1001 exceeds maximum of 1000"
+        );
+        assert_eq!(error["id"], Value::Null);
     }
 
     #[tokio::test]
