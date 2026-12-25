@@ -151,6 +151,20 @@ fn init_core_services(
     })
 }
 
+/// Binds the RPC listener to the configured address and port.
+///
+/// # Errors
+///
+/// Returns an error if the address is invalid or already in use.
+async fn bind_rpc_listener(config: &AppConfig) -> Result<tokio::net::TcpListener> {
+    let address = config.server.bind_address.as_str();
+    let port = config.server.bind_port;
+
+    tokio::net::TcpListener::bind((address, port))
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to bind RPC server to {address}:{port}: {e}"))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     CryptoProvider::install_default(default_provider())
@@ -195,10 +209,9 @@ async fn main() -> Result<()> {
     });
 
     let app = create_app_with_security(services.proxy_engine.clone(), &config).await?;
-    let addr = SocketAddr::from(([0, 0, 0, 0], config.server.bind_port));
-    info!(address = %addr, "RPC server listening");
+    let listener = bind_rpc_listener(&config).await?;
+    info!(address = %listener.local_addr()?, "RPC server listening");
 
-    let listener = tokio::net::TcpListener::bind(addr).await?;
     let rpc_server = serve(listener, app.into_make_service_with_connect_info::<SocketAddr>());
 
     // Start admin server if enabled
@@ -539,6 +552,33 @@ mod tests {
             metrics_collector,
             alert_manager,
         ))
+    }
+
+    #[tokio::test]
+    async fn test_rpc_listener_uses_configured_bind_address() {
+        let mut config = create_test_config_no_auth();
+        config.server.bind_port = 0;
+
+        for address in ["127.0.0.1", "0.0.0.0"] {
+            config.server.bind_address = address.to_string();
+            let listener = bind_rpc_listener(&config).await.expect("address is valid");
+            let bound = listener.local_addr().expect("listener is bound");
+            assert_eq!(bound.ip().to_string(), address);
+        }
+
+        config.server.bind_address = "0.0.0.0:3030".to_string();
+        assert!(bind_rpc_listener(&config).await.is_err());
+    }
+
+    /// The release archive ships this file as `config.example.toml`.
+    #[tokio::test]
+    async fn test_example_config_starts_as_shipped() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../config/example.toml");
+        let config = AppConfig::from_file(path).expect("example config is valid");
+
+        assert!(!config.upstreams.providers.is_empty());
+        assert_eq!(config.server.bind_address, "127.0.0.1");
+        assert!(create_app_with_security(create_test_proxy_engine(), &config).await.is_ok());
     }
 
     #[tokio::test]
