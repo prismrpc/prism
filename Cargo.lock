@@ -2484,6 +2484,7 @@ dependencies = [
  "md5",
  "metrics",
  "metrics-exporter-prometheus",
+ "mockito",
  "moka",
  "once_cell",
  "parking_lot",

@@ -920,3 +920,22 @@ async fn test_logs_of_a_replaced_block_are_removed() {
     let filter = create_log_filter_with_address(999, 1000, old_address.as_str().unwrap());
     assert_eq!(get_logs(&engine, filter).await, (CacheStatus::Empty, vec![]));
 }
+
+#[tokio::test]
+#[serial]
+async fn test_range_with_an_unreadable_log_is_not_cached_as_complete() {
+    let mut mock = RpcMockBuilder::new().await;
+    let chain_state = Arc::new(ChainState::new());
+    let _ = chain_state.update_tip_simple(1000).await;
+    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), chain_state);
+
+    let mut logs = create_test_logs(100, 102, 1);
+    logs[1]["data"] = json!(null);
+    mock.mock_get_logs_for_range(100, 102, &logs);
+
+    for _ in 0..2 {
+        let (status, blocks) = get_logs(&engine, create_log_filter(100, 102)).await;
+        assert_eq!(blocks, vec![100, 101, 102]);
+        assert_ne!(status, CacheStatus::Full, "the cache does not have the log of block 101");
+    }
+}

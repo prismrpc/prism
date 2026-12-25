@@ -68,6 +68,7 @@ hostname = { workspace = true }
 utoipa = { version = "5", features = ["chrono"] }
 
 [dev-dependencies]
+mockito = { workspace = true }
 tempfile = { workspace = true }
 criterion = { workspace = true, features = ["html_reports"] }
 proptest = "1.4"
