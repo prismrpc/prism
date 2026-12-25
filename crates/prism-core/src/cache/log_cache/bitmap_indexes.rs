@@ -153,7 +153,7 @@ impl LogCache {
 
     /// Updates the block index with a new log entry for efficient invalidation lookup.
     fn update_block_index(&self, log_id: LogId) {
-        self.block_index.entry(log_id.block_number).or_default().push(log_id);
+        self.block_index.entry(log_id.block_number).or_default().insert(log_id);
     }
 
     // ===== Overflow Tracking =====

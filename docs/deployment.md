@@ -295,17 +295,27 @@ Key metrics to monitor:
 
 ```
 # Request metrics
-prism_requests_total{method,status}
-prism_request_duration_seconds{method,quantile}
+rpc_requests_total{method,upstream}
+rpc_requests_error_total{method,upstream}
+rpc_request_duration_seconds_bucket{method,upstream,le}
 
 # Cache metrics
-prism_cache_hits_total{cache_type}
-prism_cache_misses_total{cache_type}
+rpc_cache_hits_total{method}
+rpc_cache_misses_total{method}
 
 # Upstream metrics
-prism_upstream_requests_total{upstream,status}
-prism_upstream_response_time_seconds{upstream}
-prism_upstream_health{upstream}  # 1 = healthy, 0 = unhealthy
+rpc_upstream_health{upstream}         # 1 = healthy, 0 = unhealthy
+rpc_healthy_upstreams
+rpc_circuit_breaker_state{upstream}   # 0 = closed, 0.5 = half-open, 1 = open
+rpc_circuit_breaker_transitions_total{upstream,to_state}
+```
+
+Methods that Prism does not support are counted as `method="unsupported"`.
+
+For percentiles, add up the buckets first:
+
+```
+histogram_quantile(0.95, sum by (le) (rate(rpc_request_duration_seconds_bucket[5m])))
 ```
 
 ### Grafana Dashboard

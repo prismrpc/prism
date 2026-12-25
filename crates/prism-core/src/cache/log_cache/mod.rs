@@ -20,6 +20,7 @@ use moka::future::Cache;
 use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 use std::{
+    collections::HashSet,
     sync::{atomic::AtomicBool, Arc},
     time::Instant,
 };
@@ -70,9 +71,9 @@ pub struct LogCache {
     /// Chunk ID -> packed log IDs bitmap. Arc-wrapped for O(1) cloning.
     pub(crate) chunk_index: DashMap<u64, Arc<RoaringBitmap>, RandomState>,
 
-    /// Reverse index: `block_number` -> `Vec<LogId>` for efficient invalidation.
+    /// Reverse index: `block_number` -> log IDs, for efficient invalidation.
     /// This enables O(1) lookup of logs to invalidate during reorgs instead of O(n) scan.
-    pub(crate) block_index: DashMap<u64, Vec<LogId>, RandomState>,
+    pub(crate) block_index: DashMap<u64, HashSet<LogId, RandomState>, RandomState>,
 
     /// Explicit coverage tracking: which blocks have been successfully fetched without a filter.
     ///
@@ -238,6 +239,20 @@ mod tests {
             cache.insert_log(log_id, log_record).await;
             cache.mark_range_covered(block_num, block_num);
         }
+    }
+
+    #[tokio::test]
+    async fn test_repeated_inserts_do_not_grow_the_cache() {
+        let cache = LogCache::new(&LogCacheConfig::default()).unwrap();
+        let log_id = LogId::new(1000, 0);
+        let log = create_test_log_record([1u8; 20], None);
+        for _ in 0..100 {
+            cache.insert_logs_bulk_no_stats(vec![(log_id, log.clone())]).await;
+        }
+        assert_eq!(cache.block_index.get(&1000).unwrap().len(), 1);
+
+        cache.invalidate_block(1000);
+        assert!(cache.log_store.is_empty() && cache.block_index.is_empty());
     }
 
     #[tokio::test]

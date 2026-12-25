@@ -152,8 +152,8 @@ impl ProxyEngine {
         }
 
         if !is_method_allowed(&method) {
-            let error = ProxyError::MethodNotSupported(method);
-            self.ctx.metrics_collector.record_proxy_error(&error.to_string(), &error);
+            let error = ProxyError::MethodNotSupported(method.clone());
+            self.ctx.metrics_collector.record_proxy_error(&method, &error);
             return Err(error);
         }
 

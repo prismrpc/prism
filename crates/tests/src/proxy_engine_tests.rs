@@ -121,6 +121,19 @@ async fn test_invalid_jsonrpc_version_rejected() {
 }
 
 #[tokio::test]
+async fn test_method_names_from_clients_are_not_kept() {
+    let engine = create_test_proxy_engine("http://127.0.0.1:1");
+    for method in ["eth_madeUpName1", "eth_made-up-name-2"] {
+        let request = JsonRpcRequest::new(method, Some(json!([])), json!(1));
+        assert!(engine.process_request(request).await.is_err());
+    }
+
+    let metrics = engine.get_metrics_collector().get_prometheus_metrics();
+    assert!(!metrics.contains("eth_madeUpName1") && !metrics.contains("eth_made-up-name-2"));
+    assert!(metrics.contains(r#"rpc_validation_errors_by_type_total{method="unsupported""#));
+}
+
+#[tokio::test]
 #[serial]
 async fn test_unsupported_method_rejected() {
     let mock = RpcMockBuilder::new().await;

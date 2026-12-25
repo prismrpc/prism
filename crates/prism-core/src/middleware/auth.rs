@@ -5,7 +5,7 @@ use crate::{
         repository::{ApiKeyRepository, UsageUpdate},
         AuthError, AuthenticatedKey,
     },
-    types::is_method_allowed,
+    types::counted_method,
 };
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
@@ -25,10 +25,6 @@ const USAGE_FLUSH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// Number of locks that keep requests with the same key from verifying it at the same time.
 const VERIFY_LOCKS: usize = 64;
-
-/// Name under which methods that Prism does not support are counted. Clients choose these names, so
-/// storing them would let a client fill memory and database.
-const UNSUPPORTED_METHOD: &str = "unsupported";
 
 /// Checks API keys and enforces their limits.
 ///
@@ -220,7 +216,7 @@ impl ApiKeyAuth {
 
         let usage = self.usage.get(&key.id).map(|usage| Arc::clone(&usage));
         usage.map_or(Err(AuthError::InvalidApiKey), |usage| {
-            usage.lock().take(key, counted_name(method))
+            usage.lock().take(key, counted_method(method))
         })
     }
 
@@ -231,7 +227,7 @@ impl ApiKeyAuth {
         };
 
         let mut usage = usage.lock();
-        let method = usage.unsaved.methods.entry(counted_name(method).to_string()).or_default();
+        let method = usage.unsaved.methods.entry(counted_method(method).to_string()).or_default();
         method.finished_requests += 1;
         method.errors += i64::from(!success);
         method.latency_ms += i64::try_from(latency.as_millis()).unwrap_or(i64::MAX);
@@ -271,14 +267,6 @@ impl ApiKeyAuth {
                 self.flush_usage().await;
             }
         })
-    }
-}
-
-fn counted_name(method: &str) -> &str {
-    if is_method_allowed(method) {
-        method
-    } else {
-        UNSUPPORTED_METHOD
     }
 }
 
@@ -707,7 +695,7 @@ mod tests {
         let usage = recorded[0].methods["eth_chainId"];
         assert_eq!((usage.quota_requests, usage.finished_requests), (2, 2));
         assert_eq!((usage.errors, usage.latency_ms), (0, 10));
-        assert_eq!(recorded[0].methods[UNSUPPORTED_METHOD].errors, 2);
+        assert_eq!(recorded[0].methods["unsupported"].errors, 2);
     }
 
     #[tokio::test]

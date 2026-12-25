@@ -31,6 +31,7 @@ pub struct PrismRuntime {
     config: AppConfig,
     health_task: Option<JoinHandle<()>>,
     websocket_task: Option<JoinHandle<()>>,
+    metrics_task: JoinHandle<()>,
     shutdown_initiated: Arc<AtomicBool>,
 }
 
@@ -86,6 +87,7 @@ impl PrismRuntime {
             None
         };
 
+        let metrics_task = components.metrics_collector().start_upkeep();
         let shutdown_rx = shutdown_tx.subscribe();
         Self {
             components,
@@ -94,6 +96,7 @@ impl PrismRuntime {
             config,
             health_task,
             websocket_task,
+            metrics_task,
             shutdown_initiated,
         }
     }
@@ -168,6 +171,7 @@ impl PrismRuntime {
             warn!(error = %e, "Failed to send shutdown signal (no receivers)");
         }
         debug!("Shutdown signal broadcast to all tasks");
+        self.metrics_task.abort();
         if let Some(health_task) = self.health_task {
             health_task.abort();
             debug!("Health checker task aborted");

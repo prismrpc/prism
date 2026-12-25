@@ -26,6 +26,9 @@ use crate::admin::types::{
 const PROMETHEUS_CACHE_SIZE: usize = 100;
 /// Time-to-live for cached Prometheus query results in seconds.
 const PROMETHEUS_CACHE_TTL_SECS: u64 = 60;
+/// Shortest and longest time range for queries.
+const MIN_TIME_RANGE_SECS: u64 = 60;
+const MAX_TIME_RANGE_SECS: u64 = 365 * 86400;
 
 /// Sanitize a string for use as a Prometheus label value.
 /// Removes characters that could break or inject into `PromQL` queries.
@@ -159,7 +162,11 @@ impl PrometheusClient {
         step: &str,
     ) -> Result<Vec<TimeSeriesPoint>, PrometheusError> {
         // Check cache first
-        let cache_key = format!("{}:{}:{}:{}", query, start.timestamp(), end.timestamp(), step);
+        // Requests for the last hour have a new end every second, so the key contains it only
+        // rounded down. Otherwise there would never be a hit.
+        let range_secs = (end - start).num_seconds();
+        let rounded_end = end.timestamp() / self.cache_ttl.as_secs().max(1).cast_signed();
+        let cache_key = format!("{query}:{range_secs}:{rounded_end}:{step}");
         if let Some(cached) = self.get_cached(&cache_key) {
             return Ok(cached);
         }
@@ -203,6 +210,11 @@ impl PrometheusClient {
                     let value = value_str
                         .parse::<f64>()
                         .map_err(|e| PrometheusError::ParseError(e.to_string()))?;
+
+                    // Rates and percentiles are NaN for times without requests
+                    if !value.is_finite() {
+                        continue;
+                    }
 
                     points.push(TimeSeriesPoint {
                         timestamp: DateTime::from_timestamp(timestamp as i64, 0)
@@ -282,7 +294,7 @@ impl PrometheusClient {
 
         // Query the rate of RPC requests per second
         // Note: metric name is "rpc_requests_total" (exported by MetricsCollector)
-        let query = r"rate(rpc_requests_total[5m])";
+        let query = "sum(rate(rpc_requests_total[5m]))";
         let step = Self::calculate_step(time_range);
 
         self.query_range(query, start, end, &step).await
@@ -307,39 +319,37 @@ impl PrometheusClient {
 
         // Query histogram quantiles for p50, p95, p99
         // Note: metric name is "rpc_request_duration_seconds" (exported by MetricsCollector)
-        let queries = [
-            ("p50", r"histogram_quantile(0.50, rate(rpc_request_duration_seconds_bucket[5m]))"),
-            ("p95", r"histogram_quantile(0.95, rate(rpc_request_duration_seconds_bucket[5m]))"),
-            ("p99", r"histogram_quantile(0.99, rate(rpc_request_duration_seconds_bucket[5m]))"),
-        ];
+        self.query_latency_percentiles("", start, end, &step).await
+    }
 
-        // Execute all queries in parallel
-        let mut results = Vec::new();
-        for (label, query) in queries {
-            let points = self.query_range(query, start, end, &step).await?;
-            results.push((label, points));
-        }
-
-        // Merge results by timestamp
+    /// Queries the 50th, 95th and 99th percentile of the latency.
+    ///
+    /// `selector` limits the time series, for example `{upstream="name"}`. Buckets of all methods
+    /// and upstreams are added up first, because percentiles cannot be combined afterwards.
+    async fn query_latency_percentiles(
+        &self,
+        selector: &str,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        step: &str,
+    ) -> Result<Vec<LatencyDataPoint>, PrometheusError> {
         let mut merged: HashMap<String, LatencyDataPoint> = HashMap::new();
 
-        for (label, points) in results {
-            for point in points {
-                let entry =
-                    merged.entry(point.timestamp.clone()).or_insert_with(|| LatencyDataPoint {
-                        timestamp: point.timestamp.clone(),
-                        p50: 0.0,
-                        p95: 0.0,
-                        p99: 0.0,
-                    });
+        for quantile in ["0.50", "0.95", "0.99"] {
+            let query = format!(
+                "histogram_quantile({quantile}, sum by (le) (rate(rpc_request_duration_seconds_bucket{selector}[5m])))"
+            );
+            for point in self.query_range(&query, start, end, step).await? {
+                let entry = merged.entry(point.timestamp.clone()).or_insert_with(|| {
+                    LatencyDataPoint { timestamp: point.timestamp, p50: 0.0, p95: 0.0, p99: 0.0 }
+                });
 
                 // Convert seconds to milliseconds
                 let value_ms = point.value * 1000.0;
-                match label {
-                    "p50" => entry.p50 = value_ms,
-                    "p95" => entry.p95 = value_ms,
-                    "p99" => entry.p99 = value_ms,
-                    _ => {}
+                match quantile {
+                    "0.50" => entry.p50 = value_ms,
+                    "0.95" => entry.p95 = value_ms,
+                    _ => entry.p99 = value_ms,
                 }
             }
         }
@@ -372,62 +382,8 @@ impl PrometheusClient {
         // Query histogram quantiles for p50, p95, p99 filtered by upstream label
         // Note: metric name is "rpc_request_duration_seconds" (exported by MetricsCollector)
         let sanitized_upstream = sanitize_label_value(upstream);
-        let queries = [
-            (
-                "p50",
-                format!(
-                    r#"histogram_quantile(0.50, rate(rpc_request_duration_seconds_bucket{{upstream="{sanitized_upstream}"}}[5m]))"#
-                ),
-            ),
-            (
-                "p95",
-                format!(
-                    r#"histogram_quantile(0.95, rate(rpc_request_duration_seconds_bucket{{upstream="{sanitized_upstream}"}}[5m]))"#
-                ),
-            ),
-            (
-                "p99",
-                format!(
-                    r#"histogram_quantile(0.99, rate(rpc_request_duration_seconds_bucket{{upstream="{sanitized_upstream}"}}[5m]))"#
-                ),
-            ),
-        ];
-
-        // Execute all queries in parallel
-        let mut results = Vec::new();
-        for (label, query) in &queries {
-            let points = self.query_range(query, start, end, &step).await?;
-            results.push((*label, points));
-        }
-
-        // Merge results by timestamp
-        let mut merged: HashMap<String, LatencyDataPoint> = HashMap::new();
-
-        for (label, points) in results {
-            for point in points {
-                let entry =
-                    merged.entry(point.timestamp.clone()).or_insert_with(|| LatencyDataPoint {
-                        timestamp: point.timestamp.clone(),
-                        p50: 0.0,
-                        p95: 0.0,
-                        p99: 0.0,
-                    });
-
-                // Convert seconds to milliseconds
-                let value_ms = point.value * 1000.0;
-                match label {
-                    "p50" => entry.p50 = value_ms,
-                    "p95" => entry.p95 = value_ms,
-                    "p99" => entry.p99 = value_ms,
-                    _ => {}
-                }
-            }
-        }
-
-        let mut result: Vec<_> = merged.into_values().collect();
-        result.sort_by(|a, b| a.timestamp.cmp(&b.timestamp));
-
-        Ok(result)
+        let selector = format!(r#"{{upstream="{sanitized_upstream}"}}"#);
+        self.query_latency_percentiles(&selector, start, end, &step).await
     }
 
     /// Gets cache hit rate over the specified time range.
@@ -450,24 +406,16 @@ impl PrometheusClient {
         // Query cache hit/miss rates
         // Note: metric names are "rpc_cache_hits_total" and "rpc_cache_misses_total" (exported by
         // MetricsCollector) We calculate: hits / (hits + misses) * 100
-        let queries = [
-            (
-                "hit",
-                r"rate(rpc_cache_hits_total[5m]) / (rate(rpc_cache_hits_total[5m]) + rate(rpc_cache_misses_total[5m])) * 100",
-            ),
-            (
-                "partial",
-                r"rate(rpc_partial_cache_fulfillments_total[5m]) / (rate(rpc_cache_hits_total[5m]) + rate(rpc_cache_misses_total[5m])) * 100",
-            ),
-            (
-                "miss",
-                r"rate(rpc_cache_misses_total[5m]) / (rate(rpc_cache_hits_total[5m]) + rate(rpc_cache_misses_total[5m])) * 100",
-            ),
-        ];
+        let rate = |metric: &str| format!("(sum(rate({metric}[5m])) or vector(0))");
+        let hits = rate("rpc_cache_hits_total");
+        let partial = rate("rpc_partial_cache_fulfillments_total");
+        let misses = rate("rpc_cache_misses_total");
+        let queries = [("hit", &hits), ("partial", &partial), ("miss", &misses)]
+            .map(|(label, part)| (label, format!("{part} / ({hits} + {misses}) * 100")));
 
         let mut results = Vec::new();
         for (label, query) in queries {
-            let points = self.query_range(query, start, end, &step).await.unwrap_or_default();
+            let points = self.query_range(&query, start, end, &step).await.unwrap_or_default();
             results.push((label, points));
         }
 
@@ -844,7 +792,8 @@ impl PrometheusClient {
 ///
 /// # Returns
 ///
-/// A `Duration` representing the time range, or 24 hours if parsing fails.
+/// A `Duration` representing the time range, or 24 hours if parsing fails. It is at least a minute
+/// and at most a year.
 #[must_use]
 pub fn parse_time_range(time_range: &str) -> Duration {
     let time_range = time_range.trim();
@@ -859,15 +808,21 @@ pub fn parse_time_range(time_range: &str) -> Duration {
         return Duration::from_secs(86400);
     };
 
-    let num: u64 = num_str.parse().unwrap_or(24);
+    // Only fails if the number is too large, or missing, which the unit check handles
+    let num: u64 = num_str.parse().unwrap_or(u64::MAX);
 
-    match unit {
-        "m" | "min" => Duration::from_secs(num * 60),
-        "h" | "hr" | "hour" => Duration::from_secs(num * 3600),
-        "d" | "day" => Duration::from_secs(num * 86400),
-        "w" | "week" => Duration::from_secs(num * 604_800),
-        _ => Duration::from_secs(86400), // Default to 24h
-    }
+    let unit_secs = match unit {
+        _ if num_str.is_empty() => return Duration::from_secs(86400),
+        "m" | "min" => 60,
+        "h" | "hr" | "hour" => 3600,
+        "d" | "day" => 86400,
+        "w" | "week" => 604_800,
+        _ => return Duration::from_secs(86400), // Default to 24h
+    };
+
+    Duration::from_secs(
+        num.saturating_mul(unit_secs).clamp(MIN_TIME_RANGE_SECS, MAX_TIME_RANGE_SECS),
+    )
 }
 
 #[cfg(test)]
@@ -883,6 +838,76 @@ mod tests {
         assert_eq!(parse_time_range("1w").as_secs(), 604_800);
         assert_eq!(parse_time_range("").as_secs(), 86400); // Default
         assert_eq!(parse_time_range("invalid").as_secs(), 86400); // Default
+        assert_eq!(parse_time_range("h").as_secs(), 86400); // Default
+        assert_eq!(parse_time_range("0h").as_secs(), MIN_TIME_RANGE_SECS);
+        for too_long in ["400d", "99999999999999d", "99999999999999999999999w"] {
+            assert_eq!(parse_time_range(too_long).as_secs(), MAX_TIME_RANGE_SECS);
+        }
+    }
+
+    /// Starts a server that records the queries and answers with one `NaN` and one real value.
+    async fn start_prometheus() -> (PrometheusClient, Arc<Mutex<Vec<String>>>) {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+        let app = axum::Router::new().route(
+            "/api/v1/query_range",
+            axum::routing::get(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| async move {
+                    recorded.lock().push(params["query"].clone());
+                    axum::Json(serde_json::json!({
+                        "status": "success",
+                        "data": {"result": [
+                            {"metric": {}, "values": [[1_700_000_000, "NaN"], [1_700_000_060, "0.25"]]}
+                        ]}
+                    }))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        (PrometheusClient::new(url).unwrap(), queries)
+    }
+
+    #[tokio::test]
+    async fn test_time_series_are_added_up() {
+        let (client, queries) = start_prometheus().await;
+        let hour = Duration::from_secs(3600);
+
+        let latency = client.get_upstream_latency_percentiles("node", hour).await.unwrap();
+        assert_eq!(latency.len(), 1, "times without requests are left out");
+        assert!((latency[0].p99 - 250.0).abs() < f64::EPSILON);
+        client.get_request_rate(hour).await.unwrap();
+        client.get_cache_hit_rate(hour).await.unwrap();
+
+        let queries = queries.lock();
+        assert_eq!(
+            queries[2],
+            r#"histogram_quantile(0.99, sum by (le) (rate(rpc_request_duration_seconds_bucket{upstream="node"}[5m])))"#
+        );
+        assert_eq!(queries[3], "sum(rate(rpc_requests_total[5m]))");
+        assert!(queries[4].starts_with("(sum(rate(rpc_cache_hits_total[5m])) or vector(0)) / "));
+    }
+
+    #[tokio::test]
+    async fn test_results_are_cached_although_time_moves_on() {
+        let (client, queries) = start_prometheus().await;
+        let end = DateTime::from_timestamp(1_700_000_040, 0).unwrap();
+        for seconds in [0, 5, 30] {
+            let end = end + chrono::Duration::seconds(seconds);
+            let start = end - chrono::Duration::hours(1);
+            client.query_range("up", start, end, "1m").await.unwrap();
+        }
+        assert_eq!(queries.lock().len(), 1);
+
+        let end = end + chrono::Duration::seconds(5);
+        client
+            .query_range("up", end - chrono::Duration::hours(2), end, "1m")
+            .await
+            .unwrap();
+        assert_eq!(queries.lock().len(), 2, "another range is another query");
     }
 
     #[test]
