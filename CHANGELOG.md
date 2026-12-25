@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * API keys with the scope `admin` are rejected for RPC requests with HTTP 403
 * Prism checks the configuration at the start and stops if it is invalid, for example without providers or with an empty `admin_token`
 * JSON-RPC error responses contain the `id` of the request. It used to be `null`
+* A block that was requested by hash is no longer used to answer requests for its number, because it can belong to an abandoned fork
 
 ### Added
 * `prism-cli auth create --scope` creates keys for the admin API. `auth list` shows scope and methods
@@ -29,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `prism-cli auth revoke` and `auth update-limits` report an error if the key does not exist
 * A misspelled method name is rejected when a key is created or changed
 * If the key database cannot be read, requests get HTTP 503 instead of 401
+* Blocks, transactions, receipts and logs from the cache have every field that the provider sent. Fields such as `baseFeePerGas`, `withdrawals`, `size`, `chainId`, `accessList`, `yParity`, `blockTimestamp` and the fields of rollups used to be missing, and `uncles` was always empty
+* `value`, `gasPrice`, the fee fields, `r` and `s` of cached transactions have no leading zeros, as the JSON-RPC specification requires
+* `eth_getBlockByNumber` and `eth_getBlockByHash` return full transactions from the cache if requested. The cache used to return only hashes
+* A transaction that was requested while pending is no longer reported as pending forever
+* Cached receipts always include all of their logs. They could lose logs that the log cache had dropped
+* A block could be returned without its transactions for a moment while it was being cached, or with the transactions of another block at the same height
+* Receipts of blocks removed by a reorganization are dropped from the cache, also if their transactions were not cached
+* `max_headers` and `max_bodies` limit the memory of the block cache. It used to grow without limit
 
 ## [Released]
 

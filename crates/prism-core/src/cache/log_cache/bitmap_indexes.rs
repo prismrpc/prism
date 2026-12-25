@@ -20,13 +20,13 @@ impl LogCache {
     pub(crate) async fn insert_log_with_stats_update(
         &self,
         log_id: LogId,
-        log_record: LogRecord,
+        log_record: impl Into<Arc<LogRecord>>,
         update_stats: bool,
     ) {
         #[cfg(feature = "verbose-logging")]
         trace!(block = log_id.block_number, log_index = log_id.log_index, "inserting log");
 
-        let log_arc = Arc::new(log_record);
+        let log_arc: Arc<LogRecord> = log_record.into();
         self.log_store.insert(log_id, Arc::clone(&log_arc));
 
         self.update_address_index(log_id, &log_arc);
@@ -57,7 +57,7 @@ impl LogCache {
     }
 
     /// Bulk insert without stats update - caller must update stats manually.
-    pub async fn insert_logs_bulk_no_stats(&self, logs: Vec<(LogId, LogRecord)>) {
+    pub async fn insert_logs_bulk_no_stats(&self, logs: Vec<(LogId, impl Into<Arc<LogRecord>>)>) {
         #[cfg(feature = "verbose-logging")]
         trace!(count = logs.len(), "bulk inserting logs (skip stats)");
 

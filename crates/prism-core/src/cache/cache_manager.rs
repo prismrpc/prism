@@ -548,7 +548,7 @@ impl CacheManager {
     /// # Warning
     /// Statistics will be stale until manually updated or another
     /// stats-updating method is called.
-    pub async fn insert_logs_bulk_no_stats(&self, logs: Vec<(LogId, LogRecord)>) {
+    pub async fn insert_logs_bulk_no_stats(&self, logs: Vec<(LogId, impl Into<Arc<LogRecord>>)>) {
         trace!(count = logs.len(), "bulk inserting logs (skip stats)");
         self.log_cache.insert_logs_bulk_no_stats(logs).await;
     }
@@ -707,6 +707,23 @@ impl CacheManager {
         self.block_cache.insert_body(body).await;
     }
 
+    /// Caches a block and, if it comes with full transactions, those as well.
+    ///
+    /// `canonical` tells whether the provider returned the block for its number, see
+    /// [`BlockCache::insert_block`].
+    pub async fn insert_block(
+        &self,
+        header: BlockHeader,
+        body: BlockBody,
+        transactions: Vec<TransactionRecord>,
+        canonical: bool,
+    ) {
+        self.block_cache.insert_block(header, body, canonical).await;
+        if !transactions.is_empty() {
+            self.transaction_cache.insert_transactions(transactions).await;
+        }
+    }
+
     pub async fn warm_blocks(
         &self,
         from_block: u64,
@@ -729,23 +746,10 @@ impl CacheManager {
 
     /// Retrieves a cached receipt by transaction hash.
     ///
-    /// The receipt contains log references (`LogId`s) but not full log data.
-    /// Use `get_receipt_with_logs` to resolve log references.
+    /// The receipt includes its logs.
     pub fn get_receipt(&self, tx_hash: &[u8; 32]) -> Option<Arc<ReceiptRecord>> {
         trace!(hash = ?tx_hash, "get receipt");
         self.transaction_cache.get_receipt(tx_hash)
-    }
-
-    /// Retrieves a receipt with all log data resolved from the log cache.
-    ///
-    /// Returns both the receipt and a vector of the actual log records.
-    /// More convenient than manually resolving log references via `get_receipt`.
-    pub fn get_receipt_with_logs(
-        &self,
-        tx_hash: &[u8; 32],
-    ) -> Option<(Arc<ReceiptRecord>, Vec<Arc<LogRecord>>)> {
-        trace!(hash = ?tx_hash, "get receipt with logs");
-        self.transaction_cache.get_receipt_with_logs(tx_hash, &self.log_cache)
     }
 
     /// Inserts a receipt and updates the block-to-transaction index.
@@ -976,9 +980,7 @@ impl CacheManager {
         });
     }
 
-    /// Performs finality-aware cache cleanup.
-    ///
-    /// Prunes old cache entries while respecting finality boundaries.
+    /// Prunes the logs of blocks older than `retain_blocks`.
     pub async fn perform_cleanup(&self) {
         crate::cache::manager::background::perform_cleanup(self).await;
     }

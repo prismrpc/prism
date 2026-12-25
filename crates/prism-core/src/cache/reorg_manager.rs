@@ -897,6 +897,7 @@ mod tests {
             transactions_root: [0; 32],
             state_root: [0; 32],
             receipts_root: [0; 32],
+            ..Default::default()
         }
     }
 

@@ -182,6 +182,90 @@ async fn test_eth_get_block_by_number_routes_to_handler() {
     assert!(response.result.is_some(), "Response should contain result");
 }
 
+/// Sends the same request twice and returns the provider's and the cached answer.
+async fn ask_twice(
+    engine: &ProxyEngine,
+    method: &str,
+    params: serde_json::Value,
+) -> [(Option<CacheStatus>, Option<serde_json::Value>); 2] {
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let request = JsonRpcRequest::new(method, Some(params.clone()), json!(1));
+        let response = engine.process_request(request).await.expect("answer");
+        answers.push((response.cache_status, response.result));
+    }
+    answers.try_into().expect("two answers")
+}
+
+/// A provider with one block, which it returns with hashes or full transactions as requested.
+async fn mock_provider_with_block() -> (mockito::ServerGuard, serde_json::Value, serde_json::Value)
+{
+    let hash = |byte: &str| format!("0x{}", byte.repeat(32));
+    let address = format!("0x{}", "22".repeat(20));
+    let tx = json!({
+        "type": "0x2", "hash": hash("a1"), "blockHash": hash("b1"), "blockNumber": "0x64",
+        "transactionIndex": "0x0", "from": address, "to": address, "value": "0xde0b6b3a7640000",
+        "gas": "0x5208", "gasPrice": "0x7", "maxFeePerGas": "0x9", "maxPriorityFeePerGas": "0x0",
+        "nonce": "0x0", "input": "0x", "v": "0x1", "r": "0x1", "s": "0x2", "yParity": "0x1",
+        "chainId": "0x1", "accessList": []
+    });
+    let mut block = json!({
+        "number": "0x64", "hash": hash("b1"), "parentHash": hash("b0"), "timestamp": "0x1",
+        "nonce": "0x0000000000000000", "sha3Uncles": hash("1d"), "difficulty": "0x0",
+        "gasLimit": "0x1c9c380", "gasUsed": "0x5208", "miner": address, "extraData": "0x",
+        "logsBloom": "0x00", "transactionsRoot": hash("c1"), "stateRoot": hash("c2"),
+        "receiptsRoot": hash("c3"), "baseFeePerGas": "0x7", "size": "0x4d2", "uncles": [],
+        "withdrawals": [{"index": "0x1", "amount": "0x3"}], "transactions": [tx["hash"]]
+    });
+    let mut server = mockito::Server::new_async().await;
+    let with_hashes = block.clone();
+    block["transactions"] = json!([tx]);
+    for (full, block) in [(false, &with_hashes), (true, &block)] {
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(format!(r#"eth_getBlockBy.*{full}\]"#)))
+            .with_header("content-type", "application/json")
+            .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": block}).to_string())
+            .create();
+    }
+    (server, with_hashes, block)
+}
+
+#[tokio::test]
+#[serial]
+async fn test_cached_block_equals_the_provider_answer() {
+    let (server, with_hashes, full) = mock_provider_with_block().await;
+    let engine = create_test_proxy_engine(&server.url());
+    let (miss, hit) = (Some(CacheStatus::Miss), Some(CacheStatus::Full));
+    let method = "eth_getBlockByNumber";
+
+    let answers = ask_twice(&engine, method, json!(["0x64", false])).await;
+    assert_eq!(
+        answers,
+        [(miss.clone(), Some(with_hashes.clone())), (hit.clone(), Some(with_hashes))]
+    );
+
+    // The cache has only the hashes of the transactions, so the provider is asked again
+    let answers = ask_twice(&engine, method, json!(["0x64", true])).await;
+    assert_eq!(answers, [(miss, Some(full.clone())), (hit, Some(full))]);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_block_fetched_by_hash_is_not_used_for_its_number() {
+    let (server, with_hashes, _) = mock_provider_with_block().await;
+    let engine = create_test_proxy_engine(&server.url());
+
+    let answers =
+        ask_twice(&engine, "eth_getBlockByHash", json!([with_hashes["hash"], false])).await;
+    assert_eq!(answers[1], (Some(CacheStatus::Full), Some(with_hashes)));
+
+    // It could be a block of an abandoned fork
+    let answers = ask_twice(&engine, "eth_getBlockByNumber", json!(["0x64", false])).await;
+    assert_eq!(answers[0].0, Some(CacheStatus::Miss));
+    assert_eq!(answers[1].0, Some(CacheStatus::Full));
+}
+
 #[tokio::test]
 #[serial]
 async fn test_eth_get_block_by_hash_routes_to_handler() {

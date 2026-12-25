@@ -1,29 +1,30 @@
 use crate::{
     cache::types::{
-        BlockBody, BlockHeader, LogFilter, LogId, LogRecord, ReceiptRecord, TransactionRecord,
+        BlockBody, BlockHeader, ExtraFields, LogFilter, LogId, LogRecord, ReceiptRecord,
+        TransactionRecord,
     },
     utils::hex_buffer::{
-        format_address, format_hash32, format_hex, format_hex_large, format_hex_u64, hex_to_u256,
-        parse_hex_array, parse_hex_bytes, parse_hex_or_decimal_u32, parse_hex_or_decimal_u64,
-        HexSerializer,
+        format_address, format_hash32, format_hex, format_hex_large, format_hex_u64, format_u256,
+        hex_to_u256, parse_hex_array, parse_hex_bytes, parse_hex_or_decimal_u32,
+        parse_hex_or_decimal_u64, HexSerializer,
     },
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::sync::Arc;
+
+/// Collects the fields that `encoded`, the JSON of the typed record, does not reproduce exactly:
+/// unknown fields, and known ones with a value that the record cannot hold.
+fn fields_not_in(original: &Value, encoded: &Map<String, Value>) -> ExtraFields {
+    original.as_object().map_or_else(ExtraFields::default, |object| {
+        ExtraFields::collect(object, |key, value| encoded.get(key) != Some(value))
+    })
+}
 
 // --- Log Conversions ---
 
-/// Extracts log identifier from JSON-RPC log entry.
-/// Returns `None` if required fields are missing or malformed.
-#[must_use]
-pub fn json_log_to_log_id(log: &Value) -> Option<LogId> {
-    let block_number = parse_hex_or_decimal_u64(log.get("blockNumber")?.as_str()?)?;
-    let log_index = parse_hex_or_decimal_u32(log.get("logIndex")?.as_str()?)?;
-    Some(LogId::new(block_number, log_index))
-}
-
 /// Converts complete JSON-RPC log entry to `(LogId, LogRecord)`.
-/// Topics are limited to 4 entries per Ethereum spec. Returns `None` if malformed.
+/// Returns `None` if a field is missing or malformed, or if there are more than the 4 topics that
+/// Ethereum allows. Such a log cannot be reproduced from the cache.
 #[must_use]
 pub fn json_log_to_log_record(log: &Value) -> Option<(LogId, LogRecord)> {
     let block_number = parse_hex_or_decimal_u64(log.get("blockNumber")?.as_str()?)?;
@@ -33,11 +34,12 @@ pub fn json_log_to_log_record(log: &Value) -> Option<(LogId, LogRecord)> {
     let address = parse_hex_array::<20>(log.get("address")?.as_str()?)?;
 
     let topics = log.get("topics")?.as_array()?;
+    if topics.len() > 4 {
+        return None;
+    }
     let mut topic_array = [None; 4];
-    for (i, topic) in topics.iter().take(4).enumerate() {
-        if let Some(topic_str) = topic.as_str() {
-            topic_array[i] = parse_hex_array::<32>(topic_str);
-        }
+    for (slot, topic) in topic_array.iter_mut().zip(topics) {
+        *slot = Some(parse_hex_array::<32>(topic.as_str()?)?);
     }
 
     let data = parse_hex_bytes(log.get("data")?.as_str()?)?;
@@ -45,19 +47,32 @@ pub fn json_log_to_log_record(log: &Value) -> Option<(LogId, LogRecord)> {
     let block_hash = parse_hex_array::<32>(log.get("blockHash")?.as_str()?)?;
     let transaction_index = parse_hex_or_decimal_u32(log.get("transactionIndex")?.as_str()?)?;
     let removed = log.get("removed").and_then(Value::as_bool).unwrap_or(false);
+    let block_timestamp = log
+        .get("blockTimestamp")
+        .and_then(Value::as_str)
+        .and_then(parse_hex_or_decimal_u64);
 
-    Some((
-        log_id,
-        LogRecord::new(
-            address,
-            topic_array,
-            data,
-            transaction_hash,
-            block_hash,
-            transaction_index,
-            removed,
-        ),
-    ))
+    // Not compared with the encoded record like in blocks and transactions, because queries
+    // return logs in large numbers.
+    let extra = ExtraFields::collect(log.as_object()?, |key, _| match key {
+        "address" | "topics" | "data" | "blockNumber" | "blockHash" | "transactionHash" |
+        "transactionIndex" | "logIndex" | "removed" => false,
+        "blockTimestamp" => block_timestamp.is_none(),
+        _ => true,
+    });
+
+    let mut record = LogRecord::new(
+        address,
+        topic_array,
+        data,
+        transaction_hash,
+        block_hash,
+        transaction_index,
+        removed,
+    );
+    record.block_timestamp = block_timestamp;
+    record.extra = extra;
+    Some((log_id, record))
 }
 
 /// Converts cached `LogRecord` back to JSON-RPC format.
@@ -69,7 +84,7 @@ pub fn log_record_to_json_log(log_id: &LogId, log_record: &LogRecord) -> Value {
         topics.push(Value::String(format_hash32(topic)));
     }
 
-    serde_json::json!({
+    let mut log = serde_json::json!({
         "address": format_address(&log_record.address),
         "topics": topics,
         "data": HexSerializer::new(&log_record.data),
@@ -79,13 +94,25 @@ pub fn log_record_to_json_log(log_id: &LogId, log_record: &LogRecord) -> Value {
         "transactionIndex": format_hex_u64(u64::from(log_record.transaction_index)),
         "logIndex": format_hex_u64(u64::from(log_id.log_index)),
         "removed": log_record.removed,
-    })
+    });
+
+    if let Some(object) = log.as_object_mut() {
+        if let Some(block_timestamp) = log_record.block_timestamp {
+            object.insert(
+                "blockTimestamp".to_string(),
+                Value::String(format_hex_u64(block_timestamp)),
+            );
+        }
+        log_record.extra.write_to(object);
+    }
+    log
 }
 
 // --- Block Conversions ---
 
 /// Converts JSON-RPC block to internal `BlockHeader` format.
 /// Large fields (`extra_data`, `logs_bloom`) are Arc-wrapped for efficient cloning.
+/// Everything else in the block, except for its transactions, is kept in `BlockHeader::extra`.
 /// Returns `None` if required fields are missing or malformed.
 #[must_use]
 pub fn json_block_to_block_header(block: &Value) -> Option<BlockHeader> {
@@ -102,7 +129,7 @@ pub fn json_block_to_block_header(block: &Value) -> Option<BlockHeader> {
     let state_root = parse_hex_array::<32>(block.get("stateRoot")?.as_str()?)?;
     let receipts_root = parse_hex_array::<32>(block.get("receiptsRoot")?.as_str()?)?;
 
-    Some(BlockHeader {
+    let mut header = BlockHeader {
         hash,
         number,
         parent_hash,
@@ -115,109 +142,110 @@ pub fn json_block_to_block_header(block: &Value) -> Option<BlockHeader> {
         transactions_root,
         state_root,
         receipts_root,
-    })
+        extra: ExtraFields::default(),
+    };
+    // The transactions belong to the body and are cached on their own.
+    let encoded = encode_block_header(&header);
+    header.extra = ExtraFields::collect(block.as_object()?, |key, value| {
+        key != "transactions" && encoded.get(key) != Some(value)
+    });
+    Some(header)
 }
 
 /// Extracts transaction hashes from JSON-RPC block to create `BlockBody`.
 /// Handles both formats:
 /// - Transaction hashes as strings (when `fullTransactions=false`)
 /// - Full transaction objects (when `fullTransactions=true`) - extracts hash from each object
+///
+/// Returns `None` if the hash of any transaction is missing or malformed.
 #[must_use]
 pub fn json_block_to_block_body(block: &Value) -> Option<BlockBody> {
     let hash = parse_hex_array::<32>(block.get("hash")?.as_str()?)?;
     let transactions = block.get("transactions")?.as_array()?;
-    let tx_hashes: Vec<_> = transactions
+    let tx_hashes = transactions
         .iter()
-        .filter_map(|tx| {
-            // Handle both formats: hash string or full transaction object
-            if let Some(hash_str) = tx.as_str() {
-                // Transaction is a string (hash only) - fullTransactions=false
-                parse_hex_array::<32>(hash_str)
-            } else if let Some(tx_obj) = tx.as_object() {
-                // Transaction is an object (full tx) - fullTransactions=true
-                tx_obj.get("hash").and_then(|h| h.as_str()).and_then(parse_hex_array::<32>)
-            } else {
-                None
-            }
+        .map(|tx| {
+            let hash = if tx.is_object() { tx.get("hash")? } else { tx };
+            parse_hex_array::<32>(hash.as_str()?)
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()?;
     Some(BlockBody { hash, transactions: tx_hashes })
+}
+
+/// Converts a JSON-RPC block to the records that the cache holds for it.
+///
+/// The transactions are empty if the block has only their hashes. A transaction that cannot be
+/// converted is left out; the block is then answered from the cache with hashes only.
+/// Returns `None` if the block itself cannot be converted, for example because it is pending.
+#[must_use]
+pub fn json_block_to_records(
+    block: &Value,
+) -> Option<(BlockHeader, BlockBody, Vec<TransactionRecord>)> {
+    let header = json_block_to_block_header(block)?;
+    let body = json_block_to_block_body(block)?;
+    let transactions = block
+        .get("transactions")?
+        .as_array()?
+        .iter()
+        .filter(|tx| tx.is_object())
+        .filter_map(json_transaction_to_transaction_record)
+        .collect();
+    Some((header, body, transactions))
+}
+
+fn encode_block_header(header: &BlockHeader) -> Map<String, Value> {
+    let mut block = Map::new();
+    let mut insert = |key: &str, value: String| {
+        block.insert(key.to_string(), Value::String(value));
+    };
+    insert("hash", format_hash32(&header.hash));
+    insert("number", format_hex_u64(header.number));
+    insert("parentHash", format_hash32(&header.parent_hash));
+    insert("timestamp", format_hex_u64(header.timestamp));
+    insert("gasLimit", format_hex_u64(header.gas_limit));
+    insert("gasUsed", format_hex_u64(header.gas_used));
+    insert("miner", format_address(&header.miner));
+    insert("extraData", format_hex(&header.extra_data));
+    insert("logsBloom", format_hex_large(&header.logs_bloom));
+    insert("transactionsRoot", format_hash32(&header.transactions_root));
+    insert("stateRoot", format_hash32(&header.state_root));
+    insert("receiptsRoot", format_hash32(&header.receipts_root));
+    block
 }
 
 /// Converts cached block header back to JSON-RPC format.
 ///
-/// Only includes header fields, not transactions. Use `block_header_and_body_to_json`
-/// for a complete block response.
+/// Has every field of the block except for its transactions. Use
+/// `block_header_and_body_to_json` for a complete block response.
 #[must_use]
 pub fn block_header_to_json_block(header: &BlockHeader) -> Value {
-    serde_json::json!({
-        "hash": format_hash32(&header.hash),
-        "number": format_hex_u64(header.number),
-        "parentHash": format_hash32(&header.parent_hash),
-        "timestamp": format_hex_u64(header.timestamp),
-        "gasLimit": format_hex_u64(header.gas_limit),
-        "gasUsed": format_hex_u64(header.gas_used),
-        "miner": format_address(&header.miner),
-        "extraData": HexSerializer::new(&header.extra_data),
-        "logsBloom": HexSerializer::new(&header.logs_bloom),
-        "transactionsRoot": format_hash32(&header.transactions_root),
-        "stateRoot": format_hash32(&header.state_root),
-        "receiptsRoot": format_hash32(&header.receipts_root),
-    })
+    let mut block = encode_block_header(header);
+    header.extra.write_to(&mut block);
+    Value::Object(block)
 }
 
-/// Combines header and body into a complete JSON-RPC block response.
-///
-/// Includes all header fields, transaction hashes, and an empty uncles array
-/// per Ethereum JSON-RPC specification.
+/// Combines header and body into a complete JSON-RPC block response with transaction hashes.
 #[must_use]
 pub fn block_header_and_body_to_json(header: &BlockHeader, body: &BlockBody) -> Value {
-    let mut block = serde_json::Map::new();
-    block.insert("hash".to_string(), serde_json::Value::String(format_hash32(&header.hash)));
-    block.insert("number".to_string(), serde_json::Value::String(format_hex_u64(header.number)));
-    block.insert(
-        "parentHash".to_string(),
-        serde_json::Value::String(format_hash32(&header.parent_hash)),
-    );
-    block.insert(
-        "timestamp".to_string(),
-        serde_json::Value::String(format_hex_u64(header.timestamp)),
-    );
-    block.insert(
-        "gasLimit".to_string(),
-        serde_json::Value::String(format_hex_u64(header.gas_limit)),
-    );
-    block.insert("gasUsed".to_string(), serde_json::Value::String(format_hex_u64(header.gas_used)));
-    block.insert("miner".to_string(), serde_json::Value::String(format_address(&header.miner)));
-    block
-        .insert("extraData".to_string(), serde_json::Value::String(format_hex(&header.extra_data)));
-    block.insert(
-        "logsBloom".to_string(),
-        serde_json::Value::String(format_hex_large(&header.logs_bloom)),
-    );
-    block.insert(
-        "transactionsRoot".to_string(),
-        serde_json::Value::String(format_hash32(&header.transactions_root)),
-    );
-    block.insert(
-        "stateRoot".to_string(),
-        serde_json::Value::String(format_hash32(&header.state_root)),
-    );
-    block.insert(
-        "receiptsRoot".to_string(),
-        serde_json::Value::String(format_hash32(&header.receipts_root)),
-    );
+    let hashes = body.transactions.iter().map(|hash| Value::String(format_hash32(hash)));
+    block_to_json(header, hashes.collect())
+}
 
-    let tx_hashes: Vec<Value> = body
-        .transactions
-        .iter()
-        .map(|tx_hash| Value::String(format_hash32(tx_hash)))
-        .collect();
-    block.insert("transactions".to_string(), Value::Array(tx_hashes));
+/// Combines header and transactions into a complete JSON-RPC block response with full
+/// transaction objects.
+#[must_use]
+pub fn block_with_transactions_to_json(
+    header: &BlockHeader,
+    transactions: &[Arc<TransactionRecord>],
+) -> Value {
+    block_to_json(header, transactions.iter().map(|tx| transaction_record_to_json(tx)).collect())
+}
 
-    block.insert("uncles".to_string(), Value::Array(vec![]));
-
-    serde_json::Value::Object(block)
+fn block_to_json(header: &BlockHeader, transactions: Vec<Value>) -> Value {
+    let mut block = encode_block_header(header);
+    header.extra.write_to(&mut block);
+    block.insert("transactions".to_string(), Value::Array(transactions));
+    Value::Object(block)
 }
 
 // --- Transaction Conversions ---
@@ -229,6 +257,8 @@ pub fn block_header_and_body_to_json(header: &BlockHeader, body: &BlockBody) -> 
 /// - EIP-2930 (type 0x1): uses `gasPrice` + `accessList`
 /// - EIP-1559 (type 0x2): uses `maxFeePerGas` + `maxPriorityFeePerGas` (no `gasPrice`)
 /// - EIP-4844 (type 0x3): uses `maxFeePerGas` + `maxPriorityFeePerGas` + `maxFeePerBlobGas`
+///
+/// Everything else in the transaction is kept in `TransactionRecord::extra`.
 pub fn json_transaction_to_transaction_record(tx: &Value) -> Option<TransactionRecord> {
     // Helper macro to log missing/invalid fields
     macro_rules! require_field {
@@ -314,7 +344,7 @@ pub fn json_transaction_to_transaction_record(tx: &Value) -> Option<TransactionR
     let r = require_field!("r", tx.get("r").and_then(|v| v.as_str()).and_then(hex_to_u256));
     let s = require_field!("s", tx.get("s").and_then(|v| v.as_str()).and_then(hex_to_u256));
 
-    Some(TransactionRecord {
+    let mut record = TransactionRecord {
         hash,
         block_hash,
         block_number,
@@ -333,7 +363,10 @@ pub fn json_transaction_to_transaction_record(tx: &Value) -> Option<TransactionR
         v,
         r,
         s,
-    })
+        extra: ExtraFields::default(),
+    };
+    record.extra = fields_not_in(tx, &encode_transaction(&record));
+    Some(record)
 }
 
 /// Converts cached transaction back to JSON-RPC format.
@@ -342,7 +375,13 @@ pub fn json_transaction_to_transaction_record(tx: &Value) -> Option<TransactionR
 /// Properly handles all transaction types by serializing the appropriate gas pricing fields.
 #[must_use]
 pub fn transaction_record_to_json(transaction: &TransactionRecord) -> Value {
-    let mut tx = serde_json::Map::new();
+    let mut tx = encode_transaction(transaction);
+    transaction.extra.write_to(&mut tx);
+    Value::Object(tx)
+}
+
+fn encode_transaction(transaction: &TransactionRecord) -> Map<String, Value> {
+    let mut tx = Map::new();
 
     tx.insert("hash".to_string(), Value::String(format_hash32(&transaction.hash)));
 
@@ -375,7 +414,7 @@ pub fn transaction_record_to_json(transaction: &TransactionRecord) -> Value {
         tx.insert("to".to_string(), Value::Null);
     }
 
-    tx.insert("value".to_string(), Value::String(format_hash32(&transaction.value)));
+    tx.insert("value".to_string(), Value::String(format_u256(&transaction.value)));
 
     // Include transaction type if present
     if let Some(tx_type) = transaction.tx_type {
@@ -384,21 +423,21 @@ pub fn transaction_record_to_json(transaction: &TransactionRecord) -> Value {
 
     // Serialize gas pricing fields based on what's available
     if let Some(gas_price) = transaction.gas_price {
-        tx.insert("gasPrice".to_string(), Value::String(format_hash32(&gas_price)));
+        tx.insert("gasPrice".to_string(), Value::String(format_u256(&gas_price)));
     }
     if let Some(max_fee_per_gas) = transaction.max_fee_per_gas {
-        tx.insert("maxFeePerGas".to_string(), Value::String(format_hash32(&max_fee_per_gas)));
+        tx.insert("maxFeePerGas".to_string(), Value::String(format_u256(&max_fee_per_gas)));
     }
     if let Some(max_priority_fee_per_gas) = transaction.max_priority_fee_per_gas {
         tx.insert(
             "maxPriorityFeePerGas".to_string(),
-            Value::String(format_hash32(&max_priority_fee_per_gas)),
+            Value::String(format_u256(&max_priority_fee_per_gas)),
         );
     }
     if let Some(max_fee_per_blob_gas) = transaction.max_fee_per_blob_gas {
         tx.insert(
             "maxFeePerBlobGas".to_string(),
-            Value::String(format_hash32(&max_fee_per_blob_gas)),
+            Value::String(format_u256(&max_fee_per_blob_gas)),
         );
     }
 
@@ -415,16 +454,18 @@ pub fn transaction_record_to_json(transaction: &TransactionRecord) -> Value {
     );
 
     tx.insert("v".to_string(), Value::String(format_hex_u64(transaction.v)));
-    tx.insert("r".to_string(), Value::String(format_hash32(&transaction.r)));
-    tx.insert("s".to_string(), Value::String(format_hash32(&transaction.s)));
+    tx.insert("r".to_string(), Value::String(format_u256(&transaction.r)));
+    tx.insert("s".to_string(), Value::String(format_u256(&transaction.s)));
 
-    Value::Object(tx)
+    tx
 }
 
 // --- Receipt Conversions ---
 
 /// Converts JSON-RPC receipt to internal format.
-/// Stores log ID references (not full log data) since logs are cached separately.
+///
+/// Everything that has no typed field is kept in `ReceiptRecord::extra`. Returns `None` if a
+/// required field or any of the logs is missing or malformed.
 pub fn json_receipt_to_receipt_record(receipt: &Value) -> Option<ReceiptRecord> {
     let transaction_hash = parse_hex_array::<32>(receipt.get("transactionHash")?.as_str()?)?;
     let block_hash = parse_hex_array::<32>(receipt.get("blockHash")?.as_str()?)?;
@@ -440,8 +481,12 @@ pub fn json_receipt_to_receipt_record(receipt: &Value) -> Option<ReceiptRecord> 
         .and_then(|v| v.as_str())
         .and_then(parse_hex_array::<20>);
 
-    let log_ids: Vec<_> =
-        receipt.get("logs")?.as_array()?.iter().filter_map(json_log_to_log_id).collect();
+    let logs = receipt
+        .get("logs")?
+        .as_array()?
+        .iter()
+        .map(|log| json_log_to_log_record(log).map(|(id, record)| (id, Arc::new(record))))
+        .collect::<Option<Vec<_>>>()?;
 
     let status = parse_hex_or_decimal_u64(receipt.get("status")?.as_str()?)?;
     let logs_bloom = parse_hex_bytes(receipt.get("logsBloom")?.as_str()?)?;
@@ -471,7 +516,7 @@ pub fn json_receipt_to_receipt_record(receipt: &Value) -> Option<ReceiptRecord> 
             }
         });
 
-    Some(ReceiptRecord {
+    let mut record = ReceiptRecord {
         transaction_hash,
         block_hash,
         block_number,
@@ -481,22 +526,34 @@ pub fn json_receipt_to_receipt_record(receipt: &Value) -> Option<ReceiptRecord> 
         cumulative_gas_used,
         gas_used,
         contract_address,
-        logs: log_ids,
+        logs,
         status,
         logs_bloom,
         effective_gas_price,
         tx_type,
         blob_gas_price,
-    })
+        extra: ExtraFields::default(),
+    };
+    let encoded = encode_receipt(&record);
+    record.extra = ExtraFields::collect(receipt.as_object()?, |key, value| {
+        key != "logs" && encoded.get(key) != Some(value)
+    });
+    Some(record)
 }
 
 /// Converts cached receipt back to JSON-RPC format.
-///
-/// Requires a separate `logs` parameter because `ReceiptRecord` only stores `LogId`
-/// references. Caller must resolve log IDs to actual log data via `get_receipt_with_logs`.
 #[must_use]
-pub fn receipt_record_to_json(receipt: &ReceiptRecord, logs: &[Arc<LogRecord>]) -> Value {
-    let mut receipt_json = serde_json::Map::new();
+pub fn receipt_record_to_json(receipt: &ReceiptRecord) -> Value {
+    let mut receipt_json = encode_receipt(receipt);
+    let logs = receipt.logs.iter().map(|(id, record)| log_record_to_json_log(id, record));
+    receipt_json.insert("logs".to_string(), Value::Array(logs.collect()));
+    receipt.extra.write_to(&mut receipt_json);
+    Value::Object(receipt_json)
+}
+
+/// Encodes the typed fields of a receipt, except for its logs.
+fn encode_receipt(receipt: &ReceiptRecord) -> Map<String, Value> {
+    let mut receipt_json = Map::new();
     receipt_json.insert(
         "transactionHash".to_string(),
         serde_json::Value::String(format_hash32(&receipt.transaction_hash)),
@@ -540,17 +597,6 @@ pub fn receipt_record_to_json(receipt: &ReceiptRecord, logs: &[Arc<LogRecord>]) 
         serde_json::Value::String(format_hex_large(&receipt.logs_bloom)),
     );
 
-    // Use the actual LogId from receipt.logs (contains correct log indices)
-    // rather than enumerate index which would be incorrect for receipts
-    // with non-zero starting log indices in a block
-    let json_logs: Vec<Value> = receipt
-        .logs
-        .iter()
-        .zip(logs.iter())
-        .map(|(log_id, log_record)| log_record_to_json_log(log_id, log_record))
-        .collect();
-    receipt_json.insert("logs".to_string(), serde_json::Value::Array(json_logs));
-
     if let Some(effective_gas_price) = receipt.effective_gas_price {
         receipt_json.insert(
             "effectiveGasPrice".to_string(),
@@ -570,7 +616,7 @@ pub fn receipt_record_to_json(receipt: &ReceiptRecord, logs: &[Arc<LogRecord>]) 
         );
     }
 
-    serde_json::Value::Object(receipt_json)
+    receipt_json
 }
 
 // --- Filter Conversions ---
@@ -657,6 +703,7 @@ pub fn is_exact_log_filter(params: &Value) -> bool {
 mod tests {
     use super::*;
     use crate::utils::hex_buffer::{get_hex_buffer_stats, reset_buffer_stats};
+    use serde_json::json;
 
     #[test]
     fn test_hex_conversion() {
@@ -1058,6 +1105,7 @@ mod tests {
             transactions_root: [0xFF; 32],
             state_root: [0x11; 32],
             receipts_root: [0x22; 32],
+            ..Default::default()
         };
 
         let formatted = block_header_to_json_block(&header);
@@ -1095,6 +1143,7 @@ mod tests {
             v: 27,
             r: [0x22; 32],
             s: [0x33; 32],
+            ..Default::default()
         };
 
         let formatted = transaction_record_to_json(&transaction);
@@ -1126,11 +1175,10 @@ mod tests {
             effective_gas_price: Some(1_000_000_000),
             tx_type: Some(2),
             blob_gas_price: None,
+            ..Default::default()
         };
 
-        let logs = vec![];
-
-        let formatted = receipt_record_to_json(&receipt, &logs);
+        let formatted = receipt_record_to_json(&receipt);
 
         let block_number = formatted.get("blockNumber").unwrap().as_str().unwrap();
         let gas_used = formatted.get("gasUsed").unwrap().as_str().unwrap();
@@ -1232,62 +1280,6 @@ mod tests {
     }
 
     #[test]
-    fn test_json_log_to_log_id_valid() {
-        let log = serde_json::json!({
-            "blockNumber": "0x3e8",
-            "logIndex": "0x5"
-        });
-        let log_id = json_log_to_log_id(&log);
-        assert!(log_id.is_some());
-        let log_id = log_id.unwrap();
-        assert_eq!(log_id.block_number, 1000);
-        assert_eq!(log_id.log_index, 5);
-    }
-
-    #[test]
-    fn test_json_log_to_log_id_missing_block_number() {
-        let log = serde_json::json!({
-            "logIndex": "0x5"
-        });
-        assert!(json_log_to_log_id(&log).is_none());
-    }
-
-    #[test]
-    fn test_json_log_to_log_id_missing_log_index() {
-        let log = serde_json::json!({
-            "blockNumber": "0x3e8"
-        });
-        assert!(json_log_to_log_id(&log).is_none());
-    }
-
-    #[test]
-    fn test_json_log_to_log_id_invalid_block_number() {
-        let log = serde_json::json!({
-            "blockNumber": "invalid",
-            "logIndex": "0x5"
-        });
-        assert!(json_log_to_log_id(&log).is_none());
-    }
-
-    #[test]
-    fn test_json_log_to_log_id_invalid_log_index() {
-        let log = serde_json::json!({
-            "blockNumber": "0x3e8",
-            "logIndex": "invalid"
-        });
-        assert!(json_log_to_log_id(&log).is_none());
-    }
-
-    #[test]
-    fn test_json_log_to_log_id_null_fields() {
-        let log = serde_json::json!({
-            "blockNumber": null,
-            "logIndex": "0x5"
-        });
-        assert!(json_log_to_log_id(&log).is_none());
-    }
-
-    #[test]
     fn test_json_block_to_block_body_with_tx_hashes() {
         let block = serde_json::json!({
             "hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -1334,19 +1326,12 @@ mod tests {
 
     #[test]
     fn test_json_block_to_block_body_invalid_tx_hash() {
-        // Invalid tx hash should be skipped (lines 250-254)
-        let block = serde_json::json!({
-            "hash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "transactions": [
-                "0x1111111111111111111111111111111111111111111111111111111111111111",
-                "invalid_hash",
-                "0x2222222222222222222222222222222222222222222222222222222222222222"
-            ]
-        });
-        let body = json_block_to_block_body(&block);
-        assert!(body.is_some());
-        // Invalid tx hash is skipped
-        assert_eq!(body.unwrap().transactions.len(), 2);
+        // Without the transaction, the block would be incomplete
+        let hash = "0x1111111111111111111111111111111111111111111111111111111111111111";
+        for invalid in [json!("invalid_hash"), json!({"nonce": "0x1"}), json!(null)] {
+            let block = json!({"hash": hash, "transactions": [hash, invalid]});
+            assert!(json_block_to_block_body(&block).is_none());
+        }
     }
 
     #[test]
@@ -1380,6 +1365,7 @@ mod tests {
             transactions_root: [0xFF; 32],
             state_root: [0x11; 32],
             receipts_root: [0x22; 32],
+            ..Default::default()
         };
 
         let body = BlockBody { hash: [0xAA; 32], transactions: vec![[0x33; 32], [0x44; 32]] };
@@ -1411,10 +1397,6 @@ mod tests {
             txs[0].as_str().unwrap(),
             "0x3333333333333333333333333333333333333333333333333333333333333333"
         );
-
-        // Verify uncles array (always empty)
-        let uncles = json.get("uncles").unwrap().as_array().unwrap();
-        assert!(uncles.is_empty());
     }
 
     #[test]
@@ -1432,6 +1414,7 @@ mod tests {
             transactions_root: [0xFF; 32],
             state_root: [0x11; 32],
             receipts_root: [0x22; 32],
+            ..Default::default()
         };
 
         let body = BlockBody { hash: [0xAA; 32], transactions: vec![] };
@@ -1759,6 +1742,7 @@ mod tests {
             v: 27,
             r: [0; 32],
             s: [0; 32],
+            ..Default::default()
         };
 
         let json = transaction_record_to_json(&transaction);
@@ -1791,6 +1775,7 @@ mod tests {
             v: 27,
             r: [0; 32],
             s: [0; 32],
+            ..Default::default()
         };
 
         let json = transaction_record_to_json(&transaction);
@@ -1863,6 +1848,7 @@ mod tests {
             v: 27,
             r: [0; 32],
             s: [0; 32],
+            ..Default::default()
         };
 
         let json = transaction_record_to_json(&transaction);
@@ -1883,16 +1869,7 @@ mod tests {
             "cumulativeGasUsed": "0x16e360",
             "gasUsed": "0x5208",
             "contractAddress": null,
-            "logs": [
-                {
-                    "blockNumber": "0x3e8",
-                    "logIndex": "0x0"
-                },
-                {
-                    "blockNumber": "0x3e8",
-                    "logIndex": "0x1"
-                }
-            ],
+            "logs": [provider_log(), provider_log()],
             "status": "0x1",
             "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
             "effectiveGasPrice": "0x3b9aca00",
@@ -2047,48 +2024,6 @@ mod tests {
     }
 
     #[test]
-    fn test_json_receipt_to_receipt_record_with_logs() {
-        // Test log parsing within receipt (lines 525-529)
-        let receipt = serde_json::json!({
-            "transactionHash": "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "blockHash": "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-            "blockNumber": "0x3e8",
-            "transactionIndex": "0x0",
-            "from": "0x1234567890123456789012345678901234567890",
-            "to": "0xabcdefabcdefabcdefabcdefabcdefabcdefabcd",
-            "cumulativeGasUsed": "0x5208",
-            "gasUsed": "0x5208",
-            "contractAddress": null,
-            "logs": [
-                {
-                    "blockNumber": "0x3e8",
-                    "logIndex": "0x0"
-                },
-                {
-                    "blockNumber": "0x3e8",
-                    "logIndex": "0x1"
-                },
-                {
-                    "blockNumber": "invalid",  // Invalid log should be skipped
-                    "logIndex": "0x2"
-                }
-            ],
-            "status": "0x1",
-            "logsBloom": "0x00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
-        });
-
-        let record = json_receipt_to_receipt_record(&receipt);
-        assert!(record.is_some());
-        let record = record.unwrap();
-
-        // Invalid log is skipped
-        assert_eq!(record.logs.len(), 2);
-        assert_eq!(record.logs[0].block_number, 1000);
-        assert_eq!(record.logs[0].log_index, 0);
-        assert_eq!(record.logs[1].log_index, 1);
-    }
-
-    #[test]
     fn test_receipt_record_to_json_with_blob_gas_price() {
         let receipt = ReceiptRecord {
             transaction_hash: [0xAA; 32],
@@ -2106,9 +2041,10 @@ mod tests {
             effective_gas_price: Some(1_000_000_000),
             tx_type: Some(3), // EIP-4844
             blob_gas_price: Some(1_000_000),
+            ..Default::default()
         };
 
-        let json = receipt_record_to_json(&receipt, &[]);
+        let json = receipt_record_to_json(&receipt);
 
         assert_eq!(json.get("blobGasPrice").unwrap().as_str().unwrap(), "0xf4240");
         assert_eq!(json.get("type").unwrap().as_str().unwrap(), "0x3");
@@ -2132,9 +2068,10 @@ mod tests {
             effective_gas_price: None,
             tx_type: None,
             blob_gas_price: None,
+            ..Default::default()
         };
 
-        let json = receipt_record_to_json(&receipt, &[]);
+        let json = receipt_record_to_json(&receipt);
 
         assert!(json.get("blobGasPrice").is_none());
         assert!(json.get("type").is_none());
@@ -2166,15 +2103,16 @@ mod tests {
             cumulative_gas_used: 21_000,
             gas_used: 21_000,
             contract_address: None,
-            logs: vec![log_id],
+            logs: vec![(log_id, log_record)],
             status: 1,
             logs_bloom: vec![0; 256],
             effective_gas_price: None,
             tx_type: None,
             blob_gas_price: None,
+            ..Default::default()
         };
 
-        let json = receipt_record_to_json(&receipt, &[log_record]);
+        let json = receipt_record_to_json(&receipt);
 
         let logs = json.get("logs").unwrap().as_array().unwrap();
         assert_eq!(logs.len(), 1);
@@ -2417,31 +2355,17 @@ mod tests {
     }
 
     #[test]
-    fn test_json_log_to_log_record_invalid_topic() {
-        let log = serde_json::json!({
-            "blockNumber": "0x3e8",
-            "logIndex": "0x0",
-            "address": "0x1234567890123456789012345678901234567890",
-            "topics": [
-                "0x1234567890123456789012345678901234567890123456789012345678901234",
-                "invalid_topic",  // Invalid topic should result in None for this slot
-                "0x3333333333333333333333333333333333333333333333333333333333333333"
-            ],
-            "data": "0x",
-            "transactionHash": "0x1234567890123456789012345678901234567890123456789012345678901234",
-            "blockHash": "0xabababababababababababababababababababababababababababababababab",
-            "transactionIndex": "0x0",
-            "removed": false
-        });
-
-        let result = json_log_to_log_record(&log);
-        assert!(result.is_some());
-        let (_, record) = result.unwrap();
-
-        // Topic 0 and 2 are valid, topic 1 is invalid (None)
-        assert!(record.topics[0].is_some());
-        assert!(record.topics[1].is_none()); // Invalid topic becomes None
-        assert!(record.topics[2].is_some());
+    fn test_json_log_to_log_record_rejects_topics_it_cannot_hold() {
+        let topic = "0x1234567890123456789012345678901234567890123456789012345678901234";
+        let log = |topics: Value| {
+            let mut log = provider_log();
+            log["topics"] = topics;
+            json_log_to_log_record(&log).is_some()
+        };
+        assert!(log(json!([topic, topic, topic, topic])));
+        assert!(!log(json!([topic, "invalid_topic", topic])));
+        assert!(!log(json!([topic, null])));
+        assert!(!log(json!([topic, topic, topic, topic, topic])));
     }
 
     #[test]
@@ -2482,5 +2406,135 @@ mod tests {
         assert!(result.is_some());
         let (_, record) = result.unwrap();
         assert!(!record.removed); // Defaults to false
+    }
+
+    const HASH: &str = "0x00000000000000000000000000000000000000000000000000000000000000aa";
+    const ADDRESS: &str = "0x1234567890123456789012345678901234567890";
+
+    fn provider_log() -> Value {
+        json!({
+            "address": ADDRESS, "topics": [HASH], "data": "0x01", "blockNumber": "0x3e8",
+            "transactionHash": HASH, "transactionIndex": "0x1", "blockHash": HASH,
+            "logIndex": "0x7", "removed": false, "blockTimestamp": "0x6553f100"
+        })
+    }
+
+    fn provider_transaction() -> Value {
+        json!({
+            "type": "0x4", "hash": HASH, "blockHash": HASH, "blockNumber": "0x3e8",
+            "transactionIndex": "0x1", "from": ADDRESS, "to": ADDRESS, "nonce": "0x5",
+            "value": "0xde0b6b3a7640000", "gas": "0x5208", "gasPrice": "0x3b9aca07",
+            "maxFeePerGas": "0x77359400", "maxPriorityFeePerGas": "0x0", "input": "0x",
+            "v": "0x1", "r": "0xa1", "s": "0x2bc2", "yParity": "0x1", "chainId": "0x1",
+            "accessList": [{"address": ADDRESS, "storageKeys": [HASH]}],
+            "authorizationList": [{"chainId": "0x1", "nonce": "0x0"}]
+        })
+    }
+
+    fn provider_block() -> Value {
+        json!({
+            "number": "0x3e8", "hash": HASH, "parentHash": HASH, "nonce": "0x0000000000000000",
+            "sha3Uncles": HASH, "logsBloom": "0x00ff", "transactionsRoot": HASH,
+            "stateRoot": HASH, "receiptsRoot": HASH, "miner": ADDRESS, "difficulty": "0x0",
+            "totalDifficulty": "0xc70d815d562d3cfa955", "extraData": "0x6265", "size": "0x4d2",
+            "gasLimit": "0x1c9c380", "gasUsed": "0xa410", "timestamp": "0x6553f100",
+            "baseFeePerGas": "0x7", "mixHash": HASH, "withdrawalsRoot": HASH,
+            "withdrawals": [{"index": "0x1", "address": ADDRESS, "amount": "0x3"}],
+            "blobGasUsed": "0x0", "excessBlobGas": "0x0", "uncles": [HASH],
+            "transactions": [HASH]
+        })
+    }
+
+    fn provider_receipt() -> Value {
+        json!({
+            "type": "0x2", "status": "0x1", "cumulativeGasUsed": "0x5208",
+            "logs": [provider_log()], "logsBloom": "0x00ff", "transactionHash": HASH,
+            "transactionIndex": "0x1", "blockHash": HASH, "blockNumber": "0x3e8",
+            "gasUsed": "0x5208", "effectiveGasPrice": "0x3b9aca07", "from": ADDRESS,
+            "to": ADDRESS, "contractAddress": null, "l1Fee": "0x99", "l1FeeScalar": "0.684"
+        })
+    }
+
+    fn cached_log(log: &Value) -> Value {
+        let (id, record) = json_log_to_log_record(log).expect("log");
+        log_record_to_json_log(&id, &record)
+    }
+
+    fn cached_transaction(tx: &Value) -> Value {
+        transaction_record_to_json(&json_transaction_to_transaction_record(tx).expect("tx"))
+    }
+
+    fn cached_receipt(receipt: &Value) -> Value {
+        receipt_record_to_json(&json_receipt_to_receipt_record(receipt).expect("receipt"))
+    }
+
+    fn cached_block(block: &Value) -> Value {
+        let (header, body, transactions) = json_block_to_records(block).expect("block");
+        if transactions.is_empty() {
+            return block_header_and_body_to_json(&header, &body);
+        }
+        let transactions: Vec<_> = transactions.into_iter().map(Arc::new).collect();
+        block_with_transactions_to_json(&header, &transactions)
+    }
+
+    fn with(mut object: Value, key: &str, value: Value) -> Value {
+        object[key] = value;
+        object
+    }
+
+    #[test]
+    fn test_cached_answers_equal_the_provider_answers() {
+        let (log, tx) = (provider_log(), provider_transaction());
+        let (receipt, block) = (provider_receipt(), provider_block());
+        assert_eq!(cached_log(&log), log);
+        assert_eq!(cached_transaction(&tx), tx);
+        assert_eq!(cached_receipt(&receipt), receipt);
+        assert_eq!(cached_block(&block), block);
+
+        let full = with(block, "transactions", json!([tx, tx]));
+        assert_eq!(cached_block(&full), full);
+    }
+
+    #[test]
+    fn test_values_that_the_records_cannot_hold_are_kept() {
+        // A type and gas prices beyond the integer types, padded numbers, explicit nulls
+        let tx = with(provider_transaction(), "type", json!("0x100"));
+        let tx = with(tx, "maxFeePerGas", Value::Null);
+        let tx = with(tx, "r", json!(HASH));
+        assert_eq!(cached_transaction(&tx), tx);
+
+        let receipt = with(provider_receipt(), "effectiveGasPrice", json!("0x10000000000000000"));
+        let receipt = with(receipt, "blobGasPrice", Value::Null);
+        assert_eq!(cached_receipt(&receipt), receipt);
+
+        let block = with(provider_block(), "gasUsed", json!("0x00a410"));
+        assert_eq!(cached_block(&block), block);
+
+        let log = with(provider_log(), "blockTimestamp", Value::Null);
+        assert_eq!(cached_log(&log), log);
+    }
+
+    #[test]
+    fn test_typical_records_need_little_extra() {
+        let mut log = provider_log();
+        let (_, record) = json_log_to_log_record(&log).expect("log");
+        assert!(record.extra.is_empty());
+
+        log["l2Field"] = json!(1);
+        let (_, record) = json_log_to_log_record(&log).expect("log");
+        assert!(!record.extra.is_empty());
+    }
+
+    #[test]
+    fn test_receipt_with_an_unusable_log_is_not_converted() {
+        let receipt =
+            with(provider_receipt(), "logs", json!([provider_log(), {"logIndex": "0x1"}]));
+        assert!(json_receipt_to_receipt_record(&receipt).is_none());
+    }
+
+    #[test]
+    fn test_pending_block_is_not_converted() {
+        assert!(json_block_to_records(&with(provider_block(), "hash", Value::Null)).is_none());
+        assert!(json_block_to_records(&Value::Null).is_none());
     }
 }

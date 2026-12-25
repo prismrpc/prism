@@ -398,6 +398,29 @@ pub fn hex_to_u256(hex: &str) -> Option<[u8; 32]> {
     })
 }
 
+/// Formats a 32-byte big-endian number as a JSON-RPC quantity: no leading zeros, `"0x0"` for zero.
+///
+/// # Examples
+///
+/// ```
+/// # use prism_core::utils::hex_buffer::format_u256;
+/// let mut value = [0u8; 32];
+/// assert_eq!(format_u256(&value), "0x0");
+/// value[30] = 0x0a;
+/// assert_eq!(format_u256(&value), "0xa00");
+/// ```
+#[must_use]
+pub fn format_u256(value: &[u8; 32]) -> String {
+    with_hash32(value, |hex| {
+        let digits = hex.trim_start_matches("0x").trim_start_matches('0');
+        if digits.is_empty() {
+            "0x0".to_string()
+        } else {
+            format!("0x{digits}")
+        }
+    })
+}
+
 #[cfg(test)]
 mod hex_buffer_tests {
     use super::*;

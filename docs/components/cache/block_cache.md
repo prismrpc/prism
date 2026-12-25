@@ -150,6 +150,9 @@ pub struct BlockHeader {
     pub transactions_root: [u8; 32],
     pub state_root: [u8; 32],
     pub receipts_root: [u8; 32],
+
+    // All other fields of the block, except for its transactions
+    pub extra: ExtraFields,
 }
 ```
 
@@ -163,7 +166,8 @@ pub struct BlockBody {
 
 **Design Notes:**
 - `Arc<Vec<u8>>` used for large fields (`extra_data`, `logs_bloom`) to reduce clone overhead
-- Bodies store only transaction hashes, not full transaction data
+- Bodies store only transaction hashes. Full transactions are in the transaction cache
+- `ExtraFields` keeps `baseFeePerGas`, `withdrawals`, network-specific fields and everything else as the provider sent it, so that a cached block equals the original answer
 - Fixed-size arrays for cryptographic hashes enable efficient comparisons
 
 ## Public API
@@ -199,57 +203,22 @@ let cache = BlockCache::new(&config);
 
 ### Insertion Methods
 
+#### `insert_block(&self, header: BlockHeader, body: BlockBody, canonical: bool)` (async)
+
+Inserts a complete block. This is what the handlers and the WebSocket path use.
+
+- `canonical = true`: the provider returned the block for its number. It is found by number and hash and becomes part of the hot window.
+- `canonical = false`: the block was requested by hash and can belong to an abandoned fork. It is found by its hash only.
+
+When `max_headers` or `max_bodies` is reached, the oldest entry is removed from the LRU cache and from the maps.
+
 #### `insert_header(&self, header: BlockHeader)` (async)
 
-Inserts a block header into the cache with hot window awareness.
-
-**Location:** Lines 176-196
-
-**Behavior:**
-1. Checks if block is in hot window range
-2. If in hot window, acquires write lock and inserts header + empty body
-3. Inserts into `headers_by_hash` concurrent map
-4. Updates `headers_by_number` canonical mapping
-5. Updates LRU cache for eviction tracking
-6. Updates cache statistics
-
-**Concurrency:** Write lock on hot window and LRU, lock-free for DashMaps
-
-**Example:**
-```rust
-let header = BlockHeader {
-    hash: [1u8; 32],
-    number: 1000,
-    // ... other fields
-};
-cache.insert_header(header).await;
-```
+Inserts the header of a canonical block. Without its body, the block is not returned by `get_block_by_number` and `get_block_by_hash`.
 
 #### `insert_body(&self, body: BlockBody)` (async)
 
-Inserts a block body into the cache, updating hot window if header exists.
-
-**Location:** Lines 198-218
-
-**Behavior:**
-1. Looks up corresponding header by hash (synchronous)
-2. If header exists and in hot window, updates hot window entry
-3. Inserts into `bodies_by_hash` concurrent map
-4. Updates LRU cache for eviction tracking
-5. Updates cache statistics
-
-**Note:** Hot window update requires existing header to determine block number
-
-**Example:**
-```rust
-let body = BlockBody {
-    hash: [1u8; 32],
-    transactions: vec![[7u8; 32], [8u8; 32]],
-};
-cache.insert_body(body).await;
-```
-
----
+Inserts a block body. It becomes part of the hot window if the window holds the header with the same hash.
 
 ### Query Methods (All Synchronous)
 
@@ -303,7 +272,7 @@ Retrieves a block body by block hash.
 **Location:** Lines 250-268
 
 **Lookup Strategy:**
-1. Try hot window first (requires header lookup to get block number)
+1. Try hot window first (requires header lookup to get block number). Its body is used only if it has the requested hash
 2. Lookup in `bodies_by_hash` concurrent map
 3. Return cloned body if found
 
@@ -423,48 +392,7 @@ let blocks = fetch_recent_blocks(990, 1000).await;
 cache.warm_recent(990, 1000, blocks).await;
 ```
 
-#### `prune_by_safe_head(&self, safe_head: u64, retain_blocks: u64)` (async)
-
-Prunes old blocks based on safe head position.
-
-**Location:** Lines 399-439
-
-**Behavior:**
-1. Calculates cutoff: `safe_head - retain_blocks`
-2. Evicts LRU headers with `block_number < cutoff`
-3. Evicts LRU bodies for blocks below cutoff
-4. Removes orphaned bodies (no corresponding header)
-5. Updates cache statistics
-
-**Algorithm:** Iteratively pops from LRU, checks block number, removes if old
-
-**Example:**
-```rust
-// Safe head at block 2000, retain last 1000 blocks
-cache.prune_by_safe_head(2000, 1000).await;
-// Blocks < 1000 will be evicted
-```
-
----
-
 ### Utility Methods
-
-#### `update_canonical_chain(&self, block_number: u64, block_hash: [u8; 32])`
-
-Updates the canonical chain mapping for a block number.
-
-**Location:** Lines 362-367
-
-**Behavior:**
-- Updates `headers_by_number` with new canonical hash
-- Does not remove old header data (invalidation must be explicit)
-
-**Use Case:** Called when canonical chain changes or new blocks arrive
-
-**Example:**
-```rust
-cache.update_canonical_chain(1000, new_hash);
-```
 
 #### `is_in_hot_window(&self, block_number: u64) -> bool`
 
@@ -704,13 +632,11 @@ pub fn get_body_by_hash(&self, block_hash: &[u8; 32]) -> Option<BlockBody> {
 | `invalidate_block` | O(1) | O(1) | O(1) | O(1) |
 | `clear_cache` | O(n) | O(n) | O(n) | O(n) |
 | `warm_recent` | O(m) | O(m) | O(m) | O(m) |
-| `prune_by_safe_head` | - | O(k) | O(k) | O(k) |
 
 **Notes:**
 - `*` Hot window hash lookup requires header lookup first (still O(1) but with higher constant)
 - `n` = total cached items
 - `m` = number of blocks to warm
-- `k` = number of blocks to prune
 
 **Memory Complexity:**
 - Hot Window: O(hot_window_size) - fixed, pre-allocated
@@ -752,6 +678,7 @@ let header = BlockHeader {
     transactions_root: [0u8; 32],
     state_root: [0u8; 32],
     receipts_root: [0u8; 32],
+    ..Default::default()
 };
 
 let body = BlockBody {
@@ -760,8 +687,7 @@ let body = BlockBody {
 };
 
 // Insert into cache
-cache.insert_header(header.clone()).await;
-cache.insert_body(body.clone()).await;
+cache.insert_block(header, body, true).await;
 
 // Query by number
 if let Some((header, body)) = cache.get_block_by_number(1000) {
@@ -778,71 +704,21 @@ if let Some((header, body)) = cache.get_block_by_hash(&[1u8; 32]) {
 
 **Location:** `crates/prism-core/src/proxy/handlers/blocks.rs`
 
-```rust
-// Example: eth_getBlockByNumber handler (lines 32-85)
-pub async fn handle_block_by_number_request(
-    &self,
-    request: JsonRpcRequest,
-) -> Result<JsonRpcResponse, ProxyError> {
-    // Parse block number from request
-    let block_number = parse_block_number(&request)?;
+`eth_getBlockByNumber` and `eth_getBlockByHash` look up the block and then check the second parameter:
 
-    // Try cache first
-    if let Some((header, body)) = self.cache_manager.get_block_by_number(block_number) {
-        debug!("Block cache hit: block {}", block_number);
-        self.metrics_collector.record_cache_hit("eth_getBlockByNumber").await;
+- `false` or missing: answer from the cache with transaction hashes.
+- `true`: answer from the cache only if every transaction of the block is in the transaction cache with the same block hash. Otherwise the request goes to the provider, whose answer fills the transaction cache.
+- Anything else goes to the provider, which can reject it.
 
-        // Convert to JSON and return
-        let block_json = block_header_and_body_to_json(&header, &body);
-        return Ok(JsonRpcResponse {
-            jsonrpc: "2.0".to_string(),
-            result: Some(block_json),
-            error: None,
-            id: request.id,
-            cache_status: Some(CacheStatus::Full),
-        });
-    }
-
-    // Cache miss: fetch from upstream
-    debug!("Block cache miss: fetching block {} from upstream", block_number);
-    self.metrics_collector.record_cache_miss("eth_getBlockByNumber");
-
-    let response = self.forward_to_upstream(&request).await?;
-
-    // Cache the response for future requests
-    if let Some(result) = response.result.as_ref() {
-        self.cache_block_from_response(result).await;
-    }
-
-    Ok(response)
-}
-
-// Cache population helper (lines 140-152)
-async fn cache_block_from_response(&self, block_json: &serde_json::Value) {
-    use crate::cache::converter::{json_block_to_block_header, json_block_to_block_body};
-
-    if let Some(header) = json_block_to_block_header(block_json) {
-        if let Some(body) = json_block_to_block_body(block_json) {
-            self.cache_manager.insert_header(header).await;
-            self.cache_manager.insert_body(body).await;
-        }
-    }
-}
-```
+A fetched block is converted with `json_block_to_records()` and stored with `CacheManager::insert_block()`. It is not cached if it is pending, malformed or another block than requested.
 
 ### WebSocket Chain Tip Updates (from websocket.rs)
 
 **Location:** `crates/prism-core/src/upstream/websocket.rs` (lines 626-631)
 
 ```rust
-// Update cache when new blocks arrive via WebSocket
-if let Some(header) = parse_block_header(&new_block) {
-    cache_manager.insert_header(header).await;
-}
-
-if let Some(body) = parse_block_body(&new_block) {
-    cache_manager.insert_body(body).await;
-}
+let (header, body, transactions) = json_block_to_records(block_data)?;
+cache_manager.insert_block(header, body, transactions, true).await;
 ```
 
 ### Cache Warming on Startup
@@ -928,71 +804,9 @@ async fn handle_reorg(
 }
 ```
 
-### Safety Depth
-
-The `safety_depth` configuration parameter (default: 12) determines how many blocks below the safe head to retain during pruning:
-
-**Purpose:**
-- Prevents premature eviction of blocks that might be involved in reorgs
-- Aligns with Ethereum's finality assumptions (~64 blocks for finality, 12 for safety)
-- Balances memory usage with reorg resilience
-
-**Pruning with Safety Depth (lines 399-439):**
-
-```rust
-pub async fn prune_by_safe_head(&self, safe_head: u64, retain_blocks: u64) {
-    let cutoff = safe_head.saturating_sub(retain_blocks);
-
-    // Example: safe_head = 2000, retain_blocks = 1000
-    // cutoff = 1000
-    // Only blocks < 1000 will be evicted
-
-    // Evict headers below cutoff
-    let mut lru = self.header_lru.write().await;
-    while lru.len() > lru.cap().get() {
-        if let Some((hash, header)) = lru.pop_lru() {
-            if header.number < cutoff {
-                self.headers_by_hash.remove(&hash);
-                self.headers_by_number.remove(&header.number);
-            } else {
-                lru.put(hash, header);  // Put back, we've hit recent blocks
-                break;
-            }
-        }
-    }
-
-    // Similar process for bodies...
-}
-```
-
 ### Canonical Chain Updates
 
-When the canonical chain changes (new block or reorg), update the number→hash mapping:
-
-```rust
-// Example: New block arrives
-async fn on_new_block(cache: &BlockCache, header: BlockHeader) {
-    // Update canonical mapping
-    cache.update_canonical_chain(header.number, header.hash);
-
-    // Insert header and body
-    cache.insert_header(header).await;
-    // ... insert body
-}
-
-// Example: Reorg changes canonical chain
-async fn on_reorg(cache: &BlockCache, new_blocks: Vec<BlockHeader>) {
-    for header in new_blocks {
-        // This replaces the old canonical hash for this number
-        cache.update_canonical_chain(header.number, header.hash);
-        cache.insert_header(header).await;
-    }
-}
-```
-
-**Important:** `update_canonical_chain` only updates the mapping, it does NOT remove old header data. Explicit invalidation is required for cleanup.
-
----
+`insert_block(header, body, true)` replaces the number→hash mapping of that height. The replaced block can still be found by its hash until it is evicted or invalidated. Blocks inserted with `canonical = false` never change the mapping.
 
 ## Testing
 

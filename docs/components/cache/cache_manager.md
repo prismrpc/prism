@@ -516,22 +516,6 @@ Gets a transaction receipt by hash (synchronous).
 
 **Location**: Lines 472-475 in `cache_manager.rs` (`get_receipt()`)
 
-#### `get_receipt_with_logs(&self, tx_hash: &[u8; 32]) -> Option<(ReceiptRecord, Vec<LogRecord>)>`
-
-Gets receipt with resolved logs from log cache.
-
-**Location**: Lines 477-483 in `cache_manager.rs` (`get_receipt_with_logs()`)
-
-```rust
-if let Some((receipt, logs)) = cache_manager.get_receipt_with_logs(&tx_hash) {
-    // Receipt with all logs resolved
-    let status = receipt.status;
-    let gas_used = receipt.gas_used;
-}
-```
-
-**Note**: Resolves `LogId` references in receipt to full `LogRecord` entries
-
 #### `insert_receipt(&self, receipt: ReceiptRecord)`
 
 Inserts a single receipt into the cache.
@@ -1069,14 +1053,14 @@ async fn on_new_block(cache_manager: Arc<CacheManager>, block: Block) {
 ```rust
 let tx_hash: [u8; 32] = /* transaction hash */;
 
-// Try to get receipt with resolved logs
-if let Some((receipt, logs)) = cache_manager.get_receipt_with_logs(&tx_hash) {
-    // Receipt found in cache with logs resolved
+// Try to get the receipt, which includes its logs
+if let Some(receipt) = cache_manager.get_receipt(&tx_hash) {
+    // Receipt found in cache
     println!("Status: {}", receipt.status);
     println!("Gas used: {}", receipt.gas_used);
-    println!("Logs: {}", logs.len());
+    println!("Logs: {}", receipt.logs.len());
 
-    for log in logs {
+    for (_, log) in &receipt.logs {
         println!("  Log address: {:02x?}", log.address);
         println!("  Topics: {:?}", log.topics);
     }

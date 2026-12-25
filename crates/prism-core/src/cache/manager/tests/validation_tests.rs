@@ -21,6 +21,7 @@ fn create_full_test_header(block_num: u64) -> BlockHeader {
         transactions_root: [0; 32],
         state_root: [0; 32],
         receipts_root: [0; 32],
+        ..Default::default()
     }
 }
 
@@ -83,6 +84,7 @@ async fn test_log_validation_block_hash_mismatch() {
             transactions_root: [0; 32],
             state_root: [0; 32],
             receipts_root: [0; 32],
+            ..Default::default()
         })
         .await;
 
@@ -119,6 +121,7 @@ async fn test_log_validation_block_hash_matches() {
             transactions_root: [0; 32],
             state_root: [0; 32],
             receipts_root: [0; 32],
+            ..Default::default()
         })
         .await;
 
@@ -175,6 +178,7 @@ async fn test_log_validation_mixed_valid_invalid() {
             transactions_root: [0; 32],
             state_root: [0; 32],
             receipts_root: [0; 32],
+            ..Default::default()
         })
         .await;
 
