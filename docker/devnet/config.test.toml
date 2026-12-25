@@ -103,7 +103,6 @@ safety_depth = 6
 [cache.manager_config.reorg_manager]
 safety_depth = 12
 max_reorg_depth = 64
-reorg_detection_threshold = 2
 
 # =============================================================================
 # OTHER CONFIGURATION

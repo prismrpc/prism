@@ -25,7 +25,6 @@ Configuration structure for reorg detection and handling behavior.
 pub struct ReorgManagerConfig {
     pub safety_depth: u64,
     pub max_reorg_depth: u64,
-    pub reorg_detection_threshold: u64,
     pub coalesce_window_ms: u64,
 }
 ```
@@ -45,11 +44,6 @@ pub struct ReorgManagerConfig {
   - Also controls automatic cleanup of old block hash history
   - Memory usage scales with this value
 
-- **`reorg_detection_threshold: u64`**
-  - Threshold for triggering reorg detection logic
-  - Default: `2` blocks
-  - Currently not actively used in the implementation
-
 - **`coalesce_window_ms: u64`**
   - Time window for batching rapid reorgs (milliseconds)
   - Default: `100` ms
@@ -66,7 +60,6 @@ impl Default for ReorgManagerConfig {
         Self {
             safety_depth: 12,
             max_reorg_depth: 100,
-            reorg_detection_threshold: 2,
             coalesce_window_ms: 100,
         }
     }
@@ -512,7 +505,6 @@ async fn main() {
     let reorg_config = ReorgManagerConfig {
         safety_depth: 12,           // 12 blocks (~2.4 min on Ethereum)
         max_reorg_depth: 100,       // Track up to 100 blocks back
-        reorg_detection_threshold: 2,
         coalesce_window_ms: 100,    // Batch reorgs within 100ms
     };
     let reorg_manager = Arc::new(ReorgManager::new(

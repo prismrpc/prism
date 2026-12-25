@@ -923,7 +923,6 @@ safety_depth = 12
 [cache.manager_config.reorg_manager]
 safety_depth = 64
 max_reorg_depth = 256
-reorg_detection_threshold = 3
 
 [health_check]
 interval_seconds = 30  # More frequent checks in production
@@ -1041,7 +1040,6 @@ safety_depth = 6
 [cache.manager_config.reorg_manager]
 safety_depth = 12
 max_reorg_depth = 64
-reorg_detection_threshold = 2
 
 [health_check]
 interval_seconds = 10
