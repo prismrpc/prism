@@ -79,6 +79,7 @@ First release that is not a pre-release. Read the behavior changes before you up
 * The admin API can set the limits of a new API key and returns the limits of existing ones
 
 ### Fixed
+* The example configurations no longer have a WebSocket address for mevblocker, which does not offer one. Prism logged a warning about it every few minutes
 * Clients got `null` for existing transactions, receipts and blocks if the provider that was asked did not have them, for example because it only has recent data
 * Changes of several upstreams via the admin API at the same time no longer damage the file in which they are stored
 * The Grafana panel for circuit breaker transitions shows data

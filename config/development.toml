@@ -26,7 +26,6 @@ enabled = false
 name = "mevblocker"
 chain_id = 1
 https_url = "https://rpc.mevblocker.io/fast"
-wss_url = "wss://rpc.mevblocker.io/fast"
 weight = 1
 timeout_seconds = 30
 circuit_breaker_threshold = 2
