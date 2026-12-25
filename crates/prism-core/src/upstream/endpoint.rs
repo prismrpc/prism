@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -65,6 +65,8 @@ fn now_ms() -> u64 {
 /// requests to the same upstream.
 pub struct UpstreamEndpoint {
     config: UpstreamConfig,
+    /// Current weight. The one in `config` is the weight at the start
+    weight: AtomicU32,
     health: Arc<RwLock<UpstreamHealth>>,
     circuit_breaker: Arc<CircuitBreaker>,
     http_client: Arc<HttpClient>,
@@ -102,6 +104,7 @@ impl UpstreamEndpoint {
         let websocket_handler = WebSocketHandler::new(config.clone(), http_client.clone());
 
         Self {
+            weight: AtomicU32::new(config.weight),
             config,
             health: Arc::new(RwLock::new(UpstreamHealth::default())),
             circuit_breaker,
@@ -356,9 +359,22 @@ impl UpstreamEndpoint {
     }
 
     /// Returns a reference to the upstream configuration.
+    ///
+    /// The weight can change later, see [`Self::weight`].
     #[must_use]
     pub fn config(&self) -> &UpstreamConfig {
         &self.config
+    }
+
+    /// Returns the current weight. Upstreams with a higher weight are preferred.
+    #[must_use]
+    pub fn weight(&self) -> u32 {
+        self.weight.load(Ordering::Relaxed)
+    }
+
+    /// Changes the weight.
+    pub fn set_weight(&self, weight: u32) {
+        self.weight.store(weight, Ordering::Relaxed);
     }
 
     /// Performs an active health check by sending an `eth_blockNumber` request.

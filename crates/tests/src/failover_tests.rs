@@ -531,3 +531,21 @@ async fn hedged_requests_are_counted() {
     assert_eq!(served_by(&result), "a");
     assert_metric(r#"rpc_hedge_skipped_total{reason="single_upstream"} 1"#);
 }
+
+#[tokio::test]
+async fn weights_decide_between_providers_of_similar_speed() {
+    let providers = [Provider::start(ok()).await, Provider::start(ok()).await];
+    let manager = manager(&[&providers[0], &providers[1]]);
+
+    for (preferred, other) in [("a", "b"), ("b", "a")] {
+        assert_eq!(manager.set_weight(preferred, 1000), Some(1));
+        for upstream in manager.get_all_upstreams().iter() {
+            assert!(upstream.health_check().await);
+        }
+        for _ in 0..5 {
+            let result = manager.send_request_auto(&call()).await;
+            assert_eq!(served_by(&result), preferred, "and not {other}");
+        }
+        manager.set_weight(preferred, 1);
+    }
+}

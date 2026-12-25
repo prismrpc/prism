@@ -156,8 +156,9 @@ impl LoadBalancer {
 
     /// Returns the next healthy upstream using response-time-aware selection.
     ///
-    /// Selects the healthy upstream with the lowest average response time by checking
-    /// all upstreams concurrently. Falls back to any healthy upstream if response time
+    /// Selects the healthy upstream with the lowest response time divided by its weight, so an
+    /// upstream with weight 2 is preferred until it takes twice as long as one with weight 1.
+    /// Checks all upstreams concurrently. Falls back to any healthy upstream if response time
     /// data is unavailable.
     pub async fn get_next_healthy_by_response_time(&self) -> Option<Arc<UpstreamEndpoint>> {
         self.get_next_by_response_time_from(&self.upstreams.load()).await
@@ -173,7 +174,7 @@ impl LoadBalancer {
         }
 
         let mut best_upstream: Option<Arc<UpstreamEndpoint>> = None;
-        let mut best_response_time = u64::MAX;
+        let mut best_response_time = f64::INFINITY;
 
         let health_timeout = std::time::Duration::from_millis(self.config.health_check_timeout_ms);
 
@@ -214,6 +215,10 @@ impl LoadBalancer {
         for result in results {
             if let Some((upstream, Some(health))) = result {
                 if let Some(response_time) = health.response_time_ms {
+                    // The weight has to count for response times below 1 ms as well
+                    #[allow(clippy::cast_precision_loss)]
+                    let response_time =
+                        (response_time as f64 + 1.0) / f64::from(upstream.weight().max(1));
                     if response_time < best_response_time {
                         best_response_time = response_time;
                         best_upstream = Some(upstream);
@@ -227,44 +232,9 @@ impl LoadBalancer {
         best_upstream
     }
 
-    /// Returns the next healthy upstream using weighted response-time selection.
-    ///
-    /// Calculates a score for each upstream as `response_time / weight` and selects
-    /// the one with the lowest score. This allows favoring faster upstreams while
-    /// still respecting configured weights. Uses a default response time of 1000ms
-    /// for upstreams without response time data.
-    #[allow(clippy::cast_precision_loss)]
-    pub async fn get_next_healthy_weighted(&self) -> Option<Arc<UpstreamEndpoint>> {
-        let upstreams = self.upstreams.load();
-        if upstreams.is_empty() {
-            return None;
-        }
-
-        let mut best_upstream: Option<Arc<UpstreamEndpoint>> = None;
-        let mut best_score = f64::MAX;
-
-        for upstream in upstreams.iter() {
-            if upstream.is_healthy().await {
-                let health = upstream.get_health().await;
-                let config = upstream.config();
-
-                let score = if let Some(response_time) = health.response_time_ms {
-                    response_time as f64 / f64::from(config.weight)
-                } else {
-                    1000.0 / f64::from(config.weight)
-                };
-
-                if score < best_score {
-                    best_score = score;
-                    best_upstream = Some(upstream.clone());
-                }
-            }
-        }
-
-        best_upstream
-    }
-
     /// Selects an upstream from scored candidates using weighted random selection.
+    ///
+    /// The chance of an upstream is its score multiplied by its configured weight.
     ///
     /// Returns the selected upstream, or the first candidate if selection fails.
     #[allow(clippy::cast_precision_loss)]
@@ -273,6 +243,11 @@ impl LoadBalancer {
         valid_candidates: &[(Arc<UpstreamEndpoint>, f64)],
         log_context: &str,
     ) -> Option<Arc<UpstreamEndpoint>> {
+        let valid_candidates: Vec<_> = valid_candidates
+            .iter()
+            .map(|(upstream, score)| (upstream, score * f64::from(upstream.weight())))
+            .collect();
+
         if valid_candidates.is_empty() {
             return None;
         }
@@ -293,7 +268,7 @@ impl LoadBalancer {
         };
 
         let mut cumulative = 0.0;
-        for (upstream, score) in valid_candidates {
+        for (upstream, score) in &valid_candidates {
             cumulative += score / total_score;
             if rand_val <= cumulative {
                 tracing::trace!(
@@ -301,7 +276,7 @@ impl LoadBalancer {
                     score = %score,
                     "selected upstream by score ({})", log_context
                 );
-                return Some(upstream.clone());
+                return Some(Arc::clone(upstream));
             }
         }
 
@@ -1137,30 +1112,6 @@ mod tests {
         balancer.add_upstream(test_config("upstream2", "https://example2.com"), test_http_client());
 
         let result = balancer.get_next_healthy_by_response_time().await;
-        assert!(result.is_some());
-    }
-
-    #[tokio::test]
-    async fn test_get_next_healthy_weighted_empty() {
-        let balancer = LoadBalancer::new();
-
-        let result = balancer.get_next_healthy_weighted().await;
-        assert!(result.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_get_next_healthy_weighted_with_different_weights() {
-        let balancer = LoadBalancer::new();
-
-        let config_high_weight =
-            UpstreamConfig { weight: 200, ..test_config("high-weight", "https://high.com") };
-        let config_low_weight =
-            UpstreamConfig { weight: 50, ..test_config("low-weight", "https://low.com") };
-
-        balancer.add_upstream(config_high_weight, test_http_client());
-        balancer.add_upstream(config_low_weight, test_http_client());
-
-        let result = balancer.get_next_healthy_weighted().await;
         assert!(result.is_some());
     }
 

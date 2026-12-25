@@ -106,10 +106,15 @@ fn init_core_services(
         cache_manager.clone(),
     ));
 
+    let mut upstream_manager = prism_core::upstream::UpstreamManagerBuilder::new()
+        .chain_state(chain_state.clone())
+        .concurrency_limit(config.server.max_concurrent_requests);
+    let dynamic_upstreams_file = config.admin.dynamic_upstreams_file.as_str();
+    if !dynamic_upstreams_file.is_empty() {
+        upstream_manager = upstream_manager.dynamic_storage_path(dynamic_upstreams_file.into());
+    }
     let upstream_manager = Arc::new(
-        prism_core::upstream::UpstreamManagerBuilder::new()
-            .chain_state(chain_state.clone())
-            .concurrency_limit(config.server.max_concurrent_requests)
+        upstream_manager
             .build()
             .map_err(|e| anyhow::anyhow!("Upstream manager initialization failed: {e}"))?,
     );
@@ -117,7 +122,13 @@ fn init_core_services(
     for upstream_config in config.to_legacy_upstreams() {
         upstream_manager.add_upstream(upstream_config);
     }
-    info!(endpoints_count = config.upstreams.providers.len(), "Upstream manager initialized");
+    let dynamic_upstreams = upstream_manager.restore_dynamic_upstreams().map_err(|e| {
+        anyhow::anyhow!("Cannot load upstreams from '{dynamic_upstreams_file}': {e}")
+    })?;
+    info!(
+        endpoints_count = config.upstreams.providers.len(),
+        dynamic_upstreams, "Upstream manager initialized"
+    );
 
     let health_checker = Arc::new(
         HealthChecker::new(
@@ -377,6 +388,7 @@ fn create_app_with_security(
 mod tests {
     mod access;
     mod alerts;
+    mod upstreams;
 
     use super::*;
     use axum::{

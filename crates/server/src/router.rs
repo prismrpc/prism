@@ -18,7 +18,8 @@ use std::{
 use tokio::{sync::Semaphore, time::timeout};
 use tracing::{info, warn};
 
-const MAX_BATCH_ITEMS: usize = 1000;
+/// Maximum number of requests in a batch.
+pub const MAX_BATCH_ITEMS: usize = 1000;
 
 /// How long a client may take to send the body of a request.
 const BODY_TIMEOUT: Duration = Duration::from_secs(10);

@@ -140,7 +140,8 @@ impl UpstreamManagerBuilder {
 
     /// Sets the storage path for dynamic upstreams persistence.
     ///
-    /// If set, dynamic upstreams will be persisted to this file and loaded on restart.
+    /// If set, dynamic upstreams are stored in this file after every change.
+    /// `UpstreamManager::restore_dynamic_upstreams` loads them after a restart.
     #[must_use]
     pub fn dynamic_storage_path(mut self, path: PathBuf) -> Self {
         self.dynamic_storage_path = Some(path);
