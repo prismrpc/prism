@@ -1,7 +1,8 @@
 # Prism RPC Aggregator Configuration
-# This is a working configuration based on your current .env setup
+# Works as it is, with public Ethereum providers. Replace them with your own.
 
 [server]
+# Only this machine can connect. Use "0.0.0.0" to accept connections from other machines.
 bind_address = "127.0.0.1"
 bind_port = 3030
 max_concurrent_requests = 100
@@ -81,8 +82,9 @@ reorg_detection_threshold = 3
 interval_seconds = 60
 
 
+# API keys. The server only starts with this enabled if the database exists.
 [auth]
-enabled = true
+enabled = false
 database_url = "sqlite://db/auth.db"
 
 [metrics]
