@@ -26,7 +26,8 @@
 //!
 //! ```toml
 //! [server]
-//! bind_address = "0.0.0.0:3030"
+//! bind_address = "0.0.0.0"
+//! bind_port = 3030
 //! max_concurrent_requests = 1000
 //!
 //! [[upstreams.providers]]
@@ -49,6 +50,7 @@ use tracing::warn;
 
 /// HTTP server configuration settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerConfig {
     /// IP address to bind the server to. Defaults to `127.0.0.1`.
     #[serde(default = "default_bind_address")]
@@ -145,6 +147,7 @@ pub struct UpstreamsConfig {
 ///
 /// Health checks use `eth_blockNumber` calls to verify upstream endpoints are responsive.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HealthCheckConfig {
     /// Interval between health checks in seconds. Must be greater than 0. Defaults to `60`.
     pub interval_seconds: u64,
@@ -155,6 +158,7 @@ pub struct HealthCheckConfig {
 /// When enabled, requires valid API keys stored in the configured database
 /// for all incoming RPC requests.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AuthConfig {
     /// Whether authentication is required. Defaults to `false`.
     pub enabled: bool,
@@ -167,6 +171,7 @@ pub struct AuthConfig {
 ///
 /// When enabled, metrics are exposed at `/metrics` on the configured port.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MetricsConfig {
     /// Whether metrics collection is enabled. Defaults to `true`.
     pub enabled: bool,
@@ -177,6 +182,7 @@ pub struct MetricsConfig {
 
 /// Application logging configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct LoggingConfig {
     /// Log level (e.g., "trace", "debug", "info", "warn", "error"). Defaults to `"info"`.
     pub level: String,
@@ -258,6 +264,7 @@ fn default_rate_limit_refill_rate() -> Option<u32> {
 /// Includes basic TTL settings and advanced caching options via [`CacheManagerConfig`].
 /// Supports block caching, transaction caching, and partial-range fulfillment for `eth_getLogs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct CacheConfig {
     /// Whether caching is enabled. Defaults to `true`.
     pub enabled: bool,
@@ -786,5 +793,60 @@ cache_ttl_seconds = 600
         assert_eq!(config.server.bind_port, 8080);
         assert_eq!(config.upstreams.providers[0].name, "test");
         assert_eq!(config.cache.cache_ttl_seconds, 600);
+    }
+
+    /// Loads `toml` the way the server does, from a file.
+    fn load_toml(toml: &str) -> AppConfig {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        AppConfig::from_file(&path).unwrap()
+    }
+
+    #[test]
+    fn test_sections_fall_back_to_defaults_for_missing_fields() {
+        let sections = [
+            "[server]\nbind_port = 8080",
+            "[auth]\nenabled = false",
+            "[metrics]\nenabled = false",
+            "[logging]\nlevel = \"debug\"",
+            "[cache]\nenabled = false",
+            "[cache.manager_config]\nretain_blocks = 5",
+            "[cache.manager_config.log_cache]\nchunk_size = 500",
+            "[cache.manager_config.block_cache]\nhot_window_size = 50",
+            "[cache.manager_config.transaction_cache]\nmax_receipts = 7",
+            "[cache.manager_config.reorg_manager]\nmax_reorg_depth = 9",
+        ];
+        for section in sections {
+            load_toml(section);
+        }
+
+        let config = load_toml(&sections[5..].join("\n"));
+        let manager = &config.cache.manager_config;
+        assert_eq!(manager.retain_blocks, 5);
+        assert!(manager.enable_auto_cleanup);
+        assert_eq!(manager.log_cache.chunk_size, 500);
+        assert_eq!(manager.log_cache.max_exact_results, 10_000);
+        assert_eq!(manager.block_cache.hot_window_size, 50);
+        assert_eq!(manager.block_cache.max_headers, 10_000);
+        assert_eq!(manager.transaction_cache.max_receipts, 7);
+        assert_eq!(manager.transaction_cache.max_transactions, 50_000);
+        assert_eq!(manager.reorg_manager.max_reorg_depth, 9);
+        assert_eq!(manager.reorg_manager.safety_depth, 12);
+    }
+
+    #[test]
+    fn test_readme_config_loads() {
+        let readme = include_str!("../../../../README.md");
+        let example = readme
+            .split("```toml\n")
+            .skip(1)
+            .filter_map(|block| block.split("```").next())
+            .find(|block| block.contains("[[upstreams.providers]]"))
+            .unwrap();
+
+        let config = load_toml(example);
+        assert!(config.validate().is_ok());
+        assert_eq!(config.upstreams.providers.len(), 2);
     }
 }

@@ -1,4 +1,7 @@
-use crate::types::{is_method_allowed, JsonRpcRequest};
+use crate::{
+    types::{is_method_allowed, JsonRpcRequest},
+    utils::block_param::{BlockParameter, BlockRef, BlockTag},
+};
 
 impl JsonRpcRequest {
     /// Validates a JSON-RPC request for correctness and security.
@@ -72,8 +75,11 @@ impl JsonRpcRequest {
                 let from_block = Self::parse_block_number(from)?;
                 let to_block = Self::parse_block_number(to)?;
 
-                if to_block - from_block > MAX_BLOCK_RANGE {
-                    return Err(ValidationError::BlockRangeTooLarge(to_block - from_block));
+                let range = to_block
+                    .checked_sub(from_block)
+                    .ok_or(ValidationError::InvalidBlockRange { from_block, to_block })?;
+                if range > MAX_BLOCK_RANGE {
+                    return Err(ValidationError::BlockRangeTooLarge(range));
                 }
             }
 
@@ -95,9 +101,7 @@ impl JsonRpcRequest {
     /// characters to prevent oversized inputs.
     fn validate_block_parameter(param: &serde_json::Value) -> Result<(), ValidationError> {
         if let Some(block_str) = param.as_str() {
-            const VALID_TAGS: &[&str] = &["latest", "earliest", "pending", "safe", "finalized"];
-
-            if !VALID_TAGS.contains(&block_str) && !block_str.starts_with("0x") {
+            if !BlockTag::is_tag(block_str) && !block_str.starts_with("0x") {
                 return Err(ValidationError::InvalidBlockParameter(block_str.to_string()));
             }
 
@@ -117,23 +121,20 @@ impl JsonRpcRequest {
     /// Parses a block number from JSON-RPC parameter format.
     ///
     /// Supports hex strings (0x prefix), decimal strings, and block tags.
-    /// Block tags "latest" and "pending" map to `u64::MAX`, "earliest" maps to 0.
+    /// Block tags "latest", "pending", "safe", and "finalized" map to `u64::MAX`, "earliest" maps
+    /// to 0.
     fn parse_block_number(value: &serde_json::Value) -> Result<u64, ValidationError> {
-        if let Some(s) = value.as_str() {
-            if s == "latest" || s == "pending" {
-                return Ok(u64::MAX);
-            }
-            if s == "earliest" {
-                return Ok(0);
-            }
-            if let Some(s) = s.strip_prefix("0x") {
-                u64::from_str_radix(s, 16)
-                    .map_err(|_| ValidationError::InvalidBlockParameter(s.to_string()))
-            } else {
-                s.parse().map_err(|_| ValidationError::InvalidBlockParameter(s.to_string()))
-            }
-        } else {
-            Err(ValidationError::InvalidBlockParameter(format!("{value:?}")))
+        let s = value
+            .as_str()
+            .ok_or_else(|| ValidationError::InvalidBlockParameter(format!("{value:?}")))?;
+
+        match BlockParameter::parse(s) {
+            Ok(BlockRef::Number(n)) => Ok(n),
+            Ok(BlockRef::Tag(
+                BlockTag::Latest | BlockTag::Pending | BlockTag::Safe | BlockTag::Finalized,
+            )) => Ok(u64::MAX),
+            Ok(BlockRef::Tag(BlockTag::Earliest)) => Ok(0),
+            Err(_) => Err(ValidationError::InvalidBlockParameter(s.to_string())),
         }
     }
 }
@@ -156,6 +157,10 @@ pub enum ValidationError {
     /// Block parameter is not a valid block tag or hex number.
     #[error("Invalid block parameter: {0}")]
     InvalidBlockParameter(String),
+
+    /// The range starts after it ends.
+    #[error("Invalid block range: fromBlock {from_block} is after toBlock {to_block}")]
+    InvalidBlockRange { from_block: u64, to_block: u64 },
 
     /// Block range exceeds the maximum allowed range of 10,000 blocks.
     #[error("Block range too large: {0} blocks")]
@@ -332,5 +337,17 @@ mod tests {
             let request = test_req("eth_getBlockByNumber", Some(serde_json::json!([hex, false])));
             assert!(request.validate().is_ok(), "Hex {hex} should be valid");
         }
+    }
+
+    #[test]
+    fn test_reversed_block_range_is_rejected() {
+        let request = test_req(
+            "eth_getLogs",
+            Some(serde_json::json!([{"fromBlock": "0x6e", "toBlock": "0x64"}])),
+        );
+        assert!(matches!(
+            request.validate(),
+            Err(ValidationError::InvalidBlockRange { from_block: 110, to_block: 100 })
+        ));
     }
 }

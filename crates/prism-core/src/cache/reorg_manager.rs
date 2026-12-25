@@ -261,6 +261,7 @@ use tracing::{info, warn};
 
 /// Configuration for chain reorganization management.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct ReorgManagerConfig {
     /// Number of blocks to wait before considering a block safe from reorgs.
     pub safety_depth: u64,

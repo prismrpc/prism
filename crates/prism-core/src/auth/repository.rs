@@ -4,7 +4,11 @@ use super::{
 };
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
-use sqlx::{Pool, Row, Sqlite, SqlitePool};
+use sqlx::{sqlite::SqliteConnectOptions, Pool, Row, Sqlite, SqlitePool};
+use std::{path::Path, str::FromStr};
+
+/// Tables and indexes of the API key database.
+const SCHEMA: &str = include_str!("../../../../db/init.sql");
 
 /// Usage statistics for a specific date and method.
 #[derive(Debug, Clone)]
@@ -94,12 +98,61 @@ pub struct SqliteRepository {
 }
 
 impl SqliteRepository {
+    /// Opens the API key database. Creates the file and its tables if they do not exist yet.
+    ///
     /// # Errors
-    /// Returns `AuthError::DatabaseError` if connection fails.
+    /// Returns `AuthError::DatabaseError` if the database cannot be opened or created, or if it
+    /// has tables from an old schema that this version cannot use.
     pub async fn new(database_url: &str) -> Result<Self, AuthError> {
-        let pool = SqlitePool::connect(database_url).await?;
+        // sqlx takes every unknown URL for a file name, which would be created below
+        if database_url.contains("://") && !database_url.starts_with("sqlite://") {
+            return Err(AuthError::DatabaseError(
+                "the database URL must start with sqlite://".to_string(),
+            ));
+        }
+
+        let options = SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);
+
+        if let Some(dir) = options.get_filename().parent().filter(|d| *d != Path::new("")) {
+            std::fs::create_dir_all(dir).map_err(|e| {
+                AuthError::DatabaseError(format!("cannot create directory {}: {e}", dir.display()))
+            })?;
+        }
+
+        let pool = SqlitePool::connect_with(options).await?;
+        Self::ensure_schema(&pool).await?;
 
         Ok(Self { pool })
+    }
+
+    /// Creates the tables in a new database and rejects databases with an outdated schema.
+    async fn ensure_schema(pool: &Pool<Sqlite>) -> Result<(), AuthError> {
+        let columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('api_keys')")
+                .fetch_all(pool)
+                .await?;
+
+        if columns.is_empty() {
+            let mut tx = pool.begin().await?;
+            sqlx::raw_sql(SCHEMA).execute(&mut *tx).await?;
+            tx.commit().await?;
+            tracing::info!(
+                "API key database created, add a key with `prism-cli auth create --name <name>`"
+            );
+            return Ok(());
+        }
+
+        for required in ["blind_index", "scope"] {
+            if !columns.iter().any(|c| c == required) {
+                return Err(AuthError::DatabaseError(format!(
+                    "table api_keys has no column '{required}'. The database was made with an old \
+                     schema that never accepted API keys. Move the file away and start again to \
+                     create a new one"
+                )));
+            }
+        }
+
+        Ok(())
     }
 
     /// Extracts a non-nullable field from a database row.
@@ -554,52 +607,9 @@ mod tests {
     use super::*;
     use chrono::Duration;
 
-    /// SQL schema for test databases including the `blind_index` column.
-    /// The production init.sql is missing this column, so we define it here.
-    const TEST_SCHEMA: &str = r"
-        CREATE TABLE api_keys (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            key_hash TEXT NOT NULL UNIQUE,
-            blind_index TEXT NOT NULL UNIQUE,
-            name TEXT NOT NULL UNIQUE,
-            description TEXT,
-            rate_limit_max_tokens INTEGER NOT NULL DEFAULT 100,
-            rate_limit_refill_rate INTEGER NOT NULL DEFAULT 10,
-            daily_request_limit INTEGER,
-            daily_requests_used INTEGER NOT NULL DEFAULT 0,
-            quota_reset_at TIMESTAMP NOT NULL,
-            created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            last_used_at TIMESTAMP,
-            is_active BOOLEAN NOT NULL DEFAULT 1,
-            expires_at TIMESTAMP,
-            scope TEXT NOT NULL DEFAULT 'rpc'
-        );
-
-        CREATE TABLE api_key_methods (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            api_key_id INTEGER NOT NULL,
-            method_name TEXT NOT NULL,
-            max_requests_per_day INTEGER,
-            requests_today INTEGER NOT NULL DEFAULT 0,
-            FOREIGN KEY (api_key_id) REFERENCES api_keys(id) ON DELETE CASCADE,
-            UNIQUE(api_key_id, method_name)
-        );
-
-        CREATE INDEX idx_api_keys_blind_index ON api_keys(blind_index);
-        CREATE INDEX idx_api_keys_hash ON api_keys(key_hash);
-        CREATE INDEX idx_api_keys_active ON api_keys(is_active);
-        CREATE INDEX idx_api_key_methods_lookup ON api_key_methods(api_key_id, method_name);
-    ";
-
-    /// Creates an in-memory `SQLite` repository with the test schema.
+    /// Creates an in-memory `SQLite` repository with the production schema.
     async fn create_test_repo() -> SqliteRepository {
-        let repo = SqliteRepository::new(":memory:").await.expect("Should create repo");
-        sqlx::raw_sql(TEST_SCHEMA)
-            .execute(&repo.pool)
-            .await
-            .expect("Should create schema");
-        repo
+        SqliteRepository::new(":memory:").await.expect("Should create repo")
     }
 
     /// Creates a test API key with all fields populated.
@@ -641,6 +651,38 @@ mod tests {
     async fn test_repository_creation_invalid_url() {
         let result = SqliteRepository::new("invalid://not-a-valid-url").await;
         assert!(result.is_err(), "Invalid URL should fail");
+    }
+
+    #[tokio::test]
+    async fn test_missing_database_is_created_and_kept() {
+        let dir = tempfile::tempdir().expect("Should create directory");
+        let url = format!("sqlite://{}/db/auth.db", dir.path().display());
+        let (api_key, _plaintext) = create_test_api_key("kept");
+
+        let repo = SqliteRepository::new(&url).await.expect("Should create database");
+        repo.create(api_key, vec![]).await.expect("Should create key");
+        repo.pool.close().await;
+
+        let repo = SqliteRepository::new(&url).await.expect("Should open existing database");
+        let keys = repo.list_all().await.expect("Should list keys");
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].name, "kept");
+    }
+
+    #[tokio::test]
+    async fn test_database_with_old_schema_is_rejected() {
+        let dir = tempfile::tempdir().expect("Should create directory");
+        let url = format!("sqlite://{}/auth.db", dir.path().display());
+        let options = SqliteConnectOptions::from_str(&url).unwrap().create_if_missing(true);
+        let pool = SqlitePool::connect_with(options).await.unwrap();
+        sqlx::raw_sql("CREATE TABLE api_keys (id INTEGER PRIMARY KEY, key_hash TEXT, name TEXT)")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+
+        let error = SqliteRepository::new(&url).await.err().expect("Should reject old schema");
+        assert!(error.to_string().contains("blind_index"), "{error}");
     }
 
     #[tokio::test]

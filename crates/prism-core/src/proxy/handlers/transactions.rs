@@ -14,7 +14,7 @@ use crate::{
     types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
 };
 
-use super::super::errors::ProxyError;
+use super::super::{errors::ProxyError, utils::parse_hash};
 
 /// Handler for transaction-related RPC methods.
 ///
@@ -54,7 +54,7 @@ impl TransactionsHandler {
                 ProxyError::InvalidRequest("Invalid transaction hash parameter".into())
             })?;
 
-        let tx_hash_array = Self::parse_hash(tx_hash)?;
+        let tx_hash_array = parse_hash(tx_hash)?;
 
         if let Some(transaction) = self.ctx.cache_manager.get_transaction(&tx_hash_array) {
             debug!(tx_hash = tx_hash, "transaction cache hit");
@@ -108,7 +108,7 @@ impl TransactionsHandler {
                 ProxyError::InvalidRequest("Invalid transaction hash parameter".into())
             })?;
 
-        let tx_hash_array = Self::parse_hash(tx_hash)?;
+        let tx_hash_array = parse_hash(tx_hash)?;
 
         if let Some((receipt, logs)) = self.ctx.cache_manager.get_receipt_with_logs(&tx_hash_array)
         {
@@ -137,21 +137,6 @@ impl TransactionsHandler {
         }
 
         Ok(response)
-    }
-
-    /// Parses and validates a transaction or block hash parameter.
-    ///
-    /// Expects hex format with 0x prefix and 32-byte length.
-    fn parse_hash(hash_str: &str) -> Result<[u8; 32], ProxyError> {
-        let hash_bytes = hex::decode(&hash_str[2..])
-            .map_err(|_| ProxyError::InvalidRequest("Invalid hex hash".into()))?;
-
-        if hash_bytes.len() != 32 {
-            return Err(ProxyError::InvalidRequest("Invalid hash length".into()));
-        }
-
-        <[u8; 32]>::try_from(hash_bytes)
-            .map_err(|_| ProxyError::InvalidRequest("Invalid hash length".into()))
     }
 
     /// Caches transaction data from an upstream response.
@@ -218,7 +203,7 @@ mod tests {
     #[test]
     fn test_transaction_hash_validation_valid() {
         let valid_hash = "0x1234567890123456789012345678901234567890123456789012345678901234";
-        let result = TransactionsHandler::parse_hash(valid_hash);
+        let result = parse_hash(valid_hash);
         assert!(result.is_ok(), "Valid hash should parse successfully");
         assert_eq!(result.unwrap().len(), 32, "Parsed hash should be 32 bytes");
     }
@@ -226,14 +211,14 @@ mod tests {
     #[test]
     fn test_transaction_hash_validation_invalid_hex() {
         let invalid_hash = "0xGGGG567890123456789012345678901234567890123456789012345678901234";
-        let result = TransactionsHandler::parse_hash(invalid_hash);
+        let result = parse_hash(invalid_hash);
         assert!(result.is_err(), "Invalid hex characters should fail");
     }
 
     #[test]
     fn test_transaction_hash_validation_wrong_length() {
         let short_hash = "0x1234"; // Too short
-        let result = TransactionsHandler::parse_hash(short_hash);
+        let result = parse_hash(short_hash);
         assert!(result.is_err(), "Hash with wrong length should fail");
     }
 
@@ -241,7 +226,7 @@ mod tests {
     fn test_transaction_hash_validation_no_prefix() {
         let no_prefix = "1234567890123456789012345678901234567890123456789012345678901234";
         // This will try to decode from index 2, which will be wrong
-        let result = TransactionsHandler::parse_hash(no_prefix);
+        let result = parse_hash(no_prefix);
         assert!(result.is_err(), "Hash without 0x prefix should fail");
     }
 

@@ -5,10 +5,10 @@ use crate::{
     cache::converter::block_header_and_body_to_json,
     proxy::engine::SharedContext,
     types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
-    utils::BlockParameter,
+    utils::{block_param::BlockTag, BlockParameter},
 };
 
-use super::super::errors::ProxyError;
+use super::super::{errors::ProxyError, utils::parse_hash};
 
 /// Handler for block-related RPC methods.
 ///
@@ -37,8 +37,6 @@ impl BlocksHandler {
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
-        const SPECIAL_TAGS: &[&str] = &["latest", "earliest", "pending", "safe", "finalized"];
-
         let params = request.params.as_ref().ok_or_else(|| {
             ProxyError::InvalidRequest("Missing parameters for eth_getBlockByNumber".into())
         })?;
@@ -49,7 +47,7 @@ impl BlocksHandler {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ProxyError::InvalidRequest("Invalid block parameter".into()))?;
 
-        if SPECIAL_TAGS.contains(&block_param) {
+        if BlockTag::is_tag(block_param) {
             debug!(block_tag = block_param, "forwarding special block tag to upstream");
             return self.ctx.forward_to_upstream(&request).await;
         }
@@ -106,15 +104,7 @@ impl BlocksHandler {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ProxyError::InvalidRequest("Invalid block hash parameter".into()))?;
 
-        let block_hash_bytes = hex::decode(&block_hash[2..])
-            .map_err(|_| ProxyError::InvalidRequest("Invalid hex block hash".into()))?;
-
-        if block_hash_bytes.len() != 32 {
-            return Err(ProxyError::InvalidRequest("Invalid block hash length".into()));
-        }
-
-        let block_hash_array: [u8; 32] = <[u8; 32]>::try_from(block_hash_bytes)
-            .map_err(|_| ProxyError::InvalidRequest("Invalid block hash length".into()))?;
+        let block_hash_array = parse_hash(block_hash)?;
 
         if let Some((header, body)) = self.ctx.cache_manager.get_block_by_hash(&block_hash_array) {
             debug!(block_hash = block_hash, "block cache hit");
@@ -297,11 +287,13 @@ mod tests {
     /// Test special tag constants
     #[test]
     fn test_special_tags_constant() {
-        const SPECIAL_TAGS: &[&str] = &["latest", "earliest", "pending", "safe", "finalized"];
-        assert_eq!(SPECIAL_TAGS.len(), 5, "Should have 5 special tags");
-        assert!(SPECIAL_TAGS.contains(&"latest"));
-        assert!(SPECIAL_TAGS.contains(&"finalized"));
-        assert!(!SPECIAL_TAGS.contains(&"invalid"));
+        assert_eq!(BlockTag::ALL.len(), 5, "Should have 5 special tags");
+        assert!(BlockTag::ALL.contains(&"latest"));
+        assert!(BlockTag::ALL.contains(&"finalized"));
+        assert!(!BlockTag::ALL.contains(&"invalid"));
+        assert!(BlockTag::is_tag("latest"));
+        assert!(BlockTag::is_tag("finalized"));
+        assert!(!BlockTag::is_tag("invalid"));
     }
 
     /// Test block response assembly (conceptual test)

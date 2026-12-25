@@ -20,9 +20,9 @@ The fastest way to get Prism running:
 
 ```bash
 # Pull the Docker image
-docker pull ghcr.io/prismrpc/prism:latest
+docker pull ghcr.io/prismrpc/prism:0.1.0-alpha.4
 
-# Create a config file (edit with your RPC endpoints)
+# Create a config file, then replace the example provider URLs in it with yours
 curl -o config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config/docker.toml
 
 # Run Prism
@@ -32,13 +32,19 @@ docker run -d \
   -p 9090:9090 \
   -v $(pwd)/config.toml:/app/config/config.toml:ro \
   -v prism-db:/app/db \
-  ghcr.io/prismrpc/prism:latest
+  ghcr.io/prismrpc/prism:0.1.0-alpha.4
+
+# Create an API key. It is shown only once
+docker exec prism prism-cli auth create --name my-app
 
 # Test it
 curl -X POST http://localhost:3030/ \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: YOUR_API_KEY" \
   -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
 ```
+
+`docker.toml` accepts only requests with an API key, because the container's port can be reached from other machines. Prism creates the key database on the first start. To run without keys, set `enabled = false` under `[auth]`.
 
 ---
 
@@ -53,7 +59,7 @@ curl -X POST http://localhost:3030/ \
 
 ```bash
 # Pull the image
-docker pull ghcr.io/prismrpc/prism:0.1.0
+docker pull ghcr.io/prismrpc/prism:0.1.0-alpha.4
 
 # Create directories
 mkdir -p config db
@@ -71,7 +77,7 @@ docker run -d \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
   -v $(pwd)/db:/app/db \
   -e RUST_LOG=info \
-  ghcr.io/prismrpc/prism:0.1.0
+  ghcr.io/prismrpc/prism:0.1.0-alpha.4
 ```
 
 ### Using Docker Compose
@@ -81,23 +87,23 @@ For a complete deployment with optional monitoring:
 ```bash
 # Clone the repository
 git clone https://github.com/prismrpc/prism.git
-cd prism-rpc-aggregator
+cd prism
 
 # Edit configuration
 cp config/docker.toml config/config.toml
 # Add your RPC endpoints to config/config.toml
 
 # Start Prism only
-docker compose -f docker-compose.prod.yml up -d
+docker compose -f docker/docker-compose.prod.yml up -d
 
 # Or start with monitoring (Prometheus + Grafana)
-docker compose -f docker-compose.prod.yml --profile monitoring up -d
+docker compose -f docker/docker-compose.prod.yml --profile monitoring up -d
 
 # View logs
-docker compose -f docker-compose.prod.yml logs -f prism
+docker compose -f docker/docker-compose.prod.yml logs -f prism
 
 # Stop
-docker compose -f docker-compose.prod.yml down
+docker compose -f docker/docker-compose.prod.yml down
 ```
 
 ### Building from Source
@@ -124,10 +130,10 @@ Download from [GitHub Releases](https://github.com/prismrpc/prism/releases):
 
 ```bash
 # Linux x86_64
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0/prism-linux-x86_64.tar.gz
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0-alpha.4/prism-linux-x86_64.tar.gz
 
 # Verify checksum
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0/prism-linux-x86_64.tar.gz.sha256
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0-alpha.4/prism-linux-x86_64.tar.gz.sha256
 sha256sum -c prism-linux-x86_64.tar.gz.sha256
 
 # Extract
@@ -154,7 +160,7 @@ cargo install cargo-make
 
 # Clone and build
 git clone https://github.com/prismrpc/prism.git
-cd prism-rpc-aggregator
+cd prism
 cargo make build-release
 
 # Binaries are in target/release/
@@ -266,10 +272,10 @@ format = "json"  # Use "json" for production
 cargo run --bin cli -- config validate
 
 # Or with Docker
-docker run --rm \
+docker run --rm --entrypoint prism-cli \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
-  ghcr.io/prismrpc/prism:latest \
-  prism-cli config validate
+  ghcr.io/prismrpc/prism:0.1.0-alpha.4 \
+  config validate
 ```
 
 ---
@@ -321,16 +327,19 @@ Configure at least 3 RPC providers for redundancy:
 ```toml
 [[upstreams.providers]]
 name = "alchemy"
+chain_id = 1
 https_url = "https://eth-mainnet.g.alchemy.com/v2/KEY"
 weight = 3
 
 [[upstreams.providers]]
 name = "infura"
+chain_id = 1
 https_url = "https://mainnet.infura.io/v3/KEY"
 weight = 2
 
 [[upstreams.providers]]
 name = "quicknode"
+chain_id = 1
 https_url = "https://your-endpoint.quiknode.pro/KEY"
 weight = 1
 ```

@@ -174,6 +174,7 @@ impl MetricsState for ValidationError {
             Self::MethodNotAllowed(_) => "method_not_allowed",
             Self::InvalidBlockParameter(_) => "invalid_block_parameter",
             Self::BlockRangeTooLarge(_) => "block_range_too_large",
+            Self::InvalidBlockRange { .. } => "invalid_block_range",
             Self::TooManyTopics(_) => "too_many_topics",
             Self::InvalidBlockHash => "invalid_block_hash",
         }

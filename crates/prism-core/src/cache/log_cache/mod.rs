@@ -182,8 +182,8 @@ impl LogCache {
 
     #[must_use]
     pub fn get_chunk_range(&self, chunk_id: u64) -> (u64, u64) {
-        let start = chunk_id * self.config.chunk_size;
-        let end = start + self.config.chunk_size - 1;
+        let start = chunk_id.saturating_mul(self.config.chunk_size);
+        let end = start.saturating_add(self.config.chunk_size - 1);
         (start, end)
     }
 }
@@ -225,6 +225,17 @@ mod tests {
             cache.insert_log(log_id, log_record).await;
             cache.mark_range_covered(block_num, block_num);
         }
+    }
+
+    #[tokio::test]
+    async fn test_query_ending_at_highest_block_number_terminates() {
+        let cache = LogCache::new(&LogCacheConfig::default()).expect("valid test config");
+        let filter = LogFilter::new(u64::MAX - 2, u64::MAX);
+
+        let (logs, missing) = cache.query_logs(&filter, 1000).await;
+
+        assert!(logs.is_empty());
+        assert_eq!(missing, vec![(u64::MAX - 2, u64::MAX)]);
     }
 
     #[tokio::test]
@@ -615,6 +626,7 @@ mod tests {
         assert_eq!(cache.get_chunk_range(0), (0, 999));
         assert_eq!(cache.get_chunk_range(1), (1000, 1999));
         assert_eq!(cache.get_chunk_range(5), (5000, 5999));
+        assert_eq!(cache.get_chunk_range(u64::MAX / 1000).1, u64::MAX);
     }
 
     #[tokio::test]

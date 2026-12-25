@@ -82,21 +82,6 @@ fn create_multi_upstream_config() -> AppConfig {
 }
 
 #[tokio::test]
-async fn test_shutdown_is_idempotent() {
-    let config = create_test_runtime_config();
-
-    let runtime = PrismRuntimeBuilder::new()
-        .with_config(config)
-        .build()
-        .expect("Failed to build runtime");
-
-    // Call shutdown multiple times - should not panic or deadlock
-    runtime.shutdown().await;
-    // Note: We can't call shutdown again on the same instance because it consumes self,
-    // which is actually the correct design - the first shutdown consumes the runtime.
-}
-
-#[tokio::test]
 async fn test_shutdown_signal_broadcast_to_all_receivers() {
     let config = create_test_runtime_config();
 
