@@ -48,9 +48,11 @@ pub struct BlockCache {
 
     headers_by_hash: DashMap<[u8; 32], Arc<BlockHeader>, RandomState>,
     headers_by_number: DashMap<u64, [u8; 32], RandomState>,
+    /// Decides which header is evicted. The maps above change only while its lock is held.
     header_lru: Arc<RwLock<LruCache<[u8; 32], Arc<BlockHeader>>>>,
 
     bodies_by_hash: DashMap<[u8; 32], Arc<BlockBody>, RandomState>,
+    /// Decides which body is evicted, like `header_lru`
     body_lru: Arc<RwLock<LruCache<[u8; 32], Arc<BlockBody>>>>,
 
     hot_window: Arc<RwLock<HotWindow>>,
@@ -94,11 +96,17 @@ impl HotWindow {
     }
 
     /// Inserts a block, automatically advancing the window if needed.
-    /// Blocks older than the current window are silently ignored.
+    /// Blocks older than the current window are silently ignored. Without a body, the slot keeps
+    /// the body it has if that belongs to the same block.
     ///
     /// Handles usize overflow on 32-bit systems: if the block offset exceeds `usize::MAX`,
     /// the window is cleared and repositioned to accommodate the new block.
-    fn insert(&mut self, block_number: u64, header: Arc<BlockHeader>, body: Arc<BlockBody>) {
+    fn insert(
+        &mut self,
+        block_number: u64,
+        header: Arc<BlockHeader>,
+        body: Option<Arc<BlockBody>>,
+    ) {
         if block_number < self.start_block {
             return;
         }
@@ -121,7 +129,7 @@ impl HotWindow {
             self.start_block = block_number.saturating_sub(self.size as u64 - 1);
             let index = self.size - 1;
             self.headers[index] = Some(header);
-            self.bodies[index] = Some(body);
+            self.bodies[index] = body;
             return;
         };
 
@@ -135,8 +143,9 @@ impl HotWindow {
             return;
         };
         let index = (self.start_index + offset) % self.size;
+        self.bodies[index] =
+            body.or_else(|| self.bodies[index].take().filter(|body| body.hash == header.hash));
         self.headers[index] = Some(header);
-        self.bodies[index] = Some(body);
     }
 
     /// Advances the window by clearing old entries.
@@ -267,150 +276,119 @@ impl BlockCache {
         })
     }
 
-    /// Inserts a block header into both the hot window and persistent storage.
-    /// Note: Headers are inserted into hot window unconditionally. The hot window's
-    /// `insert()` method will automatically handle window positioning and ignore blocks
-    /// outside the valid range.
+    /// Inserts the header of a block of the canonical chain.
+    ///
+    /// The block is answered from the cache once its body is there too, see
+    /// [`insert_body`](Self::insert_body).
     pub async fn insert_header(&self, header: BlockHeader) {
         trace!(block = header.number, hash = ?header.hash, "inserting header");
-
-        let header_arc = Arc::new(header);
-
-        // Insert into hot window with empty body placeholder
-        // This allows the hot window to track recent blocks and auto-advance
-        {
-            let block_number = header_arc.number;
-            let hash = header_arc.hash;
-            let empty_body = Arc::new(BlockBody { hash, transactions: vec![] });
-            let header_clone = Arc::clone(&header_arc);
-
-            let mut hot_window = self.hot_window.write().await;
-            hot_window.insert(block_number, header_clone, empty_body);
-        }
-
-        self.headers_by_hash.insert(header_arc.hash, Arc::clone(&header_arc));
-        self.headers_by_number.insert(header_arc.number, header_arc.hash);
-
-        let mut lru = self.header_lru.write().await;
-        lru.put(header_arc.hash, header_arc);
-
-        self.stats_dirty.store(true, Ordering::Relaxed);
+        self.store_header(Arc::new(header), None, true).await;
     }
 
-    /// Inserts a block body. Only updates hot window if the corresponding header exists.
+    /// Inserts a block body.
+    ///
+    /// It becomes part of the hot window if the window holds the header of the same block.
     pub async fn insert_body(&self, body: BlockBody) {
         trace!(hash = ?body.hash, tx_count = body.transactions.len(), "inserting body");
 
-        let body_arc = Arc::new(body);
+        let body = Arc::new(body);
+        self.store_body(Arc::clone(&body)).await;
 
-        if let Some(header_arc) = self.get_header_by_hash(&body_arc.hash) {
-            let block_number = header_arc.number;
-            let body_clone = Arc::clone(&body_arc);
-
+        if let Some(header) = self.get_header_by_hash(&body.hash) {
             let mut hot_window = self.hot_window.write().await;
-            if let Some(existing_header) = hot_window.get_header(block_number) {
-                hot_window.insert(block_number, existing_header, body_clone);
-            } else {
-                // Header exists in cache but not in hot window yet, insert both
-                hot_window.insert(block_number, header_arc, body_clone);
+            if hot_window.get_header(header.number).is_some_and(|h| h.hash == body.hash) {
+                hot_window.insert(header.number, header, Some(body));
             }
         }
-
-        self.bodies_by_hash.insert(body_arc.hash, Arc::clone(&body_arc));
-
-        let mut lru = self.body_lru.write().await;
-        lru.put(body_arc.hash, body_arc);
-
-        self.stats_dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Inserts multiple block headers in a single batch operation.
+    /// Inserts a complete block.
     ///
-    /// More efficient than calling `insert_header` multiple times as locks
-    /// are acquired once per batch rather than per-item.
-    pub async fn insert_headers_batch(&self, headers: Vec<BlockHeader>) {
-        if headers.is_empty() {
-            return;
-        }
+    /// Pass `canonical = true` only if the provider returned the block for its number. A block
+    /// that was requested by hash can belong to an abandoned fork. It is then found by its hash,
+    /// but not by its number, until a block above it proves that it is part of the chain: the
+    /// parent of a canonical block is canonical too.
+    pub async fn insert_block(&self, header: BlockHeader, body: BlockBody, canonical: bool) {
+        trace!(block = header.number, hash = ?header.hash, canonical, "inserting block");
+        let body = Arc::new(body);
+        self.store_body(Arc::clone(&body)).await;
+        self.store_header(Arc::new(header), Some(body), canonical).await;
+    }
 
-        trace!(count = headers.len(), "batch inserting headers");
-
-        let header_arcs: Vec<Arc<BlockHeader>> = headers.into_iter().map(Arc::new).collect();
-
-        let hot_window_inserts: Vec<(u64, Arc<BlockHeader>, Arc<BlockBody>)> = header_arcs
-            .iter()
-            .map(|header_arc| {
-                let empty_body =
-                    Arc::new(BlockBody { hash: header_arc.hash, transactions: vec![] });
-                (header_arc.number, Arc::clone(header_arc), empty_body)
-            })
-            .collect();
-
-        if !hot_window_inserts.is_empty() {
-            let mut hot_window = self.hot_window.write().await;
-            for (block_number, header, body) in hot_window_inserts {
-                hot_window.insert(block_number, header, body);
-            }
-        }
-
-        for header_arc in &header_arcs {
-            self.headers_by_hash.insert(header_arc.hash, Arc::clone(header_arc));
-            self.headers_by_number.insert(header_arc.number, header_arc.hash);
-        }
-
+    async fn store_header(
+        &self,
+        header: Arc<BlockHeader>,
+        body: Option<Arc<BlockBody>>,
+        canonical: bool,
+    ) {
+        let mut canonical_blocks = Vec::new();
         {
             let mut lru = self.header_lru.write().await;
-            for header_arc in header_arcs {
-                lru.put(header_arc.hash, header_arc);
+            self.headers_by_hash.insert(header.hash, Arc::clone(&header));
+            if canonical || self.has_canonical_child(&header) {
+                self.headers_by_number.insert(header.number, header.hash);
+                let ancestors = self.link_ancestors(&header);
+                canonical_blocks.push((Arc::clone(&header), body));
+                canonical_blocks.extend(ancestors.into_iter().map(|ancestor| {
+                    let body = self.bodies_by_hash.get(&ancestor.hash).map(|b| Arc::clone(&b));
+                    (ancestor, body)
+                }));
             }
-        }
-
-        self.stats_dirty.store(true, Ordering::Relaxed);
-    }
-
-    /// Inserts multiple block bodies in a single batch operation.
-    ///
-    /// More efficient than calling `insert_body` multiple times as locks
-    /// are acquired once per batch rather than per-item.
-    pub async fn insert_bodies_batch(&self, bodies: Vec<BlockBody>) {
-        if bodies.is_empty() {
-            return;
-        }
-
-        trace!(count = bodies.len(), "batch inserting bodies");
-
-        let body_arcs: Vec<Arc<BlockBody>> = bodies.into_iter().map(Arc::new).collect();
-
-        let hot_window_updates: Vec<(u64, Arc<BlockHeader>, Arc<BlockBody>)> = body_arcs
-            .iter()
-            .filter_map(|body_arc| {
-                self.get_header_by_hash(&body_arc.hash)
-                    .map(|header_arc| (header_arc.number, header_arc, Arc::clone(body_arc)))
-            })
-            .collect();
-
-        if !hot_window_updates.is_empty() {
-            let mut hot_window = self.hot_window.write().await;
-            for (number, header, body) in hot_window_updates {
-                if let Some(existing_header) = hot_window.get_header(number) {
-                    hot_window.insert(number, existing_header, body);
-                } else {
-                    hot_window.insert(number, header, body);
+            if let Some((hash, evicted)) = lru.push(header.hash, Arc::clone(&header)) {
+                if hash != header.hash {
+                    self.headers_by_hash.remove(&hash);
+                    self.headers_by_number.remove_if(&evicted.number, |_, h| *h == hash);
                 }
             }
         }
 
-        for body_arc in &body_arcs {
-            self.bodies_by_hash.insert(body_arc.hash, Arc::clone(body_arc));
-        }
-
-        {
-            let mut lru = self.body_lru.write().await;
-            for body_arc in body_arcs {
-                lru.put(body_arc.hash, body_arc);
+        if !canonical_blocks.is_empty() {
+            let mut hot_window = self.hot_window.write().await;
+            for (header, body) in canonical_blocks {
+                hot_window.insert(header.number, header, body);
             }
         }
+        self.stats_dirty.store(true, Ordering::Relaxed);
+    }
 
+    /// Checks whether the cached canonical block of the next height names this block as its parent.
+    fn has_canonical_child(&self, header: &BlockHeader) -> bool {
+        let child_hash = header
+            .number
+            .checked_add(1)
+            .and_then(|number| self.headers_by_number.get(&number).map(|hash| *hash));
+        child_hash
+            .and_then(|hash| self.get_header_by_hash(&hash))
+            .is_some_and(|child| child.parent_hash == header.hash)
+    }
+
+    /// Maps the numbers of the cached ancestors of a canonical block to their hashes.
+    ///
+    /// Stops at the first ancestor that is not cached or already mapped, and returns the others.
+    fn link_ancestors(&self, header: &BlockHeader) -> Vec<Arc<BlockHeader>> {
+        let mut linked = Vec::new();
+        let (mut number, mut hash) = (header.number, header.parent_hash);
+        while let Some(parent) = self.get_header_by_hash(&hash) {
+            let is_mapped = self.headers_by_number.get(&parent.number).is_some_and(|h| *h == hash);
+            if is_mapped || parent.number.checked_add(1) != Some(number) {
+                break;
+            }
+            self.headers_by_number.insert(parent.number, hash);
+            (number, hash) = (parent.number, parent.parent_hash);
+            linked.push(parent);
+        }
+        linked
+    }
+
+    async fn store_body(&self, body: Arc<BlockBody>) {
+        let mut lru = self.body_lru.write().await;
+        self.bodies_by_hash.insert(body.hash, Arc::clone(&body));
+        let hash = body.hash;
+        if let Some((evicted, _)) = lru.push(hash, body) {
+            if evicted != hash {
+                self.bodies_by_hash.remove(&evicted);
+            }
+        }
         self.stats_dirty.store(true, Ordering::Relaxed);
     }
 
@@ -444,7 +422,8 @@ impl BlockCache {
 
         if let Some(number) = header_number {
             if let Ok(hot_window) = self.hot_window.try_read() {
-                if let Some(body) = hot_window.get_body(number) {
+                // The window holds the canonical block of that height, which can be another one
+                if let Some(body) = hot_window.get_body(number).filter(|b| b.hash == *block_hash) {
                     return Some(body);
                 }
             }
@@ -491,18 +470,17 @@ impl BlockCache {
     pub async fn invalidate_block(&self, block_number: u64) {
         info!(block = block_number, "invalidating block");
 
-        if let Some(hash) = self.headers_by_number.remove(&block_number) {
-            self.headers_by_hash.remove(&hash.1);
-            self.bodies_by_hash.remove(&hash.1);
+        let mut header_lru = self.header_lru.write().await;
+        if let Some((_, hash)) = self.headers_by_number.remove(&block_number) {
+            self.headers_by_hash.remove(&hash);
+            header_lru.pop(&hash);
+            drop(header_lru);
 
-            {
-                let mut header_lru = self.header_lru.write().await;
-                header_lru.pop(&hash.1);
-            }
-            {
-                let mut body_lru = self.body_lru.write().await;
-                body_lru.pop(&hash.1);
-            }
+            let mut body_lru = self.body_lru.write().await;
+            self.bodies_by_hash.remove(&hash);
+            body_lru.pop(&hash);
+        } else {
+            drop(header_lru);
         }
 
         {
@@ -549,12 +527,6 @@ impl BlockCache {
         self.stats_dirty.store(true, Ordering::Relaxed);
     }
 
-    /// Updates the canonical chain pointer, typically after a reorg.
-    pub fn update_canonical_chain(&self, block_number: u64, block_hash: [u8; 32]) {
-        trace!(block = block_number, hash = ?block_hash, "updating canonical chain");
-        self.headers_by_number.insert(block_number, block_hash);
-    }
-
     /// Pre-populates the cache with a range of blocks, useful during startup.
     pub async fn warm_recent(
         &self,
@@ -564,8 +536,7 @@ impl BlockCache {
     ) {
         info!(from_block = from_block, to_block = to_block, "warming block cache");
         for (header, body) in blocks {
-            self.insert_header(header).await;
-            self.insert_body(body).await;
+            self.insert_block(header, body, true).await;
         }
     }
 
@@ -608,94 +579,6 @@ impl BlockCache {
     pub fn miss_count(&self) -> u64 {
         self.misses.load(Ordering::Relaxed)
     }
-
-    /// Removes blocks older than the safe head minus retention period.
-    /// Only prunes when LRU cache exceeds capacity to avoid unnecessary work.
-    pub async fn prune_by_safe_head(&self, safe_head: u64, retain_blocks: u64) {
-        self.prune_by_safe_head_with_finality(safe_head, 0, retain_blocks).await;
-    }
-
-    /// Finality-aware block cache pruning.
-    ///
-    /// Implements a three-tier retention strategy based on finality:
-    /// - **Finalized blocks** (`block <= finalized_block`): Never pruned (immutable)
-    /// - **Safe blocks** (`finalized_block < block <= safe_head`): Protected from pruning
-    /// - **Unsafe blocks** (`block > safe_head`): Pruned according to `retain_blocks` policy
-    ///
-    /// This ensures that finalized data remains cached indefinitely while still
-    /// managing memory usage for recent unsafe blocks.
-    ///
-    /// # Arguments
-    /// * `safe_head` - Blocks below this are considered safe from reorgs
-    /// * `finalized_block` - Blocks at or below this are finalized (cryptographically committed)
-    /// * `retain_blocks` - Number of blocks to retain for unsafe/non-finalized data
-    pub async fn prune_by_safe_head_with_finality(
-        &self,
-        safe_head: u64,
-        finalized_block: u64,
-        retain_blocks: u64,
-    ) {
-        // Calculate cutoff: prune only non-finalized blocks beyond retention window
-        // Finalized blocks are never pruned regardless of age
-        let cutoff = if finalized_block > 0 {
-            // Keep all finalized blocks, prune only old unsafe blocks
-            safe_head.saturating_sub(retain_blocks).max(finalized_block)
-        } else {
-            // No finalized data, use standard cutoff
-            safe_head.saturating_sub(retain_blocks)
-        };
-
-        {
-            let mut lru = self.header_lru.write().await;
-            while lru.len() > lru.cap().get() {
-                if let Some((hash, header_arc)) = lru.pop_lru() {
-                    // Never prune finalized blocks
-                    if header_arc.number <= finalized_block {
-                        lru.put(hash, header_arc);
-                        break; // Keep all finalized blocks
-                    }
-                    // Prune non-finalized blocks beyond cutoff
-                    if header_arc.number < cutoff {
-                        self.headers_by_hash.remove(&hash);
-                        self.headers_by_number.remove(&header_arc.number);
-                    } else {
-                        lru.put(hash, header_arc);
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-
-        {
-            let mut lru = self.body_lru.write().await;
-            while lru.len() > lru.cap().get() {
-                if let Some((hash, body_arc)) = lru.pop_lru() {
-                    if let Some(header_arc) = self.get_header_by_hash(&hash) {
-                        // Never prune finalized blocks
-                        if header_arc.number <= finalized_block {
-                            lru.put(hash, body_arc);
-                            break;
-                        }
-                        // Prune non-finalized blocks beyond cutoff
-                        if header_arc.number < cutoff {
-                            self.bodies_by_hash.remove(&hash);
-                        } else {
-                            lru.put(hash, body_arc);
-                            break;
-                        }
-                    } else {
-                        // Orphaned body (no header) - remove it
-                        self.bodies_by_hash.remove(&hash);
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-        self.stats_dirty.store(true, Ordering::Relaxed);
-    }
 }
 
 #[cfg(test)]
@@ -717,6 +600,7 @@ mod tests {
             transactions_root: [0u8; 32],
             state_root: [0u8; 32],
             receipts_root: [0u8; 32],
+            ..Default::default()
         }
     }
 
@@ -761,7 +645,7 @@ mod tests {
         let header = Arc::new(create_test_header(100, 1));
         let body = Arc::new(create_test_body(1, 2));
 
-        hw.insert(100, header.clone(), body.clone());
+        hw.insert(100, header.clone(), Some(body.clone()));
 
         assert!(hw.contains_block(100));
         assert_eq!(hw.get_header(100).unwrap().number, 100);
@@ -777,7 +661,7 @@ mod tests {
         for i in 0..5 {
             let header = Arc::new(create_test_header(i, i as u8));
             let body = Arc::new(create_test_body(i as u8, 1));
-            hw.insert(i, header, body);
+            hw.insert(i, header, Some(body));
         }
 
         // All should be present
@@ -788,7 +672,7 @@ mod tests {
         // Insert block 5 - this should evict block 0
         let header = Arc::new(create_test_header(5, 5));
         let body = Arc::new(create_test_body(5, 1));
-        hw.insert(5, header, body);
+        hw.insert(5, header, Some(body));
 
         // Block 0 should be gone, blocks 1-5 should exist
         assert!(!hw.contains_block(0), "Block 0 should be evicted");
@@ -805,13 +689,13 @@ mod tests {
         for i in 0..5 {
             let header = Arc::new(create_test_header(i, i as u8));
             let body = Arc::new(create_test_body(i as u8, 1));
-            hw.insert(i, header, body);
+            hw.insert(i, header, Some(body));
         }
 
         // Large jump: insert block 1000
         let header = Arc::new(create_test_header(1000, 100));
         let body = Arc::new(create_test_body(100, 1));
-        hw.insert(1000, header, body);
+        hw.insert(1000, header, Some(body));
 
         // Old blocks should all be gone
         for i in 0..5 {
@@ -848,13 +732,13 @@ mod tests {
         for i in 100..105 {
             let header = Arc::new(create_test_header(i, i as u8));
             let body = Arc::new(create_test_body(i as u8, 1));
-            hw.insert(i, header, body);
+            hw.insert(i, header, Some(body));
         }
 
         // Try to insert old block 50 - should be silently ignored
         let header = Arc::new(create_test_header(50, 50));
         let body = Arc::new(create_test_body(50, 1));
-        hw.insert(50, header, body);
+        hw.insert(50, header, Some(body));
 
         // Block 50 should not exist
         assert!(!hw.contains_block(50));
@@ -879,7 +763,7 @@ mod tests {
         let mut hw = HotWindow::new(5);
         let header = Arc::new(create_test_header(100, 1));
         let body = Arc::new(create_test_body(1, 1));
-        hw.insert(100, header.clone(), body);
+        hw.insert(100, header.clone(), Some(body));
 
         // Advancing by 0 should be a no-op - block should still be accessible
         hw.advance_window(0, None);
@@ -911,7 +795,7 @@ mod tests {
         for i in 1001..=1005 {
             let header = Arc::new(create_test_header(i, i as u8));
             let body = Arc::new(create_test_body(i as u8, 1));
-            hw.insert(i, header, body);
+            hw.insert(i, header, Some(body));
         }
 
         // Verify all blocks in window are accessible
@@ -940,6 +824,7 @@ mod tests {
             transactions_root: [4u8; 32],
             state_root: [5u8; 32],
             receipts_root: [6u8; 32],
+            ..Default::default()
         };
 
         let body = BlockBody { hash: [1u8; 32], transactions: vec![[7u8; 32], [8u8; 32]] };
@@ -979,6 +864,7 @@ mod tests {
                 transactions_root: [0u8; 32],
                 state_root: [0u8; 32],
                 receipts_root: [0u8; 32],
+                ..Default::default()
             };
 
             let body = BlockBody { hash: [u8::try_from(i).unwrap_or(0); 32], transactions: vec![] };
@@ -1011,6 +897,7 @@ mod tests {
             transactions_root: [0u8; 32],
             state_root: [0u8; 32],
             receipts_root: [0u8; 32],
+            ..Default::default()
         };
 
         let body = BlockBody { hash: [1u8; 32], transactions: vec![] };
@@ -1025,57 +912,6 @@ mod tests {
 
         let retrieved = cache.get_block_by_number(1000);
         assert!(retrieved.is_none());
-    }
-
-    #[tokio::test]
-    async fn test_batch_insert_headers() {
-        let config = BlockCacheConfig { hot_window_size: 10, ..Default::default() };
-        let cache = BlockCache::new(&config).expect("valid config");
-
-        let headers: Vec<BlockHeader> =
-            (0..5).map(|i| create_test_header(1000 + i, i as u8)).collect();
-
-        cache.insert_headers_batch(headers).await;
-
-        for i in 0..5 {
-            let header = cache.get_header_by_number(1000 + i);
-            assert!(header.is_some(), "Header {i} should exist after batch insert");
-        }
-    }
-
-    #[tokio::test]
-    async fn test_batch_insert_bodies() {
-        let config = BlockCacheConfig { hot_window_size: 10, ..Default::default() };
-        let cache = BlockCache::new(&config).expect("valid config");
-
-        // First insert headers
-        for i in 0..5 {
-            cache.insert_header(create_test_header(1000 + i, i as u8)).await;
-        }
-
-        // Then batch insert bodies
-        let bodies: Vec<BlockBody> = (0..5).map(|i| create_test_body(i as u8, i + 1)).collect();
-
-        cache.insert_bodies_batch(bodies).await;
-
-        for i in 0..5 {
-            let body = cache.get_body_by_hash(&[i as u8; 32]);
-            assert!(body.is_some(), "Body {i} should exist after batch insert");
-            assert_eq!(body.unwrap().transactions.len(), i + 1);
-        }
-    }
-
-    #[tokio::test]
-    async fn test_batch_insert_empty_is_noop() {
-        let config = BlockCacheConfig::default();
-        let cache = BlockCache::new(&config).expect("valid config");
-
-        cache.insert_headers_batch(vec![]).await;
-        cache.insert_bodies_batch(vec![]).await;
-
-        let stats = cache.get_stats().await;
-        assert_eq!(stats.header_cache_size, 0);
-        assert_eq!(stats.body_cache_size, 0);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1199,75 +1035,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_update_canonical_chain() {
-        let config = BlockCacheConfig::default();
-        let cache = BlockCache::new(&config).expect("valid config");
-
-        // Insert block with hash [1; 32]
-        cache.insert_header(create_test_header(1000, 1)).await;
-
-        // Update canonical chain to point to different hash
-        cache.update_canonical_chain(1000, [2u8; 32]);
-
-        // The number->hash mapping should be updated
-        // But since [2; 32] header doesn't exist, lookup by number won't work
-        // This tests the mapping update functionality
-        assert!(cache.get_header_by_hash(&[1u8; 32]).is_some());
-    }
-
-    #[tokio::test]
-    async fn test_prune_respects_finality() {
-        let config = BlockCacheConfig {
-            max_headers: 10,
-            max_bodies: 10,
-            hot_window_size: 5,
-            safety_depth: 12,
-        };
-        let cache = BlockCache::new(&config).expect("valid config");
-
-        // Insert blocks 0-20
-        for i in 0..21 {
-            cache.insert_header(create_test_header(i, i as u8)).await;
-            cache.insert_body(create_test_body(i as u8, 1)).await;
-        }
-
-        // Prune with finalized_block = 5
-        // This should protect blocks 0-5 from being pruned
-        cache.prune_by_safe_head_with_finality(20, 5, 10).await;
-
-        // Finalized blocks should still exist
-        for i in 0..=5 {
-            assert!(
-                cache.get_header_by_hash(&[i as u8; 32]).is_some(),
-                "Finalized block {i} should not be pruned"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn test_prune_without_finality() {
-        let config = BlockCacheConfig {
-            max_headers: 5,
-            max_bodies: 5,
-            hot_window_size: 5,
-            safety_depth: 12,
-        };
-        let cache = BlockCache::new(&config).expect("valid config");
-
-        // Insert more blocks than max capacity
-        for i in 0..10 {
-            cache.insert_header(create_test_header(i, i as u8)).await;
-        }
-
-        // Prune without finality (finalized_block = 0)
-        cache.prune_by_safe_head(9, 5).await;
-
-        // After pruning, cache should respect LRU limits
-        let stats = cache.get_stats().await;
-        assert!(stats.header_cache_size <= 10); // May have some remaining
-    }
-
-    #[tokio::test]
     async fn test_stats_dirty_flag() {
         let config = BlockCacheConfig { hot_window_size: 10, ..Default::default() };
         let cache = BlockCache::new(&config).expect("valid config");
@@ -1357,38 +1124,136 @@ mod tests {
         assert_eq!(cache.hit_count(), 1);
         assert_eq!(cache.miss_count(), 0);
 
-        // Hit: header exists with empty body placeholder in hot window
-        // After the fix, insert_header now populates the hot window immediately
-        let header_only = create_test_header(2000, 2);
-        cache.insert_header(header_only).await;
-        let result = cache.get_block_by_number(2000);
-        assert!(result.is_some());
-        let (_, body) = result.unwrap();
-        assert_eq!(body.transactions.len(), 0, "Should have empty body placeholder");
-        assert_eq!(cache.hit_count(), 2);
-        assert_eq!(cache.miss_count(), 0);
+        // Miss: a header alone is not a complete block
+        cache.insert_header(create_test_header(2000, 2)).await;
+        assert!(cache.get_block_by_number(2000).is_none());
+        assert!(cache.get_block_by_hash(&[2u8; 32]).is_none());
+        assert_eq!(cache.hit_count(), 1);
+        assert_eq!(cache.miss_count(), 2);
 
         // Miss: header doesn't exist at all
-        let result = cache.get_block_by_number(3000);
-        assert!(result.is_none());
-        assert_eq!(cache.hit_count(), 2);
-        assert_eq!(cache.miss_count(), 1);
+        assert!(cache.get_block_by_number(3000).is_none());
+        assert_eq!(cache.hit_count(), 1);
+        assert_eq!(cache.miss_count(), 3);
 
         // Another hit on the original block
-        let result = cache.get_block_by_hash(&[1u8; 32]);
-        assert!(result.is_some());
-        assert_eq!(cache.hit_count(), 3);
-        assert_eq!(cache.miss_count(), 1);
+        assert!(cache.get_block_by_hash(&[1u8; 32]).is_some());
+        assert_eq!(cache.hit_count(), 2);
+        assert_eq!(cache.miss_count(), 3);
+    }
 
-        // Hit: header exists with empty body (by hash)
-        let result = cache.get_block_by_hash(&[2u8; 32]);
-        assert!(result.is_some());
-        assert_eq!(cache.hit_count(), 4);
-        assert_eq!(cache.miss_count(), 1);
+    #[tokio::test]
+    async fn test_side_block_does_not_replace_the_canonical_block() {
+        let cache = BlockCache::new(&BlockCacheConfig::default()).expect("valid config");
+        cache
+            .insert_block(create_test_header(1000, 1), create_test_body(1, 2), true)
+            .await;
+        cache
+            .insert_block(create_test_header(1000, 2), create_test_body(2, 5), false)
+            .await;
 
-        // Verify stats are updated correctly
-        let stats = cache.get_stats().await;
-        assert_eq!(stats.block_cache_hits, 4);
-        assert_eq!(stats.block_cache_misses, 1);
+        let (header, body) = cache.get_block_by_number(1000).expect("canonical block");
+        assert_eq!((header.hash, body.transactions.len()), ([1; 32], 2));
+        let (header, body) = cache.get_block_by_hash(&[2; 32]).expect("side block");
+        assert_eq!((header.hash, body.hash, body.transactions.len()), ([2; 32], [2; 32], 5));
+
+        cache
+            .insert_block(create_test_header(1001, 3), create_test_body(3, 1), false)
+            .await;
+        assert!(cache.get_block_by_number(1001).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_block_above_proves_that_its_parents_are_canonical() {
+        let block = |number: u8| {
+            (create_test_header(u64::from(number), number), create_test_body(number, 1))
+        };
+        let hash_of = |cache: &BlockCache, number| {
+            cache.get_block_by_number(number).map(|(header, _)| header.hash)
+        };
+
+        // The parents were requested by hash before the block above them arrived
+        let cache = BlockCache::new(&BlockCacheConfig::default()).expect("valid config");
+        for number in [100, 99, 97] {
+            let (header, body) = block(number);
+            cache.insert_block(header, body, false).await;
+        }
+        assert_eq!(hash_of(&cache, 100), None);
+        let (header, body) = block(101);
+        cache.insert_block(header, body, true).await;
+        assert_eq!(hash_of(&cache, 100), Some([100; 32]));
+        assert_eq!(hash_of(&cache, 99), Some([99; 32]));
+        assert_eq!(hash_of(&cache, 97), None, "98 is missing in between");
+
+        // Requested by hash afterwards, like an indexer that walks the chain backwards. This
+        // also connects block 97
+        let (header, body) = block(98);
+        cache.insert_block(header, body, false).await;
+        assert_eq!(hash_of(&cache, 98), Some([98; 32]));
+        assert_eq!(hash_of(&cache, 97), Some([97; 32]));
+
+        // Another block of that height is not the parent of the canonical block
+        cache
+            .insert_block(create_test_header(98, 200), create_test_body(200, 1), false)
+            .await;
+        assert_eq!(hash_of(&cache, 98), Some([98; 32]));
+    }
+
+    #[tokio::test]
+    async fn test_block_above_replaces_a_parent_of_an_abandoned_fork() {
+        let cache = BlockCache::new(&BlockCacheConfig::default()).expect("valid config");
+        cache
+            .insert_block(create_test_header(100, 200), create_test_body(200, 1), true)
+            .await;
+        cache
+            .insert_block(create_test_header(100, 100), create_test_body(100, 2), false)
+            .await;
+
+        cache
+            .insert_block(create_test_header(101, 101), create_test_body(101, 1), true)
+            .await;
+
+        let (header, body) = cache.get_block_by_number(100).expect("canonical block");
+        assert_eq!((header.hash, body.transactions.len()), ([100; 32], 2));
+    }
+
+    #[tokio::test]
+    async fn test_header_without_body_is_not_a_block() {
+        let cache = BlockCache::new(&BlockCacheConfig::default()).expect("valid config");
+        cache.insert_header(create_test_header(1000, 1)).await;
+        assert!(cache.get_block_by_number(1000).is_none());
+
+        cache.insert_body(create_test_body(1, 3)).await;
+        let (_, body) = cache.get_block_by_number(1000).expect("complete block");
+        assert_eq!(body.transactions.len(), 3);
+
+        // Neither a repeated header nor a replaced block mixes up the bodies
+        cache.insert_header(create_test_header(1000, 1)).await;
+        assert!(cache.get_block_by_number(1000).is_some());
+        cache.insert_header(create_test_header(1000, 2)).await;
+        assert!(cache.get_block_by_number(1000).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_capacity_limits_every_map() {
+        let config = BlockCacheConfig {
+            max_headers: 5,
+            max_bodies: 5,
+            hot_window_size: 2,
+            safety_depth: 12,
+        };
+        let cache = BlockCache::new(&config).expect("valid config");
+        for i in 0..20u8 {
+            let number = u64::from(i);
+            cache
+                .insert_block(create_test_header(number, i), create_test_body(i, 1), true)
+                .await;
+        }
+
+        assert_eq!(cache.headers_by_hash.len(), 5);
+        assert_eq!(cache.headers_by_number.len(), 5);
+        assert_eq!(cache.bodies_by_hash.len(), 5);
+        assert!(cache.get_block_by_number(14).is_none());
+        assert!((15..20).all(|number| cache.get_block_by_number(number).is_some()));
     }
 }

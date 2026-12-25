@@ -474,7 +474,7 @@ Handles `eth_getTransactionReceipt` requests with receipt and log caching.
 
 **Logic Flow**:
 1. **Hash Extraction and Validation** (`transactions.rs:105-116`): Same as transaction handler
-2. **Cache Lookup** (`transactions.rs:118-131`): Calls `get_receipt_with_logs()` which returns both receipt and associated logs. Converts to JSON with logs embedded.
+2. **Cache Lookup** (`transactions.rs:118-131`): Calls `get_receipt()`. The receipt includes its logs.
 3. **Upstream Fetch** (`transactions.rs:133-142`): Forwards on miss, caches both receipt and logs
 
 **Caveat**: Receipt cache requires both the receipt record AND its logs. Partial data is not cached.
@@ -513,7 +513,7 @@ Caches transaction data from upstream response.
 **Logic**:
 1. Converts JSON to `TransactionRecord`
 2. Inserts into transaction cache
-3. Silently skips if conversion fails
+3. Skips missing and pending transactions, and those that cannot be converted
 
 ---
 
@@ -557,7 +557,8 @@ Standard upstream forwarding with cache status.
 - `cache_manager.get_block_by_number(u64)` → `Option<(BlockHeader, BlockBody)>`
 - `cache_manager.get_block_by_hash(&[u8; 32])` → `Option<(BlockHeader, BlockBody)>`
 - `cache_manager.get_transaction(&[u8; 32])` → `Option<TransactionRecord>`
-- `cache_manager.get_receipt_with_logs(&[u8; 32])` → `Option<(ReceiptRecord, Vec<LogRecord>)>`
+- `cache_manager.get_receipt(&[u8; 32])` → `Option<Arc<ReceiptRecord>>`, including its logs
+- `cache_manager.transaction_cache.get_transactions_of(&BlockBody)` → `Option<Vec<Arc<TransactionRecord>>>`, only if all are cached
 
 **Range-Based Lookup** (logs only):
 - `cache_manager.get_logs_with_ids(&LogFilter, current_tip)` → `(Vec<(LogId, LogRecord)>, Vec<(u64, u64)>)`
@@ -565,8 +566,7 @@ Standard upstream forwarding with cache status.
 ### Cache Insertion Patterns
 
 **Individual Inserts**:
-- `cache_manager.insert_header(BlockHeader)` - Blocks handler (`blocks.rs:162`)
-- `cache_manager.insert_body(BlockBody)` - Blocks handler (`blocks.rs:163`)
+- `cache_manager.insert_block(header, body, transactions, canonical)` - Blocks handler
 - `cache_manager.transaction_cache.insert_transaction(TransactionRecord)` - Transactions handler (`transactions.rs:163`)
 - `cache_manager.insert_receipt(ReceiptRecord)` - Transactions handler (`transactions.rs:205`)
 

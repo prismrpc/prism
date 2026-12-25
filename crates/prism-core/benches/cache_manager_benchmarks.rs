@@ -67,6 +67,7 @@ fn generate_block_header(block_number: u64) -> BlockHeader {
         transactions_root: [1u8; 32],
         state_root: [2u8; 32],
         receipts_root: [3u8; 32],
+        ..Default::default()
     }
 }
 
@@ -152,12 +153,13 @@ fn generate_receipt(block_number: u64, tx_index: u32) -> ReceiptRecord {
         cumulative_gas_used: 21000 * (u64::from(tx_index) + 1),
         gas_used: 21000,
         contract_address: None,
-        logs: vec![LogId::new(block_number, tx_index)],
+        logs: vec![(LogId::new(block_number, tx_index), Arc::default())],
         status: 1,
         logs_bloom: vec![0u8; 256],
         effective_gas_price: Some(20_000_000_000),
         tx_type: Some(2),
         blob_gas_price: None,
+        ..Default::default()
     }
 }
 

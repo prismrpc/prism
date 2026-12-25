@@ -5,10 +5,10 @@ use tokio::{sync::RwLock, time::Instant};
 use crate::{
     cache::{
         converter::{
-            json_block_to_block_body, json_block_to_block_header, json_log_to_log_record,
-            json_receipt_to_receipt_record, json_transaction_to_transaction_record,
+            json_block_to_records, json_log_to_log_record, json_receipt_to_receipt_record,
         },
         reorg_manager::ReorgManager,
+        types::{LogId, LogRecord},
         CacheManager, FetchGuard,
     },
     types::UpstreamConfig,
@@ -670,46 +670,6 @@ impl WebSocketHandler {
             return Err("no result in block response".to_string());
         };
 
-        // Log transaction field structure to debug caching issues
-        if let Some(tx_field) = block_data.get("transactions") {
-            let tx_type = if tx_field.is_array() {
-                if let Some(arr) = tx_field.as_array() {
-                    if arr.is_empty() {
-                        "empty_array".to_string()
-                    } else if let Some(first) = arr.first() {
-                        if first.is_string() {
-                            format!("array_of_hashes (count: {})", arr.len())
-                        } else if first.is_object() {
-                            format!("array_of_objects (count: {})", arr.len())
-                        } else {
-                            format!("array_of_unknown (count: {})", arr.len())
-                        }
-                    } else {
-                        "empty_array".to_string()
-                    }
-                } else {
-                    "unexpected_type: not_array".to_string()
-                }
-            } else if tx_field.is_null() {
-                "null".to_string()
-            } else {
-                format!("unexpected_type: {tx_field:?}")
-            };
-
-            tracing::info!(
-                block_number = block_number,
-                upstream = upstream_name,
-                transactions_type = tx_type,
-                "received block response with transactions field"
-            );
-        } else {
-            tracing::warn!(
-                block_number = block_number,
-                upstream = upstream_name,
-                "block response has no transactions field at all"
-            );
-        }
-
         Self::cache_block_data(block_number, upstream_name, cache_manager, block_data).await;
 
         Self::fetch_and_cache_receipts_for_block(
@@ -792,105 +752,35 @@ impl WebSocketHandler {
         Some(json)
     }
 
-    /// Caches block header, body, and transactions from block data.
+    /// Caches a block with its transactions.
     async fn cache_block_data(
         block_number: u64,
         upstream_name: &str,
         cache_manager: &Arc<CacheManager>,
         block_data: &serde_json::Value,
     ) {
-        if let Some(header) = json_block_to_block_header(block_data) {
-            cache_manager.insert_header(header).await;
-            tracing::debug!(block_number = block_number, upstream = upstream_name, "cached header");
-        }
+        let Some((header, body, transactions)) = json_block_to_records(block_data) else {
+            tracing::warn!(block_number, upstream = upstream_name, "failed to convert block");
+            return;
+        };
+        let (total_count, cached_count) = (body.transactions.len(), transactions.len());
+        cache_manager.insert_block(header, body, transactions, true).await;
 
-        if let Some(body) = json_block_to_block_body(block_data) {
-            cache_manager.insert_body(body).await;
-            tracing::debug!(block_number = block_number, upstream = upstream_name, "cached body");
-        }
-
-        // Check if transactions field exists
-        match block_data.get("transactions") {
-            None => {
-                tracing::warn!(
-                    block_number = block_number,
-                    upstream = upstream_name,
-                    "block data has no 'transactions' field"
-                );
-            }
-            Some(tx_value) => {
-                // Check if it's an array
-                match tx_value.as_array() {
-                    None => {
-                        tracing::warn!(
-                            block_number = block_number,
-                            upstream = upstream_name,
-                            tx_value_type = ?tx_value,
-                            "transactions field is not an array (possibly null or transaction hashes)"
-                        );
-                    }
-                    Some(transactions) => {
-                        if transactions.is_empty() {
-                            tracing::debug!(
-                                block_number = block_number,
-                                upstream = upstream_name,
-                                "block has no transactions (empty block)"
-                            );
-                        } else {
-                            let mut cached_count = 0;
-                            let mut failed_count = 0;
-
-                            // Check first transaction to see if we got hashes or objects
-                            if let Some(first_tx) = transactions.first() {
-                                if first_tx.is_string() {
-                                    tracing::error!(
-                                        block_number = block_number,
-                                        upstream = upstream_name,
-                                        transaction_count = transactions.len(),
-                                        first_tx = ?first_tx,
-                                        "BUG: eth_getBlockByNumber returned transaction HASHES instead of full objects! \
-                                         This means fullTransactions=true parameter is not working correctly."
-                                    );
-                                    return;
-                                }
-                            }
-
-                            for tx_json in transactions {
-                                if let Some(tx) = json_transaction_to_transaction_record(tx_json) {
-                                    cache_manager.transaction_cache.insert_transaction(tx).await;
-                                    cached_count += 1;
-                                } else {
-                                    failed_count += 1;
-                                    tracing::debug!(
-                                        block_number = block_number,
-                                        upstream = upstream_name,
-                                        tx_json = ?tx_json,
-                                        "failed to convert transaction to record"
-                                    );
-                                }
-                            }
-
-                            if failed_count > 0 {
-                                tracing::warn!(
-                                    block_number = block_number,
-                                    upstream = upstream_name,
-                                    total_count = transactions.len(),
-                                    cached_count = cached_count,
-                                    failed_count = failed_count,
-                                    "some transactions failed to convert (check for EIP-1559+ support or missing fields)"
-                                );
-                            } else if cached_count > 0 {
-                                tracing::debug!(
-                                    block_number = block_number,
-                                    upstream = upstream_name,
-                                    transaction_count = cached_count,
-                                    "cached transactions"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
+        if cached_count < total_count {
+            tracing::warn!(
+                block_number,
+                upstream = upstream_name,
+                total_count,
+                cached_count,
+                "not every transaction of the block could be cached"
+            );
+        } else {
+            tracing::debug!(
+                block_number,
+                upstream = upstream_name,
+                transaction_count = total_count,
+                "cached block with its transactions"
+            );
         }
     }
 
@@ -937,18 +827,19 @@ impl WebSocketHandler {
         };
 
         if let Some(receipts_array) = receipts_response.get("result").and_then(|r| r.as_array()) {
-            let mut log_records: Vec<(crate::cache::types::LogId, crate::cache::types::LogRecord)> =
-                Vec::new();
+            let mut log_records: Vec<(LogId, Arc<LogRecord>)> = Vec::new();
             let mut receipts_vec: Vec<crate::cache::types::ReceiptRecord> =
                 Vec::with_capacity(receipts_array.len());
 
             let t_conv_start = Instant::now();
             for receipt_json in receipts_array {
-                if let Some(logs) = receipt_json.get("logs").and_then(|v| v.as_array()) {
-                    log_records.extend(logs.iter().filter_map(json_log_to_log_record));
-                }
                 if let Some(receipt) = json_receipt_to_receipt_record(receipt_json) {
+                    log_records.extend(receipt.logs.iter().cloned());
                     receipts_vec.push(receipt);
+                } else if let Some(logs) = receipt_json.get("logs").and_then(|v| v.as_array()) {
+                    // The logs can be fine even if the receipt is not
+                    let logs = logs.iter().filter_map(json_log_to_log_record);
+                    log_records.extend(logs.map(|(id, record)| (id, Arc::new(record))));
                 }
             }
             let has_all_logs = Self::is_complete_log_set(receipts_array, log_records.len());
@@ -1112,6 +1003,42 @@ mod tests {
             cache_receipts(serde_json::json!([{"logs": [receipt_log(0), unreadable]}])).await;
         let (_, missing) = cache.log_cache.query_logs(&filter, 1000).await;
         assert_eq!(missing, vec![(100, 100)], "a missing log must not be hidden");
+    }
+
+    #[tokio::test]
+    async fn test_new_block_is_cached_with_its_transactions() {
+        let (hash, address) = (format!("0x{}", "11".repeat(32)), format!("0x{}", "22".repeat(20)));
+        let block = serde_json::json!({
+            "number": "0x64", "hash": hash, "parentHash": hash, "timestamp": "0x1",
+            "gasLimit": "0x1", "gasUsed": "0x1", "miner": address, "extraData": "0x",
+            "logsBloom": "0x00", "transactionsRoot": hash, "stateRoot": hash,
+            "receiptsRoot": hash, "baseFeePerGas": "0x7",
+            "transactions": [{
+                "hash": hash, "blockHash": hash, "blockNumber": "0x64",
+                "transactionIndex": "0x0", "from": address, "to": null, "value": "0x0",
+                "gas": "0x1", "nonce": "0x0", "input": "0x", "v": "0x0", "r": "0x1", "s": "0x1",
+                "chainId": "0x1"
+            }]
+        });
+        let cache_manager = Arc::new(
+            CacheManager::new(
+                &crate::cache::CacheManagerConfig::default(),
+                Arc::new(crate::chain::ChainState::new()),
+            )
+            .expect("valid config"),
+        );
+
+        WebSocketHandler::cache_block_data(100, "test", &cache_manager, &block).await;
+
+        let (header, body) = cache_manager.get_block_by_number(100).expect("cached block");
+        let transactions = cache_manager
+            .transaction_cache
+            .get_transactions_of(&body)
+            .expect("transactions");
+        assert_eq!(
+            crate::cache::converter::block_with_transactions_to_json(&header, &transactions),
+            block
+        );
     }
 
     #[test]

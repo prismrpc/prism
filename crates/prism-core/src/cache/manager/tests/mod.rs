@@ -46,6 +46,7 @@ pub(crate) fn create_test_header(block_num: u64) -> BlockHeader {
         transactions_root: [0; 32],
         state_root: [0; 32],
         receipts_root: [0; 32],
+        ..Default::default()
     }
 }
 
@@ -64,6 +65,7 @@ pub(crate) fn create_test_log_record(_block_num: u64, block_hash: [u8; 32]) -> L
         block_hash,
         transaction_index: 0,
         removed: false,
+        ..Default::default()
     }
 }
 

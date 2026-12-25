@@ -4,11 +4,10 @@ use tracing::debug;
 use crate::{
     cache::{
         converter::{
-            json_log_to_log_record, json_receipt_to_receipt_record,
-            json_transaction_to_transaction_record, receipt_record_to_json,
-            transaction_record_to_json,
+            json_receipt_to_receipt_record, json_transaction_to_transaction_record,
+            receipt_record_to_json, transaction_record_to_json,
         },
-        types::{LogId, LogRecord},
+        validation::validate_receipt_response,
     },
     proxy::engine::SharedContext,
     types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
@@ -110,12 +109,11 @@ impl TransactionsHandler {
 
         let tx_hash_array = parse_hash(tx_hash)?;
 
-        if let Some((receipt, logs)) = self.ctx.cache_manager.get_receipt_with_logs(&tx_hash_array)
-        {
+        if let Some(receipt) = self.ctx.cache_manager.get_receipt(&tx_hash_array) {
             debug!(tx_hash = tx_hash, "receipt cache hit");
             self.ctx.metrics_collector.record_cache_hit("eth_getTransactionReceipt");
 
-            let receipt_json = receipt_record_to_json(&receipt, &logs);
+            let receipt_json = receipt_record_to_json(&receipt);
 
             return Ok(JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION_COW,
@@ -139,58 +137,41 @@ impl TransactionsHandler {
         Ok(response)
     }
 
-    /// Caches transaction data from an upstream response.
+    /// Caches a transaction, unless there is none or it is still pending.
     async fn cache_transaction_from_response(&self, tx_json: &serde_json::Value) {
+        if tx_json.is_null() {
+            return;
+        }
         if let Some(transaction) = json_transaction_to_transaction_record(tx_json) {
             self.ctx.cache_manager.transaction_cache.insert_transaction(transaction).await;
         }
     }
 
-    /// Caches receipt and associated logs from an upstream response with validation.
-    /// Extracts logs from the receipt, converts and caches them, then caches the receipt itself.
+    /// Caches a receipt and adds its logs to the log cache.
     async fn cache_receipt_from_response(
         &self,
         receipt_json: &serde_json::Value,
         tx_hash: &[u8; 32],
     ) {
-        use crate::cache::validation::validate_receipt_response;
-
+        if receipt_json.is_null() {
+            return;
+        }
         if !validate_receipt_response(receipt_json, tx_hash) {
             tracing::warn!(tx_hash = ?tx_hash, "receipt validation failed, skipping cache");
             return;
         }
-        if let Some(logs_array) = receipt_json.get("logs").and_then(|v| v.as_array()) {
-            let t_conv = std::time::Instant::now();
-            let log_records: Vec<(LogId, LogRecord)> =
-                logs_array.iter().filter_map(json_log_to_log_record).collect();
-            let conv_ms = t_conv.elapsed().as_millis();
+        let Some(receipt) = json_receipt_to_receipt_record(receipt_json) else {
+            debug!(tx_hash = ?tx_hash, "failed to convert receipt, not caching it");
+            return;
+        };
 
-            if log_records.is_empty() {
-                debug!(conversion_time_ms = conv_ms, "receipt logs processing: no logs");
-            } else {
-                let t_insert = std::time::Instant::now();
-                self.ctx.cache_manager.insert_logs_bulk_no_stats(log_records).await;
-                let insert_ms = t_insert.elapsed().as_millis();
-
-                let mut stats_ms: u128 = 0;
-                if self.ctx.cache_manager.should_update_stats().await {
-                    let t_stats = std::time::Instant::now();
-                    self.ctx.cache_manager.update_stats_on_demand().await;
-                    stats_ms = t_stats.elapsed().as_millis();
-                }
-
-                debug!(
-                    logs_count = receipt_json["logs"].as_array().map_or(0, Vec::len),
-                    conversion_time_ms = conv_ms,
-                    insert_time_ms = insert_ms,
-                    stats_time_ms = stats_ms,
-                    "receipt logs processing complete"
-                );
+        if !receipt.logs.is_empty() {
+            self.ctx.cache_manager.insert_logs_bulk_no_stats(receipt.logs.clone()).await;
+            if self.ctx.cache_manager.should_update_stats().await {
+                self.ctx.cache_manager.update_stats_on_demand().await;
             }
         }
-        if let Some(receipt_record) = json_receipt_to_receipt_record(receipt_json) {
-            self.ctx.cache_manager.insert_receipt(receipt_record).await;
-        }
+        self.ctx.cache_manager.insert_receipt(receipt).await;
     }
 }
 

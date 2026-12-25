@@ -60,7 +60,9 @@
 //! See [`LogRecord::matches_filter`] for matching logic details.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::{
+    collections::BTreeMap,
     fmt::Write,
     hash::{Hash, Hasher},
     sync::Arc,
@@ -225,8 +227,48 @@ impl LogId {
     }
 }
 
+/// Fields of a provider's JSON object that have no typed counterpart in a cached record.
+///
+/// Networks and client versions add fields of their own (`withdrawals`, `accessList`, `l1Fee`, …).
+/// They are kept as the provider sent them, so that an answer from the cache has everything the
+/// original answer had. Stored as JSON text, which takes far less memory than parsed values.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraFields(Option<Box<str>>);
+
+impl ExtraFields {
+    /// Collects the fields of `object` for which `keep` returns `true`.
+    #[must_use]
+    pub fn collect(
+        object: &Map<String, Value>,
+        mut keep: impl FnMut(&str, &Value) -> bool,
+    ) -> Self {
+        let fields: BTreeMap<&str, &Value> = object
+            .iter()
+            .map(|(key, value)| (key.as_str(), value))
+            .filter(|(key, value)| keep(key, value))
+            .collect();
+        if fields.is_empty() {
+            return Self(None);
+        }
+        Self(serde_json::to_string(&fields).ok().map(String::into_boxed_str))
+    }
+
+    /// Adds the fields to `object`. They replace fields of the same name.
+    pub fn write_to(&self, object: &mut Map<String, Value>) {
+        let fields = self.0.as_deref().map(serde_json::from_str::<Map<String, Value>>);
+        if let Some(Ok(fields)) = fields {
+            object.extend(fields);
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
 /// Compact log record stored once per log
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LogRecord {
     pub address: [u8; 20],
     pub topics: [Option<[u8; 32]>; 4],
@@ -235,6 +277,8 @@ pub struct LogRecord {
     pub block_hash: [u8; 32],
     pub transaction_index: u32,
     pub removed: bool,
+    pub block_timestamp: Option<u64>,
+    pub extra: ExtraFields,
 }
 
 impl LogRecord {
@@ -248,7 +292,17 @@ impl LogRecord {
         transaction_index: u32,
         removed: bool,
     ) -> Self {
-        Self { address, topics, data, transaction_hash, block_hash, transaction_index, removed }
+        Self {
+            address,
+            topics,
+            data,
+            transaction_hash,
+            block_hash,
+            transaction_index,
+            removed,
+            block_timestamp: None,
+            extra: ExtraFields::default(),
+        }
     }
 
     #[must_use]
@@ -438,7 +492,7 @@ impl Default for LogFilter {
 }
 
 /// Block header information
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BlockHeader {
     pub hash: [u8; 32],
     pub number: u64,
@@ -453,6 +507,7 @@ pub struct BlockHeader {
     pub transactions_root: [u8; 32],
     pub state_root: [u8; 32],
     pub receipts_root: [u8; 32],
+    pub extra: ExtraFields,
 }
 
 /// Block body (transactions only)
@@ -463,7 +518,7 @@ pub struct BlockBody {
 }
 
 /// Transaction record supporting all Ethereum transaction types
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TransactionRecord {
     pub hash: [u8; 32],
     pub block_hash: Option<[u8; 32]>,
@@ -490,10 +545,11 @@ pub struct TransactionRecord {
     pub v: u64,
     pub r: [u8; 32],
     pub s: [u8; 32],
+    pub extra: ExtraFields,
 }
 
-/// Transaction receipt with log references
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Transaction receipt with its logs
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReceiptRecord {
     pub transaction_hash: [u8; 32],
     pub block_hash: [u8; 32],
@@ -504,7 +560,9 @@ pub struct ReceiptRecord {
     pub cumulative_gas_used: u64,
     pub gas_used: u64,
     pub contract_address: Option<[u8; 20]>,
-    pub logs: Vec<LogId>,
+    /// The logs are shared with the log cache, but do not depend on it: that cache may drop a log
+    /// while the receipt is still cached.
+    pub logs: Vec<(LogId, Arc<LogRecord>)>,
     pub status: u64,
     pub logs_bloom: Vec<u8>,
     /// EIP-1559: Effective gas price paid
@@ -513,6 +571,7 @@ pub struct ReceiptRecord {
     pub tx_type: Option<u8>,
     /// EIP-4844: Blob gas price (for blob transactions)
     pub blob_gas_price: Option<u64>,
+    pub extra: ExtraFields,
 }
 
 /// Cache statistics for monitoring
@@ -577,6 +636,7 @@ mod tests {
             block_hash: [0u8; 32],
             transaction_index: 0,
             removed: false,
+            ..Default::default()
         }
     }
 

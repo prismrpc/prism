@@ -2,7 +2,7 @@
 
 ## Overview
 
-The `TransactionCache` provides high-performance caching for Ethereum transactions and receipts using hash-based lookups with LRU (Least Recently Used) eviction. It stores complete transaction and receipt data by transaction hash, maintains block-level indexes for efficient block queries, and handles pending transactions that transition to confirmed state.
+The `TransactionCache` provides high-performance caching for Ethereum transactions and receipts using hash-based lookups with LRU (Least Recently Used) eviction. It stores complete transaction and receipt data by transaction hash, and maintains block-level indexes for efficient block queries. Pending transactions are not cached.
 
 The cache enables fast responses to RPC methods like:
 - `eth_getTransactionByHash`
@@ -63,7 +63,9 @@ pub struct TransactionCache {
     max_receipts: usize,
 
     // Block number → transaction hashes for efficient block-level queries
-    block_transactions: DashMap<u64, Vec<[u8; 32]>, RandomState>,
+    block_transactions: BlockIndex,
+    // Block number → transaction hashes of the cached receipts
+    block_receipts: BlockIndex,
 
     // Statistics tracking
     stats: Arc<RwLock<CacheStats>>,
@@ -103,13 +105,15 @@ pub struct TransactionRecord {
     pub data: Vec<u8>,
 
     // Signature
-    pub v: u8,
+    pub v: u64,
     pub r: [u8; 32],
     pub s: [u8; 32],
+
+    pub extra: ExtraFields,
 }
 ```
 
-**Pending Transaction Handling**: When a transaction is first seen in the mempool, the block location fields (`block_hash`, `block_number`, `transaction_index`) are `None`. These are populated when the transaction is confirmed in a block using `update_transaction_location()`.
+**Other fields**: `extra` keeps `chainId`, `accessList`, `yParity`, `authorizationList` and every other field as the provider sent it, so that a cached transaction equals the original answer.
 
 **Lines**: 302-319 in `crates/prism-core/src/cache/types.rs`
 
@@ -133,8 +137,8 @@ pub struct ReceiptRecord {
     pub status: u64,
     pub logs_bloom: Vec<u8>,
 
-    // Log references (stored separately in LogCache)
-    pub logs: Vec<LogId>,
+    // Logs, shared with the LogCache
+    pub logs: Vec<(LogId, Arc<LogRecord>)>,
 
     // EIP-1559: Dynamic fee transactions
     pub effective_gas_price: Option<u64>,
@@ -144,6 +148,8 @@ pub struct ReceiptRecord {
 
     // EIP-4844: Blob transactions
     pub blob_gas_price: Option<u64>,
+
+    pub extra: ExtraFields,
 }
 ```
 
@@ -153,7 +159,9 @@ pub struct ReceiptRecord {
 - `0x2`: EIP-1559 dynamic fee transaction
 - `0x3`: EIP-4844 blob transaction
 
-**Log Storage**: The `logs` field contains `LogId` references. Actual log data is stored in the `LogCache` for deduplication and efficient filtering. Use `get_receipt_with_logs()` to retrieve receipts with resolved log data.
+**Log Storage**: The receipt holds its logs. The records are shared with the `LogCache`, so they take memory only once, but a receipt stays complete when the log cache drops a log.
+
+**Other fields**: `extra` keeps everything else, for example the `l1Fee` of rollups.
 
 **Lines**: 321-342 in `crates/prism-core/src/cache/types.rs`
 
@@ -189,7 +197,8 @@ Inserts a transaction into the cache. Updates both the hash lookup table and LRU
 
 **Behavior**:
 - Stores transaction as `Arc<TransactionRecord>` in `transactions_by_hash` for fast hash lookups
-- If confirmed (has `block_number`), adds to `block_transactions` index
+- Ignores pending transactions (without `block_hash` or `block_number`), because their answer changes once they are in a block
+- Adds the hash to the `block_transactions` index, and removes it from the index of its old block after a reorg
 - Automatically prunes oldest transactions if capacity exceeded
 - Updates cache statistics
 
@@ -225,7 +234,7 @@ let receipt = ReceiptRecord {
     transaction_hash: tx_hash,
     block_hash,
     block_number: 12345,
-    logs: vec![LogId::new(12345, 0)],
+    logs: vec![(LogId::new(12345, 0), log)],
     // ... other fields
 };
 cache.insert_receipt(receipt).await;
@@ -285,35 +294,15 @@ Retrieves a transaction receipt by transaction hash. Returns `None` if not cache
 
 **Complexity**: O(1) average case
 
-**Note**: The `logs` field contains `LogId` references. To get actual log data, use `get_receipt_with_logs()`.
-
 **Lines**: 115-123 in `crates/prism-core/src/cache/transaction_cache.rs`
 
-#### Get Receipt with Resolved Logs
+#### Get the Transactions of a Block Body
 
 ```rust
-pub fn get_receipt_with_logs(
-    &self,
-    tx_hash: &[u8; 32],
-    log_cache: &LogCache,
-) -> Option<(ReceiptRecord, Vec<LogRecord>)>
+pub fn get_transactions_of(&self, body: &BlockBody) -> Option<Vec<Arc<TransactionRecord>>>
 ```
 
-Retrieves a receipt and resolves all its log references from the log cache. This is the preferred method when you need complete receipt data including logs.
-
-**Returns**: Tuple of `(ReceiptRecord, Vec<LogRecord>)` or `None` if receipt not cached.
-
-**Usage Example**:
-```rust
-if let Some((receipt, logs)) = cache.get_receipt_with_logs(&tx_hash, &log_cache) {
-    println!("Receipt has {} logs", logs.len());
-    for log in logs {
-        println!("  Log from address: {:?}", log.address);
-    }
-}
-```
-
-**Lines**: 125-137 in `crates/prism-core/src/cache/transaction_cache.rs`
+Returns the full transactions of a block in their order. Returns `None` unless every one of them is cached with the hash of this block. Used for `eth_getBlockByNumber` and `eth_getBlockByHash` with full transactions.
 
 #### Get Block Transactions
 
@@ -350,44 +339,6 @@ println!("Block 12345 has {} cached receipts", block_receipts.len());
 ```
 
 **Lines**: 225-241 in `crates/prism-core/src/cache/transaction_cache.rs`
-
-### Update Methods
-
-#### Update Transaction Location
-
-```rust
-pub async fn update_transaction_location(
-    &self,
-    tx_hash: [u8; 32],
-    block_hash: Option<[u8; 32]>,
-    block_number: Option<u64>,
-    transaction_index: Option<u32>,
-)
-```
-
-Updates the block location of a transaction. This is used when a pending transaction gets confirmed in a block, or during reorganizations.
-
-**Use Cases**:
-1. **Pending → Confirmed**: Update a mempool transaction with its block location
-2. **Reorg**: Update transaction to new block location after chain reorganization
-
-**Behavior**:
-- Updates transaction in `transactions_by_hash`
-- Updates `transactions_by_hash` with new data
-- Does not automatically update `block_transactions` index (handled by caller)
-
-**Usage Example**:
-```rust
-// Transaction confirmed in block
-cache.update_transaction_location(
-    tx_hash,
-    Some(block_hash),
-    Some(12345),
-    Some(0),  // First transaction in block
-).await;
-```
-
-**Lines**: 139-155 in `crates/prism-core/src/cache/transaction_cache.rs`
 
 ### Invalidation Methods
 
@@ -467,33 +418,6 @@ cache.warm_range(
 
 **Lines**: 243-260 in `crates/prism-core/src/cache/transaction_cache.rs`
 
-#### Prune to Capacity
-
-```rust
-pub async fn prune_to_caps(&self)
-```
-
-Evicts least-recently-used transactions and receipts until cache sizes are within configured limits. This is called automatically when the cache grows beyond capacity.
-
-**Algorithm**:
-1. Calculates number of transactions to evict
-2. Collects and sorts block numbers (oldest first)
-3. Evicts transactions from oldest blocks until capacity respected
-4. Updates block index to remove evicted transactions
-4. Updates `block_transactions` index to remove evicted hashes
-5. Repeats process for receipts
-6. Updates statistics
-
-**Complexity**: O(E) where E is the number of items to evict.
-
-**Usage Example**:
-```rust
-// Manually trigger pruning
-cache.prune_to_caps().await;
-```
-
-**Lines**: 274-302 in `crates/prism-core/src/cache/transaction_cache.rs`
-
 #### Get Statistics
 
 ```rust
@@ -530,19 +454,9 @@ The transaction cache uses a sophisticated dual-storage pattern combining lock-f
 
 1. **Insertion**:
    ```rust
-   // Store as Arc for efficient cloning
-   let tx_arc = Arc::new(transaction);
-   self.transactions_by_hash.insert(tx_arc.hash, Arc::clone(&tx_arc));
-   
-   // Add to block index if confirmed
-   if let Some(block_number) = tx_arc.block_number {
-       self.block_transactions.entry(block_number).or_default().push(tx_arc.hash);
-   }
-   
-   // Prune if over capacity (evicts from oldest blocks first)
-   if self.transactions_by_hash.len() > self.max_transactions {
-       self.prune_transactions();
-   }
+   let old = self.transactions_by_hash.insert(hash, Arc::new(transaction));
+   // Add to the index of its block, and remove it from the index of its old one
+   index_entry(&self.block_transactions, hash, block_number, old_block);
    ```
 
 2. **Retrieval** (Lock-Free):
@@ -553,12 +467,7 @@ The transaction cache uses a sophisticated dual-storage pattern combining lock-f
 
 3. **Eviction** (Block-Based):
    ```rust
-   // Prunes from oldest blocks first (optimal for blockchain data)
-   fn prune_transactions(&self) {
-       let to_evict = self.transactions_by_hash.len().saturating_sub(self.max_transactions);
-       // Collect and sort block numbers (oldest first)
-       // Evict transactions from oldest blocks until capacity respected
-   }
+   Self::prune_oldest(&self.transactions_by_hash, &self.block_transactions, self.max_transactions);
    ```
 
 **Performance Characteristics**:
@@ -581,12 +490,7 @@ block_transactions: DashMap<u64, Vec<[u8; 32]>>
 
 1. **On Transaction Insert**:
    ```rust
-   if let Some(block_number) = transaction.block_number {
-       self.block_transactions
-           .entry(block_number)
-           .or_default()
-           .push(transaction.hash);
-   }
+   index_entry(&self.block_transactions, hash, block_number, old_block);
    ```
 
 2. **On Block Query**:
@@ -619,115 +523,11 @@ block_transactions: DashMap<u64, Vec<[u8; 32]>>
 
 ### Pending Transaction Handling
 
-The cache handles the lifecycle of transactions from mempool to confirmation:
-
-**Lifecycle States**:
-
-1. **Pending (Mempool)**:
-   ```rust
-   TransactionRecord {
-       hash: tx_hash,
-       block_hash: None,      // Not in a block yet
-       block_number: None,
-       transaction_index: None,
-       // ... transaction data
-   }
-   ```
-   - Inserted via `insert_transaction()`
-   - Not added to `block_transactions` index
-   - Queryable by hash via `get_transaction()`
-
-2. **Transition to Confirmed**:
-   ```rust
-   cache.update_transaction_location(
-       tx_hash,
-       Some(block_hash),
-       Some(block_number),
-       Some(tx_index),
-   ).await;
-   ```
-   - Updates block location fields
-   - Transaction becomes associated with a block
-   - Should be manually added to `block_transactions` if needed
-
-3. **Fully Confirmed**:
-   - Has complete block location data
-   - Associated receipt can be inserted
-   - Included in block-level queries
-   - Subject to reorg invalidation
-
-**Implementation Details**:
-```rust
-pub async fn update_transaction_location(
-    &self,
-    tx_hash: [u8; 32],
-    block_hash: Option<[u8; 32]>,
-    block_number: Option<u64>,
-    transaction_index: Option<u32>,
-) {
-    if let Some(mut transaction) = self.transactions_by_hash.get_mut(&tx_hash) {
-        transaction.block_hash = block_hash;
-        transaction.block_number = block_number;
-        transaction.transaction_index = transaction_index;
-        
-        // Update block index if block_number changed
-        // (handled by caller or separate method)
-    }
-}
-```
-
-**Lines**: 69-71, 139-155, 426-458 in `crates/prism-core/src/cache/transaction_cache.rs`
+Pending transactions are not cached. Prism would otherwise keep answering that a transaction is pending after it was mined.
 
 ### Block-Based Eviction Algorithm
 
-The `prune_transactions()` and `prune_receipts()` methods implement block-based eviction:
-
-**Algorithm Steps**:
-
-1. **Transaction Eviction** (evicts from oldest blocks first):
-   ```rust
-   fn prune_transactions(&self) {
-       let to_evict = self.transactions_by_hash.len().saturating_sub(self.max_transactions);
-       // Collect and sort block numbers (oldest first)
-       // Evict transactions from oldest blocks until capacity respected
-   while lru.len() > lru.cap().get() {
-       if let Some((hash, tx)) = lru.pop_lru() {
-           // Remove from main storage
-           self.transactions_by_hash.remove(&hash);
-
-           // Update block index
-           if let Some(block_number) = tx.block_number {
-               if let Some(mut entry) = self.block_transactions.get_mut(&block_number) {
-                   entry.retain(|h| h != &hash);
-               }
-           }
-       }
-   }
-   ```
-
-2. **Receipt Eviction** (removes arbitrary entries since no block index):
-   ```rust
-   fn prune_receipts(&self) {
-       let to_evict = self.receipts_by_hash.len().saturating_sub(self.max_receipts);
-       // Remove arbitrary entries until capacity respected
-   }
-   ```
-
-3. **Statistics Update**:
-   ```rust
-   self.update_stats().await;
-   ```
-
-**Performance**:
-- **Time Complexity**: O(E) where E is number of evictions
-- **Space Complexity**: O(1) - operates in-place
-- **Concurrency**: Acquires write lock, blocks other writes during eviction
-
-**When Called**:
-- Automatically when cache reaches capacity
-- Manually via `prune_to_caps()`
-
-**Lines**: 274-302 in `crates/prism-core/src/cache/transaction_cache.rs`
+When an insert exceeds `max_transactions` or `max_receipts`, `prune_oldest()` evicts entries from the oldest blocks first, until the cache is 5% below its capacity. The spare room avoids an eviction for every following insert. Transactions and receipts use the same algorithm, each with its own block index.
 
 ## Performance Characteristics
 
@@ -770,7 +570,7 @@ pub async fn insert_transaction(&self, transaction: TransactionRecord) {
     
     // Prune if over capacity (block-based eviction)
     if self.transactions_by_hash.len() > self.max_transactions {
-        self.prune_transactions();
+        Self::prune_oldest(&self.transactions_by_hash, &self.block_transactions, self.max_transactions);
     }
 }
 ```
@@ -797,7 +597,7 @@ pub async fn insert_receipts_bulk_no_stats(&self, receipts: Vec<ReceiptRecord>) 
 
     // Prune if over capacity after bulk insert
     if self.receipts_by_hash.len() > self.max_receipts {
-        self.prune_receipts();
+        Self::prune_oldest(&self.receipts_by_hash, &self.block_receipts, self.max_receipts);
     }
     for receipt in receipts {
         let receipt_arc = Arc::new(receipt);
@@ -899,23 +699,21 @@ let receipt = ReceiptRecord {
     cumulative_gas_used: 21000,
     gas_used: 21000,
     contract_address: None,
-    logs: vec![
-        LogId::new(12345, 0),
-        LogId::new(12345, 1),
-    ],
+    logs: vec![(LogId::new(12345, 0), first), (LogId::new(12345, 1), second)],
     status: 1,
     logs_bloom: vec![0u8; 256],
     effective_gas_price: Some(1_000_000_000),
     tx_type: Some(2),  // EIP-1559
     blob_gas_price: None,
+    ..Default::default()
 };
 
 cache.insert_receipt(receipt).await;
 
-// Retrieve receipt with resolved logs
-if let Some((receipt, logs)) = cache.get_receipt_with_logs(&[0x12; 32], &log_cache) {
-    println!("Receipt has {} logs", logs.len());
-    for (i, log) in logs.iter().enumerate() {
+// Retrieve receipt with its logs
+if let Some(receipt) = cache.get_receipt(&[0x12; 32]) {
+    println!("Receipt has {} logs", receipt.logs.len());
+    for (i, (_, log)) in receipt.logs.iter().enumerate() {
         println!("  Log {}: address {:?}, {} topics",
             i, log.address, log.topics.iter().filter(|t| t.is_some()).count());
     }
@@ -946,57 +744,6 @@ println!("Block {} total gas used: {}", block_number, total_gas_used);
 ```
 
 **Reference**: Lines 207-241 in `crates/prism-core/src/cache/transaction_cache.rs`
-
-### Pending Transaction Workflow
-
-```rust
-// 1. Transaction first seen in mempool (pending)
-let pending_tx = TransactionRecord {
-    hash: [0xaa; 32],
-    block_hash: None,        // Not yet in a block
-    block_number: None,
-    transaction_index: None,
-    from: [0xbb; 20],
-    to: Some([0xcc; 20]),
-    value: [0x01; 32],
-    gas_price: [0x02; 32],
-    gas_limit: 50000,
-    nonce: 10,
-    data: vec![0x01, 0x02, 0x03],
-    v: 27,
-    r: [0xdd; 32],
-    s: [0xee; 32],
-};
-
-cache.insert_transaction(pending_tx).await;
-
-// 2. Transaction confirmed in block
-cache.update_transaction_location(
-    [0xaa; 32],
-    Some([0xff; 32]),    // block_hash
-    Some(12346),          // block_number
-    Some(5),              // transaction_index
-).await;
-
-// 3. Receipt becomes available
-let receipt = ReceiptRecord {
-    transaction_hash: [0xaa; 32],
-    block_hash: [0xff; 32],
-    block_number: 12346,
-    transaction_index: 5,
-    // ... other fields
-};
-
-cache.insert_receipt(receipt).await;
-
-// 4. Now fully queryable
-if let Some(tx) = cache.get_transaction(&[0xaa; 32]) {
-    assert!(tx.block_number.is_some());
-    println!("Transaction confirmed in block {}", tx.block_number.unwrap());
-}
-```
-
-**Reference**: Lines 139-155, 426-458 in `crates/prism-core/src/cache/transaction_cache.rs`
 
 ### Bulk Operations for Performance
 
@@ -1063,37 +810,7 @@ if new_block.parent_hash != expected_parent {
 
 ### What `invalidate_block()` Does
 
-```rust
-pub async fn invalidate_block(&self, block_number: u64) {
-    // 1. Get all transaction hashes in the block
-    if let Some(tx_hashes) = self.block_transactions.remove(&block_number) {
-        for tx_hash in tx_hashes.1 {
-            // 2. Remove transaction from hash lookup
-            self.transactions_by_hash.remove(&tx_hash);
-
-            // 3. Remove receipt
-            self.receipts_by_hash.remove(&tx_hash);
-
-            // 6. Clear block location (marks as pending again)
-            self.update_transaction_location(tx_hash, None, None, None).await;
-        }
-    }
-
-    // 7. Update statistics
-    self.update_stats().await;
-}
-```
-
-**Effects**:
-- All transactions in the block are removed from cache
-- All receipts in the block are removed from cache
-- Block index entry is removed
-- Transactions can be re-cached if they appear in the new canonical chain
-- Statistics are updated to reflect removals
-
-**Performance**: O(N) where N is the number of transactions in the block (typically 100-300 for Ethereum mainnet).
-
-**Reference**: Lines 157-182 in `crates/prism-core/src/cache/transaction_cache.rs`
+Removes all cached transactions and receipts of a block and its entries in both block indexes. A receipt is removed even if its transaction was never cached.
 
 ### Safety Depth
 
@@ -1142,13 +859,6 @@ impl CacheManager {
         self.transaction_cache.get_receipt(tx_hash)
     }
 
-    pub fn get_receipt_with_logs(
-        &self,
-        tx_hash: &[u8; 32],
-    ) -> Option<(ReceiptRecord, Vec<LogRecord>)> {
-        self.transaction_cache.get_receipt_with_logs(tx_hash, &self.log_cache)
-    }
-
     pub async fn insert_receipt(&self, receipt: ReceiptRecord) {
         self.transaction_cache.insert_receipt(receipt).await;
     }
@@ -1163,36 +873,7 @@ impl CacheManager {
 
 ### LogCache Integration
 
-Transaction receipts reference logs stored in the `LogCache`:
-
-```rust
-// Receipt contains log references (LogId)
-pub struct ReceiptRecord {
-    pub logs: Vec<LogId>,  // References to logs in LogCache
-    // ... other fields
-}
-
-// Resolve log references
-pub fn get_receipt_with_logs(
-    &self,
-    tx_hash: &[u8; 32],
-    log_cache: &LogCache,
-) -> Option<(ReceiptRecord, Vec<LogRecord>)> {
-    let receipt = self.get_receipt(tx_hash)?;
-
-    // Resolve all log IDs to actual log data
-    let log_records = log_cache.get_log_records(&receipt.logs);
-
-    Some((receipt, log_records))
-}
-```
-
-**Benefits**:
-- Logs are deduplicated (shared across multiple queries)
-- Efficient log filtering via `LogCache` indexes
-- Reduced memory usage for receipts
-
-**Reference**: Lines 125-137 in `crates/prism-core/src/cache/transaction_cache.rs`
+The logs of a fetched receipt are added to the `LogCache` as well. Both caches share the same `Arc<LogRecord>`.
 
 ### ProxyEngine Usage
 
@@ -1288,40 +969,6 @@ async fn test_transaction_cache_reorg_invalidation() {
 
 **Reference**: Lines 374-424 in `crates/prism-core/src/cache/transaction_cache.rs`
 
-### Location Update Test
-
-```rust
-#[tokio::test]
-async fn test_transaction_cache_location_update() {
-    let cache = TransactionCache::new(&TransactionCacheConfig::default());
-
-    // Insert pending transaction (no block location)
-    let pending_tx = TransactionRecord {
-        block_hash: None,
-        block_number: None,
-        transaction_index: None,
-        // ... other fields
-    };
-    cache.insert_transaction(pending_tx).await;
-
-    // Update to confirmed
-    cache.update_transaction_location(
-        [1u8; 32],
-        Some([2u8; 32]),  // block_hash
-        Some(1000),        // block_number
-        Some(0),           // transaction_index
-    ).await;
-
-    // Verify location updated
-    let tx = cache.get_transaction(&[1u8; 32]).unwrap();
-    assert_eq!(tx.block_hash, Some([2u8; 32]));
-    assert_eq!(tx.block_number, Some(1000));
-    assert_eq!(tx.transaction_index, Some(0));
-}
-```
-
-**Reference**: Lines 426-459 in `crates/prism-core/src/cache/transaction_cache.rs`
-
 ## Related Documentation
 
 - **Log Cache**: `docs/advanced-caching-system.md`
@@ -1335,10 +982,9 @@ The `TransactionCache` provides:
 
 - **Fast Hash Lookups**: O(1) lock-free transaction and receipt retrieval
 - **Block-Level Indexing**: Efficient queries for all transactions in a block
-- **Pending Transaction Support**: Handles mempool transactions that transition to confirmed state
 - **LRU Eviction**: Automatic memory management with configurable capacity
 - **Reorg Safety**: Efficient block invalidation during chain reorganizations
 - **Bulk Operations**: High-performance batch insertion for cache warming
 - **Log Integration**: Seamless integration with `LogCache` for complete receipt data
 
-The dual-storage pattern (DashMap + LRU) provides excellent read performance while maintaining bounded memory usage and LRU-based eviction. The cache is production-ready and handles all edge cases including pending transactions, reorgs, and capacity limits.
+The dual-storage pattern (DashMap + LRU) provides excellent read performance while maintaining bounded memory usage and LRU-based eviction. The cache is production-ready and handles all edge cases including reorgs and capacity limits.
