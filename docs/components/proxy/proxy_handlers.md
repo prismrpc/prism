@@ -204,6 +204,8 @@ Main entry point for `eth_getLogs` requests with advanced partial-range cache su
    - `(has_logs=true, has_missing=true)` → Partial cache hit
    - `(no_logs=true, has_missing=true)` → Complete cache miss
 
+**Unsupported Filters**: Filters that `LogFilter` cannot hold (lists of addresses, topic alternatives, trailing `null` topics) and `topicsAnywhere` skip the cache in both directions. They are forwarded to the upstream and counted as a miss.
+
 **Caveat**: This is the most complex handler due to range-based caching. See advanced-caching-system.md for full details on the partial-range fulfillment algorithm.
 
 **Returns**: `JsonRpcResponse` with appropriate `CacheStatus`
@@ -273,7 +275,7 @@ Most complex handler scenario: some logs are cached, some ranges need fetching.
 
 **Performance Metrics** (`logs.rs:203-210`): Debug logs include cached vs fetched counts, timing breakdown
 
-**Returns**: `JsonRpcResponse` with `CacheStatus::Partial` and sorted logs
+**Returns**: `JsonRpcResponse` with `CacheStatus::Partial` and sorted logs. If any missing range cannot be fetched, the request fails with that error instead of returning an incomplete list
 
 ---
 
@@ -297,11 +299,11 @@ Fetches logs from upstream for missing block ranges using bounded concurrency.
    - Caches successful responses (`logs.rs:272`)
    - Records detailed timing metrics (`logs.rs:263-268`)
 
-**Error Handling** (`logs.rs:291-306`): Continues fetching other ranges even if some fail, counts errors
+**Error Handling** (`logs.rs:291-306`): Finishes fetching (and caching) the other ranges if some fail, then returns the first error
 
 **Performance**: This is critical for partial cache hits - parallel fetching significantly reduces latency vs sequential
 
-**Returns**: `Result<Vec<serde_json::Value>, ProxyError>` - All fetched logs
+**Returns**: `Result<Vec<serde_json::Value>, ProxyError>` - All fetched logs, or an error if any range failed
 
 ---
 
@@ -379,6 +381,7 @@ Caches logs received from upstream with batch processing.
 **Parameters**:
 - `logs_array: &[serde_json::Value]` - Array of log JSON objects
 - `filter: &LogFilter` - Filter used for the query
+- `current_tip: u64` - Chain tip from before the upstream request
 
 **Performance Optimization** (`logs.rs:388-405`):
 - For arrays > 1000 logs: Uses `spawn_blocking` with rayon parallel processing
@@ -386,9 +389,13 @@ Caches logs received from upstream with batch processing.
 
 **Caching Steps**:
 1. **Convert** (`logs.rs:388-405`): Transform JSON logs to internal `LogRecord` format
-2. **Bulk Insert** (`logs.rs:408`): Insert all logs without updating stats
-3. **Cache Filter Result** (`logs.rs:409`): Record which logs match this filter
-4. **Conditional Stats Update** (`logs.rs:410-412`): Update statistics only if needed (rate-limited)
+2. **Invalidate Replaced Blocks**: Remove blocks whose cached logs contradict the response (unreported reorg)
+3. **Bulk Insert**: Insert all logs without updating stats
+4. **Cache Filter Result**: Record which logs match this filter, if the whole range is below the reorg safety window
+5. **Conditional Stats Update**: Update statistics only if needed (rate-limited)
+6. **Mark Coverage**: Mark the blocks below the reorg safety window as fetched for this filter
+
+Steps 2, 4 and 6 are skipped if a log in the response could not be parsed.
 
 **Note**: Defers stats updates to avoid performance penalty on every cache operation
 

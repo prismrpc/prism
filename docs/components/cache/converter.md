@@ -306,6 +306,12 @@ Converts JSON-RPC `eth_getLogs` parameters to internal filter format.
 
 **Error Handling**: Returns `None` if required block range fields are missing
 
+**Ignored Conditions**: Conditions that `LogFilter` cannot hold, such as a list of addresses, are dropped. Check the parameters with `is_exact_log_filter()` before using the filter with the cache.
+
+### is_exact_log_filter
+
+Checks whether `json_params_to_log_filter` keeps every condition of an `eth_getLogs` filter. Returns `false` for address lists, topic alternatives, trailing `null` topics, `topicsAnywhere` and `blockHash`.
+
 ## Helper Functions
 
 ### Hex Parsing Utilities

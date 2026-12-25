@@ -11,6 +11,7 @@ pub use config::{LogCacheConfig, LogCacheConfigError, MAX_CHUNK_SIZE};
 use crate::cache::types::{CacheStats, LogFilter, LogId, LogRecord};
 
 use ahash::RandomState;
+use coverage::CoverageKey;
 use dashmap::{DashMap, DashSet};
 use moka::future::Cache;
 use roaring::RoaringBitmap;
@@ -41,6 +42,10 @@ use tokio::sync::RwLock;
 /// - Accurate cache hit detection: empty ranges are still cache hits if covered
 /// - Graceful degradation: failed ranges can be retried without re-fetching covered ranges
 ///
+/// Coverage belongs to a filter. Fetching the logs of one contract says nothing about the other
+/// logs in those blocks, so ranges fetched with an address or topics are tracked separately in
+/// `filtered_coverage`.
+///
 /// # Performance Note
 ///
 /// Bitmap indexes use `Arc<RoaringBitmap>` to enable O(1) cloning during queries.
@@ -51,10 +56,13 @@ pub struct LogCache {
 
     pub(crate) log_store: DashMap<LogId, Arc<LogRecord>, RandomState>,
 
-    /// Address -> packed log IDs bitmap. Arc-wrapped for O(1) cloning in queries.
-    pub(crate) address_index: DashMap<[u8; 20], Arc<RoaringBitmap>, RandomState>,
-    /// Topic position -> topic value -> packed log IDs bitmap. Arc-wrapped for O(1) cloning.
-    pub(crate) topic_indexes: [DashMap<[u8; 32], Arc<RoaringBitmap>, RandomState>; 4],
+    /// (Chunk ID, address) -> packed log IDs bitmap. Arc-wrapped for O(1) cloning in queries.
+    ///
+    /// The chunk is part of the key because packed log IDs are only unique within a chunk.
+    pub(crate) address_index: DashMap<(u64, [u8; 20]), Arc<RoaringBitmap>, RandomState>,
+    /// Topic position -> (chunk ID, topic value) -> packed log IDs bitmap. Arc-wrapped for O(1)
+    /// cloning.
+    pub(crate) topic_indexes: [DashMap<(u64, [u8; 32]), Arc<RoaringBitmap>, RandomState>; 4],
     /// Chunk ID -> packed log IDs bitmap. Arc-wrapped for O(1) cloning.
     pub(crate) chunk_index: DashMap<u64, Arc<RoaringBitmap>, RandomState>,
 
@@ -62,20 +70,28 @@ pub struct LogCache {
     /// This enables O(1) lookup of logs to invalidate during reorgs instead of O(n) scan.
     pub(crate) block_index: DashMap<u64, Vec<LogId>, RandomState>,
 
-    /// Explicit coverage tracking: which blocks have been successfully fetched.
+    /// Explicit coverage tracking: which blocks have been successfully fetched without a filter.
     ///
     /// Key: `chunk_id`, Value: bitmap of block offsets within chunk that are covered.
-    /// A block is "covered" if we've successfully fetched logs for it (even if empty).
+    /// A block is "covered" if we've successfully fetched all its logs (even if empty).
     /// This distinguishes "no logs exist" from "not yet fetched".
     ///
-    /// Coverage is set automatically when:
-    /// - Logs are inserted via `insert_log()` or bulk methods
+    /// Coverage is set when:
     /// - Ranges are explicitly marked via `mark_range_covered()`
     /// - Cache is warmed via `warm_range()`
+    ///
+    /// Inserting logs does not set coverage, because the logs of a single receipt are usually not
+    /// all the logs in the block.
     ///
     /// Used for partial range storage: when a range fetch partially fails, we mark
     /// successful sub-ranges as covered while leaving failed ranges as unknown.
     pub(crate) covered_blocks: DashMap<u64, Arc<RoaringBitmap>, RandomState>,
+
+    /// Coverage of ranges that were fetched with an address or topics, per filter and chunk.
+    ///
+    /// Bounded, because clients choose the filters. Losing an entry only costs a refetch.
+    pub(crate) filtered_coverage:
+        moka::sync::Cache<(CoverageKey, u64), Arc<RoaringBitmap>, RandomState>,
 
     pub(crate) exact_results: Cache<LogFilter, Vec<LogId>>,
 
@@ -112,15 +128,14 @@ pub struct LogCache {
     /// for monitoring purposes. The next read will trigger a fresh recomputation.
     pub(crate) stats_dirty: AtomicBool,
 
-    /// Track which addresses have exceeded bitmap capacity.
-    /// When an address index overflows, queries involving that address cannot
-    /// be fully satisfied from cache and must indicate partial results.
-    pub(crate) overflow_addresses: DashSet<[u8; 20], RandomState>,
+    /// Track which addresses have exceeded bitmap capacity, as (`chunk_id`, `address`).
+    /// The index is incomplete then, so queries for that address treat the chunk as missing.
+    pub(crate) overflow_addresses: DashSet<(u64, [u8; 20]), RandomState>,
 
     /// Track which topics have exceeded bitmap capacity.
-    /// Format: (`topic_position`, `topic_value`). When a topic index overflows,
-    /// queries involving that topic cannot be fully satisfied from cache.
-    pub(crate) overflow_topics: DashSet<(u8, [u8; 32]), RandomState>,
+    /// Format: (`chunk_id`, `topic_position`, `topic_value`). The index is incomplete then, so
+    /// queries for that topic treat the chunk as missing.
+    pub(crate) overflow_topics: DashSet<(u64, u8, [u8; 32]), RandomState>,
 }
 
 impl LogCache {
@@ -148,6 +163,9 @@ impl LogCache {
             chunk_index: DashMap::with_hasher(RandomState::new()),
             block_index: DashMap::with_hasher(RandomState::new()),
             covered_blocks: DashMap::with_hasher(RandomState::new()),
+            filtered_coverage: moka::sync::Cache::builder()
+                .max_capacity(config.max_exact_results as u64)
+                .build_with_hasher(RandomState::new()),
             exact_results: Cache::builder().max_capacity(config.max_exact_results as u64).build(),
             stats: Arc::new(RwLock::new(CacheStats::default())),
             last_stats_update: Arc::new(RwLock::new(Instant::now())),
@@ -194,6 +212,7 @@ mod tests {
         LogRecord::new(address, topics, vec![1, 2, 3], [3u8; 32], [4u8; 32], 0, false)
     }
 
+    /// Caches one log per block, as if each block had been fetched completely.
     async fn insert_logs_for_blocks(
         cache: &LogCache,
         blocks: &[u64],
@@ -204,6 +223,7 @@ mod tests {
             let log_id = LogId::new(block_num, 0);
             let log_record = create_test_log_record(address, topic);
             cache.insert_log(log_id, log_record).await;
+            cache.mark_range_covered(block_num, block_num);
         }
     }
 
@@ -638,13 +658,13 @@ mod tests {
         cache.insert_log(log_id, log_record).await;
 
         // Verify address index has the entry
-        assert!(cache.address_index.contains_key(&address));
+        assert!(cache.address_index.contains_key(&(cache.get_chunk_id(1000), address)));
 
         // Invalidate block
         cache.invalidate_block(1000);
 
         // Address index entry should be removed (was the only log with that address)
-        assert!(!cache.address_index.contains_key(&address));
+        assert!(!cache.address_index.contains_key(&(cache.get_chunk_id(1000), address)));
     }
 
     #[tokio::test]
@@ -662,15 +682,15 @@ mod tests {
         cache.insert_log(log_id, log_record).await;
 
         // Verify topic indexes have entries
-        assert!(cache.topic_indexes[0].contains_key(&topic0));
-        assert!(cache.topic_indexes[1].contains_key(&topic1));
+        assert!(cache.topic_indexes[0].contains_key(&(cache.get_chunk_id(1000), topic0)));
+        assert!(cache.topic_indexes[1].contains_key(&(cache.get_chunk_id(1000), topic1)));
 
         // Invalidate block
         cache.invalidate_block(1000);
 
         // Topic index entries should be removed
-        assert!(!cache.topic_indexes[0].contains_key(&topic0));
-        assert!(!cache.topic_indexes[1].contains_key(&topic1));
+        assert!(!cache.topic_indexes[0].contains_key(&(cache.get_chunk_id(1000), topic0)));
+        assert!(!cache.topic_indexes[1].contains_key(&(cache.get_chunk_id(1000), topic1)));
     }
 
     #[tokio::test]
@@ -687,7 +707,7 @@ mod tests {
         cache.invalidate_block(1000);
 
         // Address index should still exist (block 1001 log remains)
-        assert!(cache.address_index.contains_key(&address));
+        assert!(cache.address_index.contains_key(&(cache.get_chunk_id(1000), address)));
 
         // Query should still find block 1001
         let filter = LogFilter::new(1001, 1001).with_address(address);
@@ -809,6 +829,7 @@ mod tests {
             .collect();
 
         cache.insert_logs_bulk(logs).await;
+        cache.mark_range_covered(100, 109);
 
         let filter = LogFilter::new(100, 109).with_address(address);
         let (result, missing) = cache.query_logs(&filter, 109).await;
@@ -1690,5 +1711,140 @@ mod tests {
 
         // Count should not double-count
         assert_eq!(cache.covered_block_count(), 81); // 100-180 inclusive
+    }
+
+    // ===== Completeness: a covered range must never hide or invent logs =====
+
+    #[tokio::test]
+    async fn test_inserting_a_log_does_not_cover_its_block() {
+        let config = LogCacheConfig { safety_depth: 0, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+
+        cache
+            .insert_log(LogId::new(100, 0), create_test_log_record([1u8; 20], None))
+            .await;
+
+        let (_, missing) = cache.query_logs(&LogFilter::new(100, 100), 1000).await;
+        assert_eq!(missing, vec![(100, 100)]);
+    }
+
+    #[tokio::test]
+    async fn test_coverage_belongs_to_the_filter() {
+        let config = LogCacheConfig { safety_depth: 0, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        let (address, topic) = ([1u8; 20], [7u8; 32]);
+
+        // Spans two chunks.
+        let fetched = LogFilter::new(990, 1010).with_address(address);
+        cache.mark_filter_covered(&fetched);
+
+        let narrower = LogFilter::new(995, 1005).with_address(address).with_topic(0, topic);
+        let (_, missing) = cache.query_logs(&narrower, 5000).await;
+        assert!(missing.is_empty(), "a narrower filter can use the same coverage");
+
+        for other in [
+            LogFilter::new(995, 1005),
+            LogFilter::new(995, 1005).with_address([2u8; 20]),
+            LogFilter::new(995, 1005).with_topic(0, topic),
+        ] {
+            let (_, missing) = cache.query_logs(&other, 5000).await;
+            assert_eq!(missing, vec![(995, 1005)], "not covered by the fetched filter: {other:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_same_block_offset_in_different_chunks_does_not_mix_addresses() {
+        let config = LogCacheConfig { safety_depth: 0, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        let (address_a, address_b) = ([1u8; 20], [2u8; 20]);
+
+        insert_logs_for_blocks(&cache, &[100], address_a, None).await;
+        insert_logs_for_blocks(&cache, &[1100], address_b, None).await;
+
+        let filter = LogFilter::new(100, 1100).with_address(address_a);
+        let (logs, _) = cache.query_logs(&filter, 5000).await;
+        assert_eq!(logs, vec![LogId::new(100, 0)]);
+    }
+
+    #[tokio::test]
+    async fn test_pruning_keeps_logs_with_the_same_offset_in_newer_chunks() {
+        let config = LogCacheConfig { safety_depth: 0, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        let address = [1u8; 20];
+        insert_logs_for_blocks(&cache, &[100, 5100], address, None).await;
+
+        cache.prune_old_chunks(5500, 1000).await;
+
+        let filter = LogFilter::new(5100, 5100).with_address(address);
+        let (logs, missing) = cache.query_logs(&filter, 9000).await;
+        assert_eq!(logs, vec![LogId::new(5100, 0)]);
+        assert!(missing.is_empty());
+
+        let (_, missing) = cache.query_logs(&LogFilter::new(100, 100), 9000).await;
+        assert_eq!(missing, vec![(100, 100)], "pruned blocks have to be fetched again");
+    }
+
+    #[tokio::test]
+    async fn test_overflowed_index_leaves_its_chunk_uncovered() {
+        let config =
+            LogCacheConfig { safety_depth: 0, max_bitmap_entries: 2, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        let (address, topic) = ([1u8; 20], [7u8; 32]);
+        insert_logs_for_blocks(&cache, &[100, 101, 102], address, Some(topic)).await;
+        insert_logs_for_blocks(&cache, &[1100], address, Some(topic)).await;
+
+        for filter in [
+            LogFilter::new(100, 102).with_address(address),
+            LogFilter::new(100, 102).with_topic(0, topic),
+        ] {
+            let (_, missing) = cache.query_logs(&filter, 5000).await;
+            assert_eq!(missing, vec![(100, 102)], "the index misses a log: {filter:?}");
+        }
+
+        // The chunk after it has room in its own index.
+        let filter = LogFilter::new(1100, 1100).with_address(address);
+        let (logs, missing) = cache.query_logs(&filter, 5000).await;
+        assert_eq!((logs.len(), missing.len()), (1, 0));
+
+        cache.clear_cache().await;
+        assert!(!cache.is_address_overflowed(&address));
+        assert!(!cache.is_topic_overflowed(0, &topic));
+    }
+
+    #[tokio::test]
+    async fn test_invalidating_a_block_without_logs_clears_its_coverage() {
+        let config = LogCacheConfig { safety_depth: 0, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        let by_address = LogFilter::new(100, 102).with_address([1u8; 20]);
+        cache.mark_range_covered(100, 102);
+
+        cache.invalidate_block(101);
+        let (_, missing) = cache.query_logs(&LogFilter::new(100, 102), 1000).await;
+        assert_eq!(missing, vec![(101, 101)]);
+
+        cache.mark_filter_covered(&by_address);
+        cache.invalidate_block(101);
+        let (_, missing) = cache.query_logs(&by_address, 1000).await;
+        assert_eq!(missing, vec![(101, 101)]);
+    }
+
+    #[tokio::test]
+    async fn test_chunk_size_other_than_the_default() {
+        let config = LogCacheConfig { chunk_size: 100, safety_depth: 0, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        let address = [1u8; 20];
+        insert_logs_for_blocks(&cache, &[150, 1250], address, None).await;
+
+        for block in [150, 1250] {
+            for filter in
+                [LogFilter::new(block, block), LogFilter::new(block, block).with_address(address)]
+            {
+                let (logs, missing) = cache.query_logs(&filter, 5000).await;
+                assert_eq!((logs, missing), (vec![LogId::new(block, 0)], vec![]));
+            }
+        }
+
+        cache.invalidate_block(150);
+        assert!(!cache.address_index.contains_key(&(1, address)));
     }
 }
