@@ -273,7 +273,7 @@ Most complex handler scenario: some logs are cached, some ranges need fetching.
 
 **Performance Metrics** (`logs.rs:203-210`): Debug logs include cached vs fetched counts, timing breakdown
 
-**Returns**: `JsonRpcResponse` with `CacheStatus::Partial` and sorted logs
+**Returns**: `JsonRpcResponse` with `CacheStatus::Partial` and sorted logs. If any missing range cannot be fetched, the request fails with that error instead of returning an incomplete list
 
 ---
 
@@ -297,11 +297,11 @@ Fetches logs from upstream for missing block ranges using bounded concurrency.
    - Caches successful responses (`logs.rs:272`)
    - Records detailed timing metrics (`logs.rs:263-268`)
 
-**Error Handling** (`logs.rs:291-306`): Continues fetching other ranges even if some fail, counts errors
+**Error Handling** (`logs.rs:291-306`): Finishes fetching (and caching) the other ranges if some fail, then returns the first error
 
 **Performance**: This is critical for partial cache hits - parallel fetching significantly reduces latency vs sequential
 
-**Returns**: `Result<Vec<serde_json::Value>, ProxyError>` - All fetched logs
+**Returns**: `Result<Vec<serde_json::Value>, ProxyError>` - All fetched logs, or an error if any range failed
 
 ---
 

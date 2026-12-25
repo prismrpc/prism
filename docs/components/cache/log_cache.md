@@ -518,7 +518,7 @@ Query: `eth_getLogs` for blocks 1000-2000 filtering by address `0xABC...`
 ```
 
 **Handler Usage** (Lines 150-207 in `handlers/logs.rs`):
-1. Receive cached logs and missing ranges
+1. Receive cached logs and missing ranges, and drop cached logs that lie in a missing range (they are fetched again)
 2. Fetch only missing ranges from upstream (concurrent requests)
 3. Merge cached and fetched logs
 4. Sort combined results
@@ -529,7 +529,8 @@ Query: `eth_getLogs` for blocks 1000-2000 filtering by address `0xABC...`
 - Reduced upstream bandwidth (only fetch gaps)
 - Faster response (cached portion returned immediately)
 - Lower upstream rate limit consumption
-- Improved reliability (partial cached data even if upstream fails)
+
+**When a missing range cannot be fetched:** the whole request fails with the upstream's error. The cached logs are not returned on their own, because the client could not tell that some are missing. Ranges that were fetched stay cached, so a retry only requests the ones that failed.
 
 ## Performance Optimizations
 

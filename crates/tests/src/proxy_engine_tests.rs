@@ -21,8 +21,14 @@ use std::sync::Arc;
 
 /// Creates a test `ProxyEngine` instance connected to a mock upstream server.
 fn create_test_proxy_engine(upstream_url: &str) -> ProxyEngine {
-    let chain_state = Arc::new(ChainState::new());
+    create_test_proxy_engine_with_chain_state(upstream_url, Arc::new(ChainState::new()))
+}
 
+/// Same as [`create_test_proxy_engine`], but lets the test control the chain tip.
+fn create_test_proxy_engine_with_chain_state(
+    upstream_url: &str,
+    chain_state: Arc<ChainState>,
+) -> ProxyEngine {
     // Create cache manager with default config
     let cache_config = CacheManagerConfig::default();
     let cache_manager = Arc::new(
@@ -574,4 +580,149 @@ async fn test_response_uses_correct_jsonrpc_version() {
         response.jsonrpc, JSONRPC_VERSION_COW,
         "Response should use the correct JSON-RPC version"
     );
+}
+
+/// Builds an `eth_getLogs` request for the given block range.
+fn logs_request(from_block: u64, to_block: u64) -> JsonRpcRequest {
+    JsonRpcRequest::new(
+        "eth_getLogs",
+        Some(json!([create_log_filter(from_block, to_block)])),
+        json!(1),
+    )
+}
+
+/// Creates an engine that already has the logs of the given range cached.
+///
+/// The chain tip is far ahead, so the blocks are outside the reorg safety window.
+async fn create_engine_with_cached_logs(
+    mock: &mut RpcMockBuilder,
+    from_block: u64,
+    to_block: u64,
+) -> ProxyEngine {
+    mock.mock_get_logs_for_range(from_block, to_block, &create_test_logs(from_block, to_block, 1));
+
+    let chain_state = Arc::new(ChainState::new());
+    let _ = chain_state.update_tip_simple(1000).await;
+    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), chain_state);
+    engine
+        .process_request(logs_request(from_block, to_block))
+        .await
+        .expect("Request that fills the cache should succeed");
+    engine
+}
+
+/// Extracts the block number of every log in a response, in response order.
+fn log_block_numbers(result: Option<&serde_json::Value>) -> Vec<u64> {
+    result
+        .and_then(serde_json::Value::as_array)
+        .expect("Response should contain a log array")
+        .iter()
+        .map(|log| {
+            let hex = log["blockNumber"].as_str().expect("Log should have a block number");
+            u64::from_str_radix(hex.trim_start_matches("0x"), 16).expect("Valid hex block number")
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[serial]
+async fn test_partial_logs_hit_returns_every_requested_log() {
+    let mut mock = RpcMockBuilder::new().await;
+    let engine = create_engine_with_cached_logs(&mut mock, 100, 109).await;
+    mock.mock_get_logs_for_range(110, 119, &create_test_logs(110, 119, 1));
+
+    let response = engine
+        .process_request(logs_request(100, 119))
+        .await
+        .expect("Partial hit should succeed when the missing range is fetched");
+
+    assert_eq!(response.cache_status, Some(CacheStatus::Partial));
+    assert_eq!(log_block_numbers(response.result.as_ref()), (100..=119).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+#[serial]
+async fn test_partial_logs_hit_fails_when_missing_range_fetch_fails() {
+    let mut mock = RpcMockBuilder::new().await;
+    let engine = create_engine_with_cached_logs(&mut mock, 105, 109).await;
+
+    // Two gaps around the cached blocks: 100-104 can be fetched, 110-119 cannot.
+    mock.mock_get_logs_for_range(100, 104, &create_test_logs(100, 104, 1));
+    mock.mock_server_error();
+
+    let result = engine.process_request(logs_request(100, 119)).await;
+    assert!(
+        matches!(result, Err(ProxyError::Upstream(_))),
+        "An incomplete log list must not be returned as a success, got: {result:?}"
+    );
+
+    // The gap that was fetched stays cached, so a retry only needs the failed one.
+    let response = engine
+        .process_request(logs_request(100, 109))
+        .await
+        .expect("Successfully fetched range should be cached");
+    assert_eq!(response.cache_status, Some(CacheStatus::Full));
+    assert_eq!(log_block_numbers(response.result.as_ref()), (100..=109).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+#[serial]
+async fn test_partial_logs_hit_passes_through_upstream_rpc_error() {
+    let mut mock = RpcMockBuilder::new().await;
+    let engine = create_engine_with_cached_logs(&mut mock, 100, 109).await;
+
+    mock.mock_rpc_error("eth_getLogs", -32602, "query returned more than 10000 results");
+
+    let response = engine
+        .process_request(logs_request(100, 119))
+        .await
+        .expect("Upstream RPC errors are passed through as JSON-RPC responses");
+
+    assert!(response.result.is_none(), "An incomplete log list must not be returned");
+    let error = response.error.expect("Upstream error should reach the client");
+    assert_eq!(error.code, -32602);
+    assert_eq!(error.message, "query returned more than 10000 results");
+}
+
+#[tokio::test]
+#[serial]
+async fn test_partial_logs_hit_rejects_malformed_range_response() {
+    let mut mock = RpcMockBuilder::new().await;
+    let engine = create_engine_with_cached_logs(&mut mock, 100, 109).await;
+
+    mock.mock_method("eth_getLogs", &json!("not a log array"));
+
+    let result = engine.process_request(logs_request(100, 119)).await;
+    assert!(
+        matches!(result, Err(ProxyError::Upstream(_))),
+        "A range without a log array must not count as empty, got: {result:?}"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn test_partial_logs_hit_near_tip_returns_each_log_once() {
+    let mut mock = RpcMockBuilder::new().await;
+    mock.mock_get_logs_for_range(980, 1000, &create_test_logs(980, 1000, 1));
+
+    let chain_state = Arc::new(ChainState::new());
+    let _ = chain_state.update_tip_simple(1000).await;
+    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), Arc::clone(&chain_state));
+    engine
+        .process_request(logs_request(980, 1000))
+        .await
+        .expect("First poll should succeed");
+
+    // One block later, 990-1001 are in the reorg safety window and get fetched again, although
+    // the logs of 990-1000 are already cached.
+    let _ = chain_state.update_tip_simple(1001).await;
+    mock.mock_get_logs_for_range(990, 1001, &create_test_logs(990, 1001, 1));
+
+    let response = engine
+        .process_request(logs_request(980, 1001))
+        .await
+        .expect("Second poll should succeed");
+
+    assert_eq!(response.cache_status, Some(CacheStatus::Partial));
+    assert_eq!(log_block_numbers(response.result.as_ref()), (980..=1001).collect::<Vec<_>>());
 }
