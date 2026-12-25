@@ -5,7 +5,9 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [Released]
+
+## [Version 0.1.0-alpha.4](https://github.com/prismrpc/prism/releases/tag/v0.1.0-alpha.4)
 
 ### Behavior changes
 * The RPC server listens on `server.bind_address`. It used to listen on all interfaces no matter what was configured. If other machines or a container's published port need to reach Prism, set `bind_address = "0.0.0.0"`
@@ -20,8 +22,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * An `eth_getLogs` request ending at the highest possible block number kept a CPU core busy forever. A few of them could stop the server
 * Malformed hashes in `eth_getBlockByHash`, `eth_getTransactionByHash` and `eth_getTransactionReceipt` closed the connection, which also lost all other answers of a batch. They now return an error
 * A long error page from a provider with special characters could stop the health checks until a restart
-
-## [Released]
 
 ## [Version 0.1.0-alpha.3](https://github.com/prismrpc/prism/releases/tag/v0.1.0-alpha.3)
 
