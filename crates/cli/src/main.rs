@@ -32,8 +32,12 @@ enum Commands {
     /// Fetch RPC endpoints from Chainlist
     FetchEndpoints {
         /// Output file path
-        #[arg(short, long, default_value = "config/config.toml")]
+        #[arg(short, long, default_value = "config/upstreams.toml")]
         output: String,
+
+        /// Overwrite the output file if it exists
+        #[arg(short, long)]
+        force: bool,
 
         /// Filter by chain ID (can be specified multiple times)
         #[arg(short, long)]
@@ -43,12 +47,12 @@ enum Commands {
         #[arg(long)]
         chain_name: Option<String>,
 
-        /// Only include HTTPS endpoints
+        /// Leave out WebSocket URLs
         #[arg(long)]
         https_only: bool,
 
-        /// Only include WSS endpoints
-        #[arg(long)]
+        /// Only include endpoints that also have a WebSocket URL
+        #[arg(long, conflicts_with = "https_only")]
         wss_only: bool,
 
         /// Filter by tracking level (none, limited, yes)
@@ -59,7 +63,7 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
 
-        /// Test response times and order by speed
+        /// Test response times, order by speed and leave out endpoints that do not work
         #[arg(long)]
         test_speed: bool,
 
@@ -110,6 +114,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
         Commands::FetchEndpoints {
             output,
+            force,
             chain_id,
             chain_name,
             https_only,
@@ -143,6 +148,7 @@ async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
             let options = FetchOptions {
                 output_file: output,
+                force,
                 chain_ids: chain_id,
                 chain_name_filter: chain_name,
                 protocol_filter,

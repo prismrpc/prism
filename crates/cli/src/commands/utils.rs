@@ -45,6 +45,36 @@ impl From<serde_json::Error> for CliError {
 
 pub type CliResult<T> = Result<T, CliError>;
 
+/// Calls a method without parameters whose result is a hex number, such as `eth_blockNumber`.
+///
+/// # Errors
+///
+/// Returns what is wrong with the answer. It does not contain the URL, which can have a key in it.
+pub async fn call_rpc(client: &reqwest::Client, url: &str, method: &str) -> Result<u64, String> {
+    let request = serde_json::json!({"jsonrpc": "2.0", "method": method, "params": [], "id": 1});
+    let response = client
+        .post(url)
+        .json(&request)
+        .send()
+        .await
+        .map_err(|e| e.without_url().to_string())?;
+
+    let status = response.status();
+    let body = response.bytes().await.map_err(|e| e.without_url().to_string())?;
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+    if let Some(error) = body.get("error").filter(|error| !error.is_null()) {
+        let message = error["message"].as_str().map_or_else(|| error.to_string(), String::from);
+        return Err(format!("{method}: {message}"));
+    }
+    if !status.is_success() {
+        return Err(format!("{method}: HTTP {status}"));
+    }
+    body["result"]
+        .as_str()
+        .and_then(|result| u64::from_str_radix(result.strip_prefix("0x")?, 16).ok())
+        .ok_or_else(|| format!("{method}: the answer is not a JSON-RPC response"))
+}
+
 pub fn print_success(message: &str) {
     println!("[SUCCESS] {message}");
 }

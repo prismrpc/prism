@@ -2,7 +2,7 @@ use clap::Subcommand;
 use prism_core::{config::AppConfig, utils::mask_url};
 use std::path::Path;
 
-use super::utils::{print_error, print_info, print_success, CliResult};
+use super::utils::{call_rpc, print_error, print_info, print_success, CliResult};
 
 #[derive(Subcommand)]
 pub enum ConfigCommands {
@@ -286,34 +286,14 @@ async fn test_upstreams(file: &str, timeout: u64) -> CliResult<()> {
     for provider in &config.upstreams.providers {
         print!("Testing {}: ", provider.name);
 
-        let rpc_request = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "eth_blockNumber",
-            "params": [],
-            "id": 1
-        });
-
         let start = std::time::Instant::now();
-        let result = client
-            .post(&provider.https_url)
-            .header("Content-Type", "application/json")
-            .json(&rpc_request)
-            .send()
-            .await;
-
-        match result {
-            Ok(response) => {
-                let elapsed = start.elapsed();
-                if response.status().is_success() {
-                    println!("[OK] ({:.0}ms)", elapsed.as_millis());
-                    successful += 1;
-                } else {
-                    println!("[ERROR] HTTP {}", response.status());
-                    failed += 1;
-                }
+        match test_upstream(&client, &provider.https_url, provider.chain_id).await {
+            Ok(()) => {
+                println!("[OK] ({:.0}ms)", start.elapsed().as_millis());
+                successful += 1;
             }
             Err(e) => {
-                println!("[ERROR] Failed: {}", e.without_url());
+                println!("[ERROR] {e}");
                 failed += 1;
             }
         }
@@ -324,12 +304,23 @@ async fn test_upstreams(file: &str, timeout: u64) -> CliResult<()> {
     println!("  [ERROR] Failed: {failed}");
 
     if failed > 0 {
-        print_error("Some upstream providers are not responding correctly");
         print_info("Check your API keys and network connectivity");
-    } else {
-        print_success("All upstream providers are working correctly!");
+        return Err(super::utils::CliError::Network(format!(
+            "{failed} upstream providers are not responding correctly"
+        )));
     }
+    print_success("All upstream providers are working correctly!");
 
+    Ok(())
+}
+
+/// Checks that a provider answers and serves the configured chain.
+async fn test_upstream(client: &reqwest::Client, url: &str, chain_id: u64) -> Result<(), String> {
+    call_rpc(client, url, "eth_blockNumber").await?;
+    let served = call_rpc(client, url, "eth_chainId").await?;
+    if served != chain_id {
+        return Err(format!("serves chain {served} instead of {chain_id}"));
+    }
     Ok(())
 }
 
@@ -346,6 +337,62 @@ mod tests {
         for key in ["provider-key-123456789", "ws-key-123456789"] {
             assert!(!render_config(&config, false).contains(key));
             assert!(render_config(&config, true).contains(key));
+        }
+    }
+
+    /// Answers every request with this HTTP response, and `eth_chainId` with chain 1.
+    async fn start_provider(status: &'static str, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = Vec::new();
+                while !request.ends_with(b"}") {
+                    if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+                        break;
+                    }
+                }
+                let asks_for_chain = String::from_utf8_lossy(&request).contains("eth_chainId");
+                let body = if asks_for_chain {
+                    r#"{"result": "0x1"}"#
+                } else {
+                    body
+                };
+                let answer = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn test_upstreams_fails_if_a_provider_does_not_work() {
+        let block = r#"{"jsonrpc": "2.0", "id": 1, "result": "0x10"}"#;
+        let invalid_key = r#"{"error": {"code": -32000, "message": "invalid key"}}"#;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml").display().to_string();
+
+        for (status, body, chain_id, works) in [
+            ("200 OK", block, 1, true),
+            ("200 OK", block, 137, false),
+            ("200 OK", invalid_key, 1, false),
+            ("200 OK", "<html></html>", 1, false),
+            ("500 Internal Server Error", "", 1, false),
+        ] {
+            let url = start_provider(status, body).await;
+            let mut config = AppConfig::default();
+            config.upstreams.providers.truncate(1);
+            config.upstreams.providers[0].https_url = url;
+            config.upstreams.providers[0].chain_id = chain_id;
+            std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+
+            let result = test_upstreams(&path, 5).await;
+            assert_eq!(result.is_ok(), works, "{status} {body} on chain {chain_id}: {result:?}");
         }
     }
 
