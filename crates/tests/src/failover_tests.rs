@@ -396,6 +396,66 @@ async fn own_connection_limit_does_not_count_against_the_provider() {
     holding.abort();
 }
 
+#[tokio::test]
+async fn missing_data_is_looked_up_at_one_other_provider() {
+    let hash = json!([format!("0x{}", "ab".repeat(32))]);
+    let lookups = [
+        ("eth_getTransactionReceipt", hash.clone()),
+        ("eth_getTransactionByHash", hash.clone()),
+        ("eth_getBlockByHash", hash),
+        ("eth_getBlockByNumber", json!(["0x64", false])),
+    ];
+    for hedging in [false, true] {
+        for (method, params) in &lookups {
+            let a = Provider::start(Answer::Result(Value::Null)).await;
+            let b = Provider::start(Answer::Result(json!({"number": "0x64"}))).await;
+            let manager = manager(&[&a, &b]);
+            manager.update_hedge_config(HedgeConfig { enabled: hedging, ..HedgeConfig::default() });
+            manager.record_block_number("b", 100).await;
+            let request = JsonRpcRequest::new(*method, Some(params.clone()), json!(7));
+
+            let result = manager.send_request_auto(&request).await;
+
+            assert_eq!(served_by(&result), "b", "{method}, hedging: {hedging}");
+            assert_eq!((a.requests(), b.requests()), (1, 1), "{method}, hedging: {hedging}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn missing_data_stays_missing_if_no_other_provider_has_it() {
+    let request = JsonRpcRequest::new(
+        "eth_getTransactionReceipt",
+        Some(json!([format!("0x{}", "ab".repeat(32))])),
+        json!(7),
+    );
+    for other in [Answer::Result(Value::Null), Answer::Status(503), Answer::Hang] {
+        let a = Provider::start(Answer::Result(Value::Null)).await;
+        let (b, c) = (Provider::start(other).await, Provider::start(ok()).await);
+        let manager = manager(&[&a, &b, &c]);
+
+        let response = manager.send_request_auto(&request).await.unwrap();
+
+        assert!(response.error.is_none() && response.result.is_none_or(|r| r.is_null()));
+        assert_eq!(response.serving_upstream.as_deref(), Some("a"));
+        assert_eq!(c.requests(), 0, "only one other provider should be asked");
+    }
+}
+
+#[tokio::test]
+async fn blocks_above_the_tip_are_not_looked_up_twice() {
+    let a = Provider::start(Answer::Result(Value::Null)).await;
+    let b = Provider::start(Answer::Result(json!({"number": "0x65"}))).await;
+    let manager = manager(&[&a, &b]);
+    manager.record_block_number("a", 100).await;
+    manager.record_block_number("b", 100).await;
+    let request =
+        JsonRpcRequest::new("eth_getBlockByNumber", Some(json!(["0x65", false])), json!(7));
+
+    assert_eq!(served_by(&manager.send_request_auto(&request).await), "a");
+    assert_eq!(b.requests(), 0);
+}
+
 /// Runs a request with hedging. A backup is asked if the first provider needs more than 100 ms.
 async fn hedged(
     providers: &[&Provider],
