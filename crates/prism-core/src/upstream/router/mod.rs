@@ -211,3 +211,22 @@ pub fn extract_block_number(request: &JsonRpcRequest, response: &JsonRpcResponse
         _ => None,
     }
 }
+
+/// Whether an upstream says that something does not exist which another one may have.
+///
+/// Upstreams that lag behind or lack old data answer `null` for blocks, transactions and receipts
+/// that exist. Blocks above the known chain tip are not expected to exist, and clients that wait
+/// for the next block ask for them all the time.
+#[must_use]
+pub fn may_exist_elsewhere(request: &JsonRpcRequest, response: &JsonRpcResponse, tip: u64) -> bool {
+    if response.error.is_some() || response.result.as_ref().is_some_and(|r| !r.is_null()) {
+        return false;
+    }
+    match request.method.as_str() {
+        "eth_getBlockByHash" | "eth_getTransactionByHash" | "eth_getTransactionReceipt" => true,
+        "eth_getBlockByNumber" => {
+            extract_requested_block(request).is_some_and(|number| number <= tip)
+        }
+        _ => false,
+    }
+}
