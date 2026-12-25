@@ -3,10 +3,12 @@
 //! A mock provider counts the WebSocket connections it gets, and misbehaves in the ways that
 //! real providers do: it closes connections at once, or rejects the subscription.
 
+use crate::mock_infrastructure::BlockResponseBuilder;
 use futures_util::{SinkExt, StreamExt};
 use prism_core::{
-    config::{AppConfig, UpstreamProvider, UpstreamsConfig},
+    config::{AppConfig, CacheConfig, UpstreamProvider, UpstreamsConfig},
     runtime::{PrismRuntime, PrismRuntimeBuilder},
+    types::{CacheStatus, JsonRpcRequest},
     upstream::manager::CreateUpstreamRequest,
 };
 use serde_json::{json, Value};
@@ -103,13 +105,17 @@ async fn serve(socket: &mut WebSocketStream<TcpStream>, behavior: Behavior) {
 
 /// Starts a runtime with one provider. No HTTP requests are answered.
 fn start_runtime(ws_url: Option<&str>) -> PrismRuntime {
+    start_runtime_with("http://127.0.0.1:9/", ws_url, true)
+}
+
+fn start_runtime_with(https_url: &str, ws_url: Option<&str>, cache_enabled: bool) -> PrismRuntime {
     PrismRuntimeBuilder::new()
         .with_config(AppConfig {
             upstreams: UpstreamsConfig {
                 providers: vec![UpstreamProvider {
                     name: "provider".to_string(),
                     chain_id: 1,
-                    https_url: "http://127.0.0.1:9/".to_string(),
+                    https_url: https_url.to_string(),
                     wss_url: ws_url.map(String::from),
                     weight: 1,
                     timeout_seconds: 1,
@@ -117,6 +123,7 @@ fn start_runtime(ws_url: Option<&str>) -> PrismRuntime {
                     circuit_breaker_timeout_seconds: 1,
                 }],
             },
+            cache: CacheConfig { enabled: cache_enabled, ..Default::default() },
             ..Default::default()
         })
         .enable_websocket_subscriptions()
@@ -210,4 +217,53 @@ async fn test_shutdown_closes_connections() {
     within(2, "shutdown", runtime.shutdown()).await;
     eventually("the connection is still open", || provider.open() == 0).await;
     assert_eq!(provider.connections(), 1);
+}
+
+#[tokio::test]
+async fn test_cache_can_be_disabled() {
+    let hash = format!("0x{}", "11".repeat(32));
+    let block = BlockResponseBuilder::new(100).with_hash(&hash).with_parent_hash(&hash).build();
+    for enabled in [true, false] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut http = mockito::Server::new_async().await;
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": block}).to_string();
+        let counter = Arc::clone(&requests);
+        http.mock("POST", "/")
+            .match_body(mockito::Matcher::Regex("eth_getBlockByNumber".into()))
+            .with_body_from_request(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                body.clone().into()
+            })
+            .create_async()
+            .await;
+        let provider = Provider::start(Behavior::Announce).await;
+        let runtime = start_runtime_with(&http.url(), Some(&provider.url), enabled);
+
+        // An announced block is only fetched in advance to be cached
+        eventually("no block", || runtime.cache_manager().get_current_tip() == 100).await;
+        if enabled {
+            eventually("the block is not cached", || {
+                runtime.cache_manager().get_header_by_number(100).is_some()
+            })
+            .await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), usize::from(enabled));
+
+        for _ in 0..2 {
+            let request =
+                JsonRpcRequest::new("eth_getBlockByNumber", Some(json!(["0x64", false])), json!(1));
+            let response = runtime.proxy_engine().process_request(request).await.unwrap();
+            assert_eq!(response.result.unwrap()["hash"], json!(hash));
+            let expected = if enabled {
+                CacheStatus::Full
+            } else {
+                CacheStatus::Miss
+            };
+            assert_eq!(response.cache_status, Some(expected));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), if enabled { 1 } else { 2 });
+        runtime.shutdown().await;
+    }
 }

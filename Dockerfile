@@ -65,13 +65,10 @@ RUN chown prism:prism /usr/local/bin/prism-server /usr/local/bin/prism-cli
 USER prism
 
 # Environment configuration
-ENV PRISM_CONFIG=/app/config/config.toml \
-    RUST_LOG=info,prism_core=info,server=info
+ENV PRISM_CONFIG=/app/config/config.toml
 
-# Expose ports
-# 3030: Main RPC endpoint
-# 9090: Prometheus metrics
-EXPOSE 3030 9090
+# RPC endpoint, also serves /health and /metrics
+EXPOSE 3030
 
 # Health check using the /health endpoint
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \

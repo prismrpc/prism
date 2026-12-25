@@ -549,7 +549,8 @@ impl WebSocketHandler {
     /// Processes block data from a `newHeads` notification.
     ///
     /// Notifications are processed one after the other, as their order tells which block is the
-    /// current one. The full block is fetched in the background. Returns the block number.
+    /// current one. The full block is fetched in the background, unless the cache is disabled.
+    /// Returns the block number.
     async fn process_block_data(
         &self,
         result: &serde_json::Value,
@@ -568,6 +569,9 @@ impl WebSocketHandler {
                 upstream = %self.config.name,
                 "head is outdated, not fetching the block"
             );
+            return Some(head.number);
+        }
+        if !cache_manager.is_enabled() {
             return Some(head.number);
         }
 

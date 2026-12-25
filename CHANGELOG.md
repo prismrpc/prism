@@ -54,6 +54,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * In the library, `LoadBalancer::get_next_healthy_weighted`, `UpstreamSource` and `DynamicUpstreamRegistry::initialize_config_upstreams`, `is_config_upstream` and `get_source` no longer exist
 * `[consensus]`, `[scoring]` and `[hedging]` in the configuration apply. They used to have no effect. **If your configuration enables one of them, Prism now uses it**: consensus and hedging send more requests to your providers. All three are off by default
 * Prism does not start with invalid values in an enabled `[consensus]`, `[scoring]` or `[hedging]` section, for example a `min_count` above `max_count` or a method that Prism does not support
+* `cache.enabled = false` sends every request to a provider. It used to have no effect
+* `metrics.enabled = false` removes `/metrics`. It used to have no effect
+* `logging.level` applies if `RUST_LOG` is not set. It used to have no effect. The Docker image no longer sets `RUST_LOG`, so the level from your configuration applies there. Prism does not start with a level other than `trace`, `debug`, `info`, `warn`, `error` or `off`
+* `cache.cache_ttl_seconds` and `metrics.prometheus_port` are no longer in the example configurations. They never had an effect, and Prism logs a warning if they are set. `/metrics` is on the port of the RPC server, and the Docker files no longer publish port 9090
+* In the library, `cache_ttl_seconds` is an `Option`, and `AppConfig::cache_ttl_seconds()` no longer exists
 * In the library, `quorum::find_consensus` needs a function that ranks the upstreams, and scores use the block lag from the time when an upstream reported its newest block
 
 ### Added

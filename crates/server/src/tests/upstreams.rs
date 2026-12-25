@@ -265,6 +265,11 @@ async fn added_upstreams_are_restored_after_a_restart() {
     config.admin.dynamic_upstreams_file = String::new();
     let services = init_core_services(&config, &shutdown_tx).expect("start without a file");
     assert_eq!(names(&services), ["alchemy", "moved"]);
+    assert!(services.cache_manager.is_enabled());
+
+    config.cache.enabled = false;
+    let services = init_core_services(&config, &shutdown_tx).expect("start without a cache");
+    assert!(!services.cache_manager.is_enabled());
 }
 
 #[tokio::test]

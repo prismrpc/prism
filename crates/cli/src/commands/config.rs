@@ -148,7 +148,6 @@ fn render_config(config: &AppConfig, show_sensitive: bool) -> String {
     // Cache
     lines.push("\n[Cache]".to_string());
     lines.push(format!("  Enabled: {}", config.cache.enabled));
-    lines.push(format!("  TTL: {}s", config.cache.cache_ttl_seconds));
     lines.push(format!("  Retain Blocks: {}", config.cache.manager_config.retain_blocks));
 
     // Auth
@@ -163,9 +162,6 @@ fn render_config(config: &AppConfig, show_sensitive: bool) -> String {
     // Metrics
     lines.push("\n[Metrics]".to_string());
     lines.push(format!("  Enabled: {}", config.metrics.enabled));
-    if let Some(port) = config.metrics.prometheus_port {
-        lines.push(format!("  Prometheus Port: {port}"));
-    }
 
     // Logging
     lines.push("\n[Logging]".to_string());
@@ -214,7 +210,6 @@ circuit_breaker_timeout_seconds = 1
 
 [cache]
 enabled = true
-cache_ttl_seconds = 300
 retain_blocks = 1000
 
 [cache.manager_config]
@@ -251,7 +246,6 @@ database_url = "sqlite://db/auth.db"
 
 [metrics]
 enabled = true
-prometheus_port = 9090
 
 [logging]
 level = "info"
@@ -431,7 +425,6 @@ circuit_breaker_timeout_seconds = 1
 
 [cache]
 enabled = true
-cache_ttl_seconds = 300
 retain_blocks = 1000
 
 [cache.manager_config]
@@ -468,7 +461,6 @@ database_url = "sqlite://db/auth.db"
 
 [metrics]
 enabled = true
-prometheus_port = 9090
 
 [logging]
 level = "info"
