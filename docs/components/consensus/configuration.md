@@ -817,7 +817,7 @@ println!("New max_count: {}", updated_config.max_count);
 
 ## Validation Rules
 
-The consensus configuration should satisfy these invariants:
+If consensus is enabled, Prism does not start unless all of these are true:
 
 ```rust
 // min_count must not exceed max_count
@@ -830,8 +830,15 @@ assert!(config.max_count >= 1);
 // Timeout must be positive
 assert!(config.timeout_seconds > 0);
 
-// Penalty should be non-negative
+// Penalty must not be negative
 assert!(config.disagreement_penalty >= 0.0);
+
+// These must be positive, too
+assert!(config.max_concurrent_queries > 0);
+assert!(config.dispute_threshold != Some(0));
+
+// Prism must support all methods
+assert!(config.methods.iter().all(|method| is_method_allowed(method)));
 ```
 
 ## Common Configuration Mistakes

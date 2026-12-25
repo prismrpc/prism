@@ -463,12 +463,10 @@ println!("New quantile: {}", updated_config.latency_quantile);
 
 ## Validation Rules
 
-The hedging configuration should satisfy these invariants:
+If hedging is enabled, Prism does not start unless all of these are true:
 
 ```rust
-// Delays must be positive and ordered
-assert!(config.min_delay_ms > 0);
-assert!(config.max_delay_ms > 0);
+// Delays must be ordered
 assert!(config.min_delay_ms <= config.max_delay_ms);
 
 // Quantile must be in valid range

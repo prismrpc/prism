@@ -72,6 +72,40 @@ impl Default for ScoringConfig {
     }
 }
 
+impl ScoringConfig {
+    /// Checks the values. Without scoring they do not matter.
+    ///
+    /// # Errors
+    /// Returns a message that names the invalid setting.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        for (name, value) in [
+            ("window_seconds", self.window_seconds),
+            ("max_block_lag", self.max_block_lag),
+            ("top_n", self.top_n as u64),
+        ] {
+            if value == 0 {
+                return Err(format!("scoring.{name} must be greater than 0"));
+            }
+        }
+        let weights = &self.weights;
+        for (name, weight) in [
+            ("latency", weights.latency),
+            ("error_rate", weights.error_rate),
+            ("throttle_rate", weights.throttle_rate),
+            ("block_head_lag", weights.block_head_lag),
+            ("total_requests", weights.total_requests),
+        ] {
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(format!("scoring.weights.{name} must be 0 or greater"));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Weights for each scoring factor.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScoringWeights {

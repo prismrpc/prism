@@ -1,5 +1,6 @@
 //! Consensus configuration types and defaults.
 
+use crate::types::is_method_allowed;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -183,6 +184,40 @@ impl Default for ConsensusConfig {
 }
 
 impl ConsensusConfig {
+    /// Checks the values. Without consensus they do not matter.
+    ///
+    /// # Errors
+    /// Returns a message that names the invalid setting.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.min_count == 0 {
+            return Err("consensus.min_count must be greater than 0".to_string());
+        }
+        if self.min_count > self.max_count {
+            return Err("consensus.min_count must not exceed consensus.max_count".to_string());
+        }
+        if self.timeout_seconds == 0 {
+            return Err("consensus.timeout_seconds must be greater than 0".to_string());
+        }
+        if self.max_concurrent_queries == 0 {
+            return Err("consensus.max_concurrent_queries must be greater than 0".to_string());
+        }
+        if !self.disagreement_penalty.is_finite() || self.disagreement_penalty < 0.0 {
+            return Err("consensus.disagreement_penalty must be 0 or greater".to_string());
+        }
+        if self.dispute_threshold == Some(0) {
+            return Err("consensus.dispute_threshold must be greater than 0. Remove it to turn \
+                        this off"
+                .to_string());
+        }
+        if let Some(method) = self.methods.iter().find(|method| !is_method_allowed(method)) {
+            return Err(format!("consensus.methods contains '{method}', which is not supported"));
+        }
+        Ok(())
+    }
+
     /// Creates a [`MisbehaviorConfig`] from the consensus configuration.
     ///
     /// Returns the misbehavior config which can be used to initialize a [`MisbehaviorTracker`].

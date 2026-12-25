@@ -194,11 +194,11 @@ impl PrismRuntimeBuilder {
         ));
         debug!("Reorg manager initialized");
 
-        let max_concurrent = config.server.max_concurrent_requests;
         let upstream_manager = Arc::new(
             crate::upstream::UpstreamManagerBuilder::new()
                 .chain_state(chain_state.clone())
-                .concurrency_limit(max_concurrent)
+                .concurrency_limit(config.server.max_concurrent_requests)
+                .routing_config(&config)
                 .build()
                 .map_err(|e| RuntimeError::Initialization(e.to_string()))?,
         );
@@ -207,7 +207,7 @@ impl PrismRuntimeBuilder {
         }
         info!(
             endpoints_count = config.upstreams.providers.len(),
-            max_concurrent = max_concurrent,
+            max_concurrent = config.server.max_concurrent_requests,
             "Upstream manager initialized"
         );
         let health_checker = if self.options.enable_health_checker {
