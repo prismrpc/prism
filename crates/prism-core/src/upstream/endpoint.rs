@@ -6,7 +6,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{watch, RwLock};
+use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     cache::{reorg_manager::ReorgManager, CacheManager},
@@ -42,6 +42,17 @@ const HEALTH_HISTORY_SIZE: usize = 100;
 /// Health checks that occur within this window will use the cached value.
 const HEALTH_CACHE_TTL_MS: u64 = 100;
 
+/// How long an upstream is avoided, if there are others, after it reported a rate limit or took
+/// too long for an expensive request.
+const PAUSE_MS: u64 = 5_000;
+
+/// Milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
 /// Represents an upstream RPC endpoint with health tracking, circuit breaker protection,
 /// and WebSocket support for real-time chain updates.
 ///
@@ -57,14 +68,17 @@ pub struct UpstreamEndpoint {
     circuit_breaker: Arc<CircuitBreaker>,
     http_client: Arc<HttpClient>,
     websocket_handler: WebSocketHandler,
-    health_check_in_flight: AtomicBool,
-    health_check_result: Arc<RwLock<watch::Sender<Option<HealthCheckResult>>>>,
-    health_check_receiver: watch::Receiver<Option<HealthCheckResult>>,
+    /// Result of the last health check. Locked while a check is running
+    last_health_check: Mutex<Option<HealthCheckResult>>,
+    /// Number of finished health checks
+    health_checks_finished: AtomicU64,
     health_history: Arc<RwLock<VecDeque<HealthHistoryEntry>>>,
     /// Cached health status to avoid lock contention on every request
     cached_is_healthy: AtomicBool,
     /// Timestamp (ms since epoch) when cached health was last updated
     health_cache_time: AtomicU64,
+    /// Until when (ms since epoch) this upstream is avoided, see [`Self::should_be_avoided`]
+    avoid_until: AtomicU64,
 }
 
 impl UpstreamEndpoint {
@@ -81,28 +95,68 @@ impl UpstreamEndpoint {
 
         let websocket_handler = WebSocketHandler::new(config.clone(), http_client.clone());
 
-        let (health_check_tx, health_check_rx) = watch::channel(None);
-
         Self {
             config,
             health: Arc::new(RwLock::new(UpstreamHealth::default())),
             circuit_breaker,
             http_client,
             websocket_handler,
-            health_check_in_flight: AtomicBool::new(false),
-            health_check_result: Arc::new(RwLock::new(health_check_tx)),
-            health_check_receiver: health_check_rx,
+            last_health_check: Mutex::new(None),
+            health_checks_finished: AtomicU64::new(0),
             health_history: Arc::new(RwLock::new(VecDeque::with_capacity(HEALTH_HISTORY_SIZE))),
             cached_is_healthy: AtomicBool::new(false),
             health_cache_time: AtomicU64::new(0),
+            avoid_until: AtomicU64::new(0),
         }
+    }
+
+    /// Records what an error says about this upstream.
+    ///
+    /// Only failures of the upstream count towards opening its circuit breaker. Errors caused by
+    /// the request, rate limits and Prism's own concurrency limit do not.
+    ///
+    /// A timeout only counts if the method is cheap (`is_cheap`). A client can make calls and log
+    /// queries as expensive as it wants, and must not be able to block upstreams with them. After
+    /// such a timeout the upstream is avoided for a moment, and a health check has to find out if
+    /// it still works.
+    async fn record_error(&self, error: &UpstreamError, is_cheap: bool) {
+        if error.is_rate_limit() || (error.is_timeout() && !is_cheap) {
+            self.avoid_until.store(now_ms() + PAUSE_MS, Ordering::Relaxed);
+        } else if error.should_penalize_upstream() {
+            self.circuit_breaker.on_failure().await;
+            // An open circuit breaker has to apply to the next request already
+            self.invalidate_health_cache();
+        }
+    }
+
+    /// Returns `true` if this upstream reported a rate limit or took too long for an expensive
+    /// request in the last few seconds.
+    ///
+    /// It should only be used if there is no other upstream.
+    #[must_use]
+    pub fn should_be_avoided(&self) -> bool {
+        now_ms() < self.avoid_until.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` for methods that take about the same time for all parameters.
+    fn is_cheap_method(method: &str) -> bool {
+        matches!(
+            method,
+            "eth_blockNumber" |
+                "eth_chainId" |
+                "eth_gasPrice" |
+                "eth_getBlockByNumber" |
+                "eth_getBlockByHash" |
+                "eth_getTransactionByHash" |
+                "eth_getTransactionReceipt"
+        )
     }
 
     /// Sends a JSON-RPC request to this upstream endpoint.
     ///
     /// Checks the circuit breaker state before sending, applies method-specific timeouts,
-    /// and updates health metrics based on the response. Failed requests trigger circuit
-    /// breaker failure tracking.
+    /// and updates health metrics based on the response. Failures of the upstream count towards
+    /// opening its circuit breaker, errors caused by the request do not.
     ///
     /// # Errors
     ///
@@ -131,6 +185,7 @@ impl UpstreamEndpoint {
         }
 
         let start_time = std::time::Instant::now();
+        let is_cheap = Self::is_cheap_method(&request.method);
         let timeout = self.get_timeout_for_method(&request.method);
 
         let body = serde_json::to_vec(request).map_err(|e| {
@@ -144,10 +199,7 @@ impl UpstreamEndpoint {
         {
             Ok(bytes) => bytes,
             Err(e) => {
-                if matches!(&e, UpstreamError::HttpError(429, _)) {
-                    return Err(e);
-                }
-                self.circuit_breaker.on_failure().await;
+                self.record_error(&e, is_cheap).await;
                 return Err(e);
             }
         };
@@ -159,20 +211,15 @@ impl UpstreamEndpoint {
         let json_response: JsonRpcResponse = match serde_json::from_slice(&response_bytes) {
             Ok(r) => r,
             Err(e) => {
-                self.circuit_breaker.on_failure().await;
-                return Err(UpstreamError::InvalidResponse(format!("Invalid JSON: {e}")));
+                let error = UpstreamError::InvalidResponse(format!("Invalid JSON: {e}"));
+                self.record_error(&error, is_cheap).await;
+                return Err(error);
             }
         };
 
         if let Some(error) = &json_response.error {
             let rpc_error = UpstreamError::RpcError(error.code, error.message.clone());
-
-            if let Some(category) = rpc_error.rpc_category() {
-                if category.should_trigger_circuit_breaker() {
-                    self.circuit_breaker.on_failure().await;
-                }
-            }
-
+            self.record_error(&rpc_error, is_cheap).await;
             return Err(rpc_error);
         }
 
@@ -221,7 +268,7 @@ impl UpstreamEndpoint {
         {
             Ok(bytes) => bytes,
             Err(e) => {
-                self.circuit_breaker.on_failure().await;
+                self.record_error(&e, false).await;
                 return Err(e);
             }
         };
@@ -243,10 +290,7 @@ impl UpstreamEndpoint {
     pub async fn is_healthy(&self) -> bool {
         // Fast path: check cache first (lock-free)
         let cache_time = self.health_cache_time.load(Ordering::Relaxed);
-        let now_ms = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
-            .unwrap_or(0);
+        let now_ms = now_ms();
 
         if now_ms.saturating_sub(cache_time) < HEALTH_CACHE_TTL_MS {
             return self.cached_is_healthy.load(Ordering::Relaxed);
@@ -300,36 +344,27 @@ impl UpstreamEndpoint {
     ///
     /// Uses singleflight pattern to deduplicate concurrent health checks - if a check is
     /// already in-flight, callers will wait for and share the result instead of making
-    /// duplicate requests.
+    /// duplicate requests. If the running check is cancelled, one of the waiting callers starts
+    /// a new one.
     pub async fn health_check_with_block_number(&self) -> (bool, Option<u64>) {
-        if self
-            .health_check_in_flight
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            let mut receiver = self.health_check_receiver.clone();
-            if receiver.changed().await.is_ok() {
-                if let Some(result) = receiver.borrow().clone() {
-                    tracing::trace!(
-                        upstream = %self.config.name,
-                        "singleflight: reusing in-flight health check result"
-                    );
-                    return (result.is_healthy, result.block_number);
-                }
+        let finished = self.health_checks_finished.load(Ordering::Acquire);
+        let mut last_health_check = self.last_health_check.lock().await;
+
+        if self.health_checks_finished.load(Ordering::Acquire) != finished {
+            if let Some(result) = last_health_check.as_ref() {
+                tracing::trace!(
+                    upstream = %self.config.name,
+                    "singleflight: reusing in-flight health check result"
+                );
+                return (result.is_healthy, result.block_number);
             }
         }
 
-        let result = self.do_health_check().await;
+        let (is_healthy, block_number) = self.do_health_check().await;
+        *last_health_check = Some(HealthCheckResult { is_healthy, block_number });
+        self.health_checks_finished.fetch_add(1, Ordering::Release);
 
-        {
-            let sender = self.health_check_result.read().await;
-            let _ = sender
-                .send(Some(HealthCheckResult { is_healthy: result.0, block_number: result.1 }));
-        }
-
-        self.health_check_in_flight.store(false, Ordering::SeqCst);
-
-        result
+        (is_healthy, block_number)
     }
 
     /// Internal implementation of health check logic.
@@ -382,6 +417,15 @@ impl UpstreamEndpoint {
                 let latency_ms = start_time.elapsed().as_millis() as u64;
                 let cb_state = self.circuit_breaker.get_state().await;
                 let mut health = self.health.write().await;
+
+                // These say nothing about the health of the upstream: it refuses requests for a
+                // moment, or the request was never sent
+                if e.is_rate_limit() || matches!(e, UpstreamError::ConcurrencyLimit(_)) {
+                    let is_healthy = health.is_healthy;
+                    self.record_health_history(is_healthy, None, Some(e.to_string())).await;
+                    return (is_healthy, None);
+                }
+
                 health.error_count += 1;
                 if health.error_count >= 2 || cb_state == CircuitBreakerState::Open {
                     health.is_healthy = false;

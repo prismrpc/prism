@@ -210,20 +210,22 @@ let response_bytes = http_client.send_request(
 **Parameters**:
 - **`url`**: Upstream RPC endpoint URL
 - **`body`**: JSON-RPC request body as bytes (pre-serialized)
-- **`timeout`**: Per-request timeout (not including permit acquisition)
+- **`timeout`**: Timeout for all attempts together (not including permit acquisition)
 
 **Returns**: Response body as bytes on success
 
 **Errors**:
-- `UpstreamError::Timeout`: Permit acquisition or request timeout
-- `UpstreamError::ConcurrencyLimit`: Too many concurrent requests
+- `UpstreamError::Timeout`: The upstream did not answer in time
+- `UpstreamError::ConcurrencyLimit`: Too many concurrent requests, no permit in time
 - `UpstreamError::HttpError(status, text)`: Non-success HTTP status
-- `UpstreamError::Network`: Network or protocol error
+- `UpstreamError::ConnectionFailed`: Network or protocol error
+
+If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one.
 
 **Retry Logic** (lines 133, 175-227):
 - **Max retries**: 2
-- **Retry conditions**: Server errors (5xx) or network errors
-- **Backoff**: Exponential `100ms * 2^retry` (100ms, 200ms)
+- **Retry conditions**: Server errors (5xx) or network errors, but not timeouts
+- **Backoff**: Exponential `100ms * 2^retry` (200ms, 400ms)
 - **Fast failure**: Client errors (4xx) fail immediately without retry
 
 **Concurrency Control Algorithm** (lines 135-168):
@@ -249,8 +251,7 @@ let response_bytes = http_client.send_request(
    ```
    - Clones `Arc<Semaphore>` to get `OwnedSemaphorePermit`
    - Timeout wrapper prevents indefinite waiting
-   - Returns `UpstreamError::Timeout` on timeout
-   - Returns `UpstreamError::ConcurrencyLimit` if semaphore closed
+   - Returns `UpstreamError::ConcurrencyLimit` on timeout
 
 3. **RAII Guard Wrapping** (lines 167-168):
    ```rust
@@ -260,50 +261,11 @@ let response_bytes = http_client.send_request(
    - Guard holds permit until function returns (success or error)
    - Prevents resource leaks during early returns or panics
 
-**Request Execution** (lines 177-210):
-
-```rust
-loop {
-    let result = self.client
-        .post(url)
-        .header("content-type", "application/json")
-        .body(body.clone())
-        .timeout(timeout)
-        .send()
-        .await;
-
-    match result {
-        Ok(response) if response.status().is_success() => {
-            return response.bytes().await.map_err(UpstreamError::Network);
-        }
-        Ok(response) if response.status().is_server_error() && retries < MAX_RETRIES => {
-            retries += 1;
-            tokio::time::sleep(Duration::from_millis(100 * (1 << retries))).await;
-            continue;  // Retry
-        }
-        Ok(response) => {
-            let status = response.status().as_u16();
-            let text = response.text().await.unwrap_or_default();
-            return Err(UpstreamError::HttpError(status, text));
-        }
-        Err(_e) if retries < MAX_RETRIES => {
-            retries += 1;
-            tokio::time::sleep(Duration::from_millis(100 * (1 << retries))).await;
-            continue;  // Retry
-        }
-        Err(e) if e.is_timeout() => {
-            return Err(UpstreamError::Timeout);
-        }
-        Err(e) => {
-            return Err(UpstreamError::Network(e));
-        }
-    }
-}
-```
+**Request Execution**: see `send_with_retries()` in `http_client.rs`.
 
 **Key Behaviors**:
 - Body is cloned for retries (cheap for `bytes::Bytes` due to refcounting)
-- Timeout is per-attempt (each retry gets fresh timeout)
+- The timeout covers all attempts, and a request that timed out is not repeated
 - Successful responses return immediately
 - Server errors (5xx) trigger retry with exponential backoff
 - Network errors trigger retry up to max attempts
@@ -887,8 +849,7 @@ pub enum UpstreamError {
 
 **Error Types** (lines 4-25):
 
-1. **`Timeout`**: Request or permit acquisition timeout
-   - HTTP: Permit timeout or request timeout
+1. **`Timeout`**: Request timeout
    - WebSocket: N/A (no timeout on subscription)
 
 2. **`ConnectionFailed(String)`**: Connection establishment failed
@@ -921,20 +882,14 @@ pub enum UpstreamError {
    - Malformed JSON-RPC request
 
 10. **`ConcurrencyLimit(String)`**: Concurrency limit reached
-    - HTTP: Semaphore exhausted
-    - Field: URL being requested
+    - HTTP: No permit in time
 
 ### Error Context
 
 **HTTP Client Error Contexts**:
 ```rust
-// Timeout acquiring permit
-UpstreamError::Timeout
-// Logs: "HTTP client semaphore acquisition timeout for URL: {url} (available: {permits})"
-
-// Concurrency limit reached
-UpstreamError::ConcurrencyLimit(url)
-// Logs: "HTTP client concurrency limit reached for URL: {url} (available: {permits})"
+// No permit in time
+UpstreamError::ConcurrencyLimit("too many concurrent requests to upstreams")
 
 // HTTP status error
 UpstreamError::HttpError(500, "Internal Server Error")
@@ -943,7 +898,7 @@ UpstreamError::HttpError(500, "Internal Server Error")
 UpstreamError::Timeout  // from reqwest::Error::is_timeout()
 
 // Network error (other)
-UpstreamError::Network(e)
+UpstreamError::ConnectionFailed(description)
 ```
 
 **WebSocket Error Contexts**:
@@ -1122,10 +1077,10 @@ async fn fetch_with_retry(client: &HttpClient, url: &str, body: bytes::Bytes) ->
             Err("Request timed out".to_string())
         }
 
-        Err(UpstreamError::ConcurrencyLimit(url)) => {
+        Err(UpstreamError::ConcurrencyLimit(_)) => {
             // Too many concurrent requests - wait and retry
             tokio::time::sleep(Duration::from_millis(100)).await;
-            client.send_request(&url, body, Duration::from_secs(30))
+            client.send_request(url, body, Duration::from_secs(30))
                 .await
                 .map_err(|e| e.to_string())
         }

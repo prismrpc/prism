@@ -104,8 +104,19 @@ Sends a single JSON-RPC request to the upstream provider with circuit breaker pr
 
 **Circuit Breaker Behavior:**
 - Returns `UpstreamError::CircuitBreakerOpen` immediately if circuit is open
-- Records failure on error (HTTP error, invalid response, or RPC error)
+- Records a failure if the error is the upstream's fault, see [Failover](./upstream_router.md#failover)
 - Records success on valid response
+
+**Timeouts:**
+
+| Methods | Timeout |
+|---------|---------|
+| `eth_blockNumber`, `eth_chainId`, `eth_gasPrice` | 5 seconds |
+| `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt` | 10 seconds |
+| `eth_getLogs` | 30 seconds |
+| All others | `timeout_seconds` of the upstream |
+
+The timeout includes the retries after connection errors and HTTP 5xx answers.
 
 **Location:** Line 47-110 in `endpoint.rs`
 
@@ -214,6 +225,9 @@ Performs an active health check by sending an `eth_blockNumber` request.
 - Increments `error_count`
 - Sets `is_healthy = false` if `error_count >= 2` OR circuit breaker is open
 - Logs warning with error details
+- Keeps the previous health if the upstream reports a rate limit, or if Prism's own limit for concurrent requests is reached
+
+Simultaneous calls share one check. If the caller that runs the check is cancelled, the next one starts a new check.
 
 **Location:** Line 177-221 in `endpoint.rs`
 

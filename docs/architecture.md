@@ -127,9 +127,8 @@ prism-core/src/
 │   ├── scoring.rs                  # ScoringEngine (multi-factor upstream ranking)
 │   ├── hedging.rs                  # HedgeExecutor (tail latency optimization)
 │   ├── router/
-│   │   ├── mod.rs                  # Router trait and implementations
-│   │   ├── smart.rs                # SmartRouter (consensus/hedging/scoring)
-│   │   └── simple.rs               # SimpleRouter (basic load balancing)
+│   │   ├── mod.rs                  # RoutingContext
+│   │   └── smart.rs                # SmartRouter (consensus/hedging/scoring, failover)
 │   ├── consensus/
 │   │   ├── mod.rs                  # Consensus module exports
 │   │   ├── engine.rs               # ConsensusEngine (multi-upstream validation)

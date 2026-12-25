@@ -130,6 +130,7 @@ impl MetricsState for UpstreamError {
                     RpcErrorCategory::RateLimit => "rpc_rate_limit",
                     RpcErrorCategory::ParseError => "rpc_parse_error",
                     RpcErrorCategory::ExecutionError => "rpc_execution_error",
+                    RpcErrorCategory::RequestError => "rpc_request_error",
                 }
             }
             Self::Network(_) => "network_error",
@@ -151,6 +152,7 @@ impl MetricsState for UpstreamError {
                 match RpcErrorCategory::from_code_and_message(*code, message) {
                     RpcErrorCategory::ClientError |
                     RpcErrorCategory::ExecutionError |
+                    RpcErrorCategory::RequestError |
                     RpcErrorCategory::RateLimit => 0.5,
                     RpcErrorCategory::ProviderError | RpcErrorCategory::ParseError => 1.0,
                 }

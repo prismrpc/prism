@@ -466,8 +466,6 @@ Controls upstream forwarding behavior:
 
 ```rust
 UpstreamManagerConfig {
-    max_retries: 1,                         // Retry attempts
-    retry_delay_ms: 1000,                   // Delay between retries
     circuit_breaker_threshold: 2,           // Errors before opening circuit
     circuit_breaker_timeout_seconds: 60,    // Circuit reset timeout
 }

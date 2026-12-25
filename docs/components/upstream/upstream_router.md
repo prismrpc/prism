@@ -4,35 +4,9 @@
 
 ## Overview
 
-The upstream router module provides a trait-based architecture for implementing different request routing strategies. It allows clean separation of concerns between routing logic and upstream management, enabling easy testing and evolution of routing approaches.
-
-The router system offers two main implementations:
-1. **SimpleRouter** - Basic round-robin routing with response-time awareness
-2. **SmartRouter** - Intelligent routing with automatic strategy selection based on configuration
+The upstream router module decides which upstream answers a request. The `SmartRouter` selects a strategy based on the configuration: consensus, scoring, hedging or response time. If an upstream fails, it sends the request to the next one.
 
 ## Architecture
-
-### RequestRouter Trait
-
-**Location**: Lines 89-113 in router/mod.rs
-
-```rust
-#[async_trait]
-pub trait RequestRouter: Send + Sync {
-    async fn route(
-        &self,
-        request: &JsonRpcRequest,
-        ctx: &RoutingContext,
-    ) -> Result<JsonRpcResponse, UpstreamError>;
-
-    fn name(&self) -> &'static str;
-}
-```
-
-The `RequestRouter` trait defines the interface for all routing implementations. Each router must:
-- Implement `route()` to select upstream(s) and return a response
-- Provide a human-readable `name()` for logging and debugging
-- Be `Send + Sync` for safe concurrent usage
 
 ### RoutingContext
 
@@ -56,7 +30,7 @@ The `RoutingContext` aggregates all dependencies needed for routing decisions, a
 
 **Location**: Lines 61-81
 
-Returns healthy upstreams filtered by block availability if the request targets a specific block number. Falls back to all healthy upstreams if block-specific filtering returns empty (prevents spurious errors during reorgs).
+Returns healthy upstreams filtered by block availability if the request targets a specific block number. Falls back to all healthy upstreams if block-specific filtering returns empty (prevents spurious errors during reorgs). Upstreams that should be avoided at the moment come last, see [Failover](#failover).
 
 ```rust
 let capable = ctx.get_capable_upstreams(request).await;
@@ -74,64 +48,32 @@ if !ctx.has_healthy_upstreams().await {
 }
 ```
 
-## SimpleRouter
+## Failover
 
-**Location**: `crates/prism-core/src/upstream/router/simple.rs`
+**Location**: `route_with_failover()` in `router/smart.rs`
 
-The `SimpleRouter` provides basic response-time-based routing. It's the fallback strategy when more sophisticated routing (consensus, scoring, hedging) is not configured.
+With scoring and with response-time selection, a request that fails because of the upstream is sent to the next one. Clients only see an error if all attempts fail.
 
-### Architecture
+- At most 3 upstreams are tried for one request, each of them once
+- Each upstream has its own timeout for the method, see [Upstream Endpoint](./upstream_endpoint_health.md#single-request). After 45 seconds, no further upstream is tried
+- If all attempts fail, the client gets the last error
 
-```
-Request → SimpleRouter
-    ↓
-Select upstream by response time (LoadBalancer)
-    ↓
-Send request with timeout
-    ↓
-Record metrics (success/error/throttle)
-    ↓
-Return response
-```
+| Error | Next upstream | Counts towards the circuit breaker and the score |
+|-------|---------------|--------------------------------------------------|
+| Connection error, invalid response | Yes | Yes |
+| HTTP errors, also 401, 403 and 404 | Yes | Yes |
+| JSON-RPC `-32603` and messages such as "internal server error" | Yes | Yes |
+| Timeout of a cheap method, such as `eth_blockNumber` or `eth_getBlockByNumber` | Yes | Yes |
+| Timeout of other methods, such as `eth_call` or `eth_getLogs` | Yes | Score only. The upstream is avoided for 5 seconds, and a health check finds out if it still works |
+| HTTP 429, JSON-RPC `-32005` or messages about a rate limit | Yes | No. The upstream is avoided for 5 seconds, and its throttle rate rises |
+| Reverts, invalid parameters, unknown methods | No | No |
+| Data or ranges that the upstream does not serve, such as "header not found", "missing trie node" or "query returned more than 10000 results" | No | No |
+| Other JSON-RPC errors | No | No |
+| Prism's own limit for concurrent requests | No | No |
 
-### Implementation
+An upstream that is avoided still gets requests if there is no other one.
 
-**Key Method**: `route()` (lines 34-76 in simple.rs)
-
-**Algorithm**:
-1. Get next upstream by response time from `LoadBalancer`
-2. Send request with 15-second timeout
-3. Record latency and outcome to `ScoringEngine`
-4. Extract and record block number if available
-5. Return response or error
-
-**Error Handling**:
-- HTTP 429 errors → `record_throttle()`
-- Other errors → `record_error()`
-- Success → `record_success()` with latency
-
-### When to Use
-
-SimpleRouter is appropriate for:
-- Development environments
-- Simple deployments without advanced features
-- Fallback when all other routing strategies are disabled
-- Testing and debugging routing behavior
-
-### Example Usage
-
-```rust
-use prism_core::upstream::router::{SimpleRouter, RoutingContext};
-
-let router = SimpleRouter::new();
-let response = router.route(&request, &ctx).await?;
-```
-
-### Performance
-
-- **Latency**: Single upstream request + metric recording (~5-10µs overhead)
-- **Throughput**: Limited by upstream capacity
-- **Load Pattern**: Round-robin based on average response time
+Errors that depend on the request do not count towards the circuit breaker, because a single client could take all upstreams out of rotation with them. The exception is `-32603`, which providers use for their own failures.
 
 ## SmartRouter
 
@@ -196,8 +138,8 @@ Used when scoring is enabled to select the best-performing upstream based on com
 1. Get capable upstreams for the request
 2. Select top-N upstreams by score
 3. Pick best from top-N using `LoadBalancer`
-4. Send request with 15-second timeout
-5. Record metrics based on outcome
+4. Send the request and record metrics based on the outcome
+5. If the upstream failed, continue with the next one, see [Failover](#failover)
 6. Return response
 
 **When Active**:
@@ -304,7 +246,7 @@ Fallback strategy when all other approaches are disabled or not applicable.
              │ No
              ▼
     ┌────────────────┐
-    │ Scoring        │───Yes──► route_with_scoring()
+    │ Scoring        │───Yes──► route_with_failover()
     │ enabled?       │
     └────────┬───────┘
              │ No
@@ -316,8 +258,8 @@ Fallback strategy when all other approaches are disabled or not applicable.
              │ No
              ▼
     ┌────────────────┐
-    │ Simple routing │
-    │ (fallback)     │
+    │ Response time, │
+    │ with failover  │
     └────────────────┘
 ```
 
@@ -459,26 +401,14 @@ Extracts block number from JSON-RPC responses for metric recording.
 
 ## Error Categorization
 
-The router uses sophisticated error categorization to determine scoring penalties:
+`record_outcome()` updates the score of an upstream after each request:
 
 ```rust
-match error {
-    UpstreamError::HttpError(429, _) => {
-        // HTTP 429: Rate limit
-        scoring_engine.record_throttle(&upstream_name).await;
-    }
-    UpstreamError::RpcError(code, message) => {
-        let category = RpcErrorCategory::from_code_and_message(*code, message);
-        if matches!(category, RpcErrorCategory::RateLimit) {
-            scoring_engine.record_throttle(&upstream_name).await;
-        } else if category.should_penalize_upstream() {
-            scoring_engine.record_error(&upstream_name).await;
-        }
-        // Client errors and execution errors don't affect scoring
-    }
-    _ => {
-        scoring_engine.record_error(&upstream_name).await;
-    }
+match result {
+    Ok(response) => { /* record latency and block number */ }
+    Err(e) if e.is_rate_limit() => scoring_engine.record_throttle(upstream_name),
+    Err(e) if e.should_penalize_upstream() => scoring_engine.record_error(upstream_name),
+    Err(_) => {} // Not the upstream's fault
 }
 ```
 
@@ -487,27 +417,15 @@ match error {
 - **Upstream Errors** → Error penalty (linear)
 - **Client Errors** → No penalty (user's fault)
 - **Execution Errors** → No penalty (transaction reverted, not upstream issue)
+- **Request Errors** → No penalty (data or range that the upstream does not serve, or an error that Prism does not recognize)
 
 ## Testing
 
-### Router Tests
+### Failover Tests
 
-**Location**: Lines 84-92 in simple.rs, 294-301 in smart.rs
+**Location**: `crates/tests/src/failover_tests.rs`
 
-Basic tests verify router names:
-```rust
-#[test]
-fn test_simple_router_name() {
-    let router = SimpleRouter::new();
-    assert_eq!(router.name(), "simple");
-}
-
-#[test]
-fn test_smart_router_name() {
-    let router = SmartRouter::new();
-    assert_eq!(router.name(), "smart");
-}
-```
+These tests run Prism against providers that fail, hang or limit requests.
 
 ### Priority Tests
 
@@ -558,23 +476,6 @@ cargo test -p prism-core router:: -- --nocapture
 
 ## Usage Examples
 
-### Basic SimpleRouter Usage
-
-```rust
-use prism_core::upstream::router::{SimpleRouter, RoutingContext};
-
-let router = SimpleRouter::new();
-let ctx = RoutingContext::new(
-    load_balancer,
-    scoring_engine,
-    consensus_engine,
-    hedger,
-    chain_state,
-);
-
-let response = router.route(&request, &ctx).await?;
-```
-
 ### SmartRouter with Full Configuration
 
 ```rust
@@ -587,40 +488,7 @@ let router = SmartRouter::new();
 let response = router.route(&request, &ctx).await?;
 ```
 
-### Custom Router Implementation
-
-```rust
-use async_trait::async_trait;
-use prism_core::upstream::router::{RequestRouter, RoutingContext};
-
-struct CustomRouter;
-
-#[async_trait]
-impl RequestRouter for CustomRouter {
-    async fn route(
-        &self,
-        request: &JsonRpcRequest,
-        ctx: &RoutingContext,
-    ) -> Result<JsonRpcResponse, UpstreamError> {
-        // Custom routing logic
-        let upstream = ctx.load_balancer.get_next_healthy_by_response_time().await?;
-        upstream.send_request(request).await
-    }
-
-    fn name(&self) -> &'static str {
-        "custom"
-    }
-}
-```
-
 ## Performance Considerations
-
-### SimpleRouter
-
-- **Overhead**: ~5-10µs per request (metric recording)
-- **Latency**: Single upstream request
-- **Throughput**: Limited by upstream capacity
-- **Memory**: Minimal (~16 bytes for router state)
 
 ### SmartRouter - Consensus Mode
 
@@ -655,8 +523,6 @@ impl RequestRouter for CustomRouter {
 
 ## References
 
-- **Router Trait**: `crates/prism-core/src/upstream/router/mod.rs` (lines 89-113)
 - **RoutingContext**: `crates/prism-core/src/upstream/router/mod.rs` (lines 24-87)
-- **SimpleRouter**: `crates/prism-core/src/upstream/router/simple.rs` (lines 1-93)
 - **SmartRouter**: `crates/prism-core/src/upstream/router/smart.rs` (lines 1-618)
 - **Priority Tests**: `crates/prism-core/src/upstream/router/smart.rs` (lines 312-617)
