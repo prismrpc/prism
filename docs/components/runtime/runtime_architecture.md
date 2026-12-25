@@ -222,20 +222,16 @@ let websocket_task = if enable_websocket_subscriptions {
 };
 ```
 
-**WebSocket Task Implementation:** Lines 171-287 in `lifecycle.rs` (method `start_websocket_subscriptions`)
+**WebSocket Task Implementation:** `start_head_subscriptions` in `upstream/subscriptions.rs`. The server uses the same function.
 
 The WebSocket task:
-1. Finds all upstreams with WebSocket support (lines 182-194)
-2. Spawns a subscription task per upstream (lines 198-268)
-3. Each task:
-   - Checks failure tracker before connecting (lines 221-228)
-   - Subscribes to `newHeads` events (lines 230-259)
-   - On new block: updates cache tip, checks for reorgs
-   - On error: exponential backoff with max 60s delay (lines 254-257)
-   - Records failures for circuit breaker (line 252)
-   - Respects shutdown signal (lines 208-215)
+1. Runs one subscription per upstream with a WebSocket URL
+2. Starts and stops subscriptions when upstreams are added, changed or removed
+3. Connects again when a connection ends: after one second if it worked, otherwise after a delay that doubles with each failure, up to 60 seconds
+4. Pauses attempts while the failure tracker says so
+5. Closes all connections on the shutdown signal
 
-The task uses `tokio::select!` to handle both subscription events and shutdown signals concurrently.
+[WebSocket Client](../upstream/upstream_clients.md#websocket-client) describes when a connection is given up.
 
 ### Shutdown Sequence
 
@@ -285,20 +281,19 @@ When `shutdown()` is called:
 
 ### Wait for Shutdown
 
-**wait_for_shutdown() method:** Lines 163-168 in `lifecycle.rs`
-
 The `wait_for_shutdown()` method provides server-style lifecycle:
 
 ```rust
-pub async fn wait_for_shutdown(self) {
-    let mut shutdown_rx = self.shutdown_tx.subscribe();
-    let _ = shutdown_rx.recv().await;
-    info!("Shutdown signal received, runtime terminating");
+pub async fn wait_for_shutdown(mut self) {
+    tokio::select! {
+        () = shutdown_signal() => {}
+        _ = self.shutdown_rx.recv() => {}
+    }
     self.shutdown().await;
 }
 ```
 
-This blocks until an external signal triggers shutdown, then performs cleanup.
+This blocks until Ctrl+C, SIGTERM or a `ShutdownHandle`, then performs cleanup.
 
 ### Design Decisions
 
@@ -510,8 +505,7 @@ Example:
 // If metrics init fails:
 let runtime = PrismRuntimeBuilder::new()
     .with_config(config)
-    .build()
-    .await?;  // ← Error returned here
+    .build()?;  // ← Error returned here
 
 // No other components created yet
 // No cleanup needed

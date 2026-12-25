@@ -174,6 +174,7 @@ impl PrismRuntimeBuilder {
         let mut cache_config = config.cache.manager_config.clone();
         if !self.options.enable_cache_cleanup {
             cache_config.enable_auto_cleanup = false;
+            cache_config.cleanup_every_n_blocks = 0;
         }
         let cache_manager = Arc::new(
             CacheManager::new(&cache_config, chain_state.clone())

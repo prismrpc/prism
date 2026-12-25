@@ -45,6 +45,14 @@ pub struct InflightFetch {
     pub started_at: Instant,
 }
 
+impl InflightFetch {
+    /// Returns whether a task is fetching the block or waiting for it. Permits and waiting tasks
+    /// have their own reference to the semaphore.
+    pub(crate) fn is_in_use(&self) -> bool {
+        Arc::strong_count(&self.semaphore) > 1
+    }
+}
+
 /// RAII guard for fetch operations that ensures cleanup on drop.
 ///
 /// # Cleanup Architecture
@@ -116,8 +124,9 @@ pub struct FetchGuard {
     cleanup_tx: mpsc::UnboundedSender<CleanupRequest>,
     /// Block number for this guard
     block: u64,
-    /// Semaphore permit (dropped after cleanup request is sent)
-    _permit: OwnedSemaphorePermit,
+    /// Semaphore permit. It is dropped before the cleanup request is sent, because the cleanup
+    /// keeps entries that are in use.
+    permit: Option<OwnedSemaphorePermit>,
     /// Whether we hold the fetch lock (`blocks_being_fetched` entry)
     has_fetch_lock: bool,
 }
@@ -140,7 +149,7 @@ impl FetchGuard {
         permit: OwnedSemaphorePermit,
         has_fetch_lock: bool,
     ) -> Self {
-        Self { cleanup_tx, block, _permit: permit, has_fetch_lock }
+        Self { cleanup_tx, block, permit: Some(permit), has_fetch_lock }
     }
 
     /// Returns the block number this guard is protecting.
@@ -152,6 +161,8 @@ impl FetchGuard {
 
 impl Drop for FetchGuard {
     fn drop(&mut self) {
+        drop(self.permit.take());
+
         // C-CONCUR-2 FIX: Channel-based cleanup instead of task spawning
         //
         // Send cleanup request through channel to dedicated worker task.

@@ -11,7 +11,7 @@ use crate::{
     utils::mask_url,
 };
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 use tracing::info;
 
 /// Manages upstream RPC endpoints with load balancing, retries, and circuit breaking.
@@ -55,6 +55,7 @@ pub struct UpstreamManager {
     routing_context: Arc<RoutingContext>,
     router: Arc<SmartRouter>,
     dynamic_registry: Arc<DynamicUpstreamRegistry>,
+    upstreams_changed: watch::Sender<()>,
 }
 
 /// Configuration for the `UpstreamManager`.
@@ -133,6 +134,7 @@ impl UpstreamManager {
             routing_context,
             router,
             dynamic_registry,
+            upstreams_changed: watch::Sender::new(()),
         }
     }
 
@@ -140,6 +142,12 @@ impl UpstreamManager {
     pub fn add_upstream(&self, config: UpstreamConfig) {
         info!(name = %config.name, url = %mask_url(&config.url), "adding upstream endpoint");
         self.load_balancer.add_upstream(config, self.http_client.clone());
+        self.upstreams_changed.send_replace(());
+    }
+
+    /// Returns a receiver that is notified when upstreams are added, changed or removed.
+    pub(crate) fn watch_upstreams(&self) -> watch::Receiver<()> {
+        self.upstreams_changed.subscribe()
     }
 
     /// Removes an upstream endpoint by name.
@@ -148,6 +156,7 @@ impl UpstreamManager {
     pub fn remove_upstream(&self, name: &str) {
         info!(name = %name, "removing upstream endpoint");
         self.load_balancer.remove_upstream(name);
+        self.upstreams_changed.send_replace(());
 
         // Clean up tracking data
         self.scoring_engine.remove_metrics(name);
@@ -160,7 +169,9 @@ impl UpstreamManager {
     /// Returns true if the upstream was found and updated, false otherwise.
     pub fn update_upstream(&self, name: &str, config: UpstreamConfig) -> bool {
         info!(name = %name, url = %mask_url(&config.url), weight = config.weight, "updating upstream endpoint");
-        self.load_balancer.update_upstream(name, config, self.http_client.clone())
+        let updated = self.load_balancer.update_upstream(name, config, self.http_client.clone());
+        self.upstreams_changed.send_replace(());
+        updated
     }
 
     /// Returns all upstream endpoints, both healthy and unhealthy.
@@ -524,6 +535,7 @@ impl UpstreamManager {
             .map_err(UpstreamError::InvalidRequest)?;
 
         // Create UpstreamConfig for load balancer
+        let supports_websocket = request.ws_url.is_some();
         let upstream_config = UpstreamConfig {
             name: Arc::from(request.name.as_str()),
             url: request.url,
@@ -531,7 +543,7 @@ impl UpstreamManager {
             weight: request.weight,
             chain_id: request.chain_id,
             timeout_seconds: request.timeout_seconds,
-            supports_websocket: false,           // TODO: detect from ws_url
+            supports_websocket,
             circuit_breaker_threshold: 5,        // Default
             circuit_breaker_timeout_seconds: 60, // Default
         };

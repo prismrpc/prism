@@ -41,6 +41,9 @@ mod defaults {
     pub const BLOCK_LAG_WEIGHT: f64 = 2.0;
 }
 
+const HTTP_SCHEMES: [&str; 2] = ["http", "https"];
+const WS_SCHEMES: [&str; 2] = ["ws", "wss"];
+
 /// Minimum allowed upstream weight.
 const MIN_UPSTREAM_WEIGHT: u32 = 1;
 /// Maximum allowed upstream weight.
@@ -50,17 +53,19 @@ const MAX_UPSTREAM_NAME_LENGTH: usize = 128;
 
 /// Validates an upstream URL for security (SSRF protection).
 ///
-/// Only allows http and https schemes to prevent file://, ftp://, or other
+/// Only allows the given schemes to prevent file://, ftp://, or other
 /// potentially dangerous URL schemes.
-fn validate_url(url: &str) -> Result<(), String> {
+fn validate_url(url: &str, schemes: [&str; 2]) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
 
-    match parsed.scheme() {
-        "http" | "https" => Ok(()),
-        scheme => {
-            Err(format!("Invalid URL scheme '{scheme}'. Only 'http' and 'https' are allowed."))
-        }
+    if schemes.contains(&parsed.scheme()) {
+        return Ok(());
     }
+    let [first, second] = schemes;
+    Err(format!(
+        "Invalid URL scheme '{}'. Only '{first}' and '{second}' are allowed.",
+        parsed.scheme()
+    ))
 }
 
 /// Validates an upstream name.
@@ -211,7 +216,7 @@ pub async fn list_upstreams(State(state): State<AdminState>) -> impl IntoRespons
             block_lag,
             requests_handled: extracted_metrics.requests_handled,
             weight: config.weight,
-            ws_connected: config.supports_websocket && config.ws_url.is_some(),
+            ws_connected: u.is_websocket_connected(),
         });
     }
 
@@ -280,7 +285,7 @@ pub async fn get_upstream(
         block_lag,
         requests_handled: extracted_metrics.requests_handled,
         weight: config.weight,
-        ws_connected: config.supports_websocket && config.ws_url.is_some(),
+        ws_connected: u.is_websocket_connected(),
     };
 
     Ok(Json(upstream))
@@ -352,7 +357,7 @@ pub async fn get_upstream_metrics(
         block_lag,
         requests_handled: extracted_metrics.requests_handled,
         weight: config.weight,
-        ws_connected: config.supports_websocket && config.ws_url.is_some(),
+        ws_connected: u.is_websocket_connected(),
     };
 
     // Scoring breakdown from actual scoring engine
@@ -917,9 +922,9 @@ pub async fn create_upstream(
 
     // Validate input
     validate_name(&request.name).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    validate_url(&request.url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    validate_url(&request.url, HTTP_SCHEMES).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if let Some(ref ws_url) = request.ws_url {
-        validate_url(ws_url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        validate_url(ws_url, WS_SCHEMES).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
     validate_weight(request.weight).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
@@ -999,7 +1004,7 @@ pub async fn update_upstream(
         validate_name(name).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
     if let Some(ref url) = request.url {
-        validate_url(url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        validate_url(url, HTTP_SCHEMES).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
     if let Some(weight) = request.weight {
         validate_weight(weight).map_err(|e| (StatusCode::BAD_REQUEST, e))?;

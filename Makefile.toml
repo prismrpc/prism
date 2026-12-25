@@ -36,7 +36,7 @@ args = ["clippy", "--lib", "--bins", "--all-features", "--", "-W", "clippy::peda
 [tasks.clippy-tests]
 description = "Run clippy on tests"
 command = "cargo"
-args = ["clippy", "--lib", "--bins", "--tests", "--all-features", "--", "-W", "clippy::pedantic", "-D", "warnings"]
+args = ["clippy", "--lib", "--bins", "--tests", "--examples", "--all-features", "--", "-W", "clippy::pedantic", "-D", "warnings"]
 
 [tasks.clippy-all]
 description = "Run clippy on everything including benchmarks"

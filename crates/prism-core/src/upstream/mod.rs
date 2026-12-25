@@ -66,6 +66,7 @@ pub mod manager;
 pub mod misbehavior;
 pub mod router;
 pub mod scoring;
+pub mod subscriptions;
 pub mod websocket;
 
 pub use builder::{BuilderError, UpstreamManagerBuilder};
@@ -90,4 +91,5 @@ pub use manager::{
 pub use misbehavior::{MisbehaviorConfig, MisbehaviorStats, MisbehaviorTracker};
 pub use router::{RoutingContext, SmartRouter};
 pub use scoring::{ScoringConfig, ScoringEngine, ScoringWeights, UpstreamMetrics, UpstreamScore};
+pub use subscriptions::start_head_subscriptions;
 pub use websocket::{WebSocketFailureTracker, WebSocketHandler};

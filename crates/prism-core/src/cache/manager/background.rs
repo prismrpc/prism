@@ -50,8 +50,8 @@ use tracing::{debug, info, trace, warn};
 /// * `shutdown_rx` - Broadcast receiver for shutdown signal
 pub(crate) async fn run_cleanup_worker(
     mut cleanup_rx: mpsc::UnboundedReceiver<CleanupRequest>,
-    inflight: DashMap<u64, InflightFetch>,
-    blocks_being_fetched: DashSet<u64>,
+    inflight: Arc<DashMap<u64, InflightFetch>>,
+    blocks_being_fetched: Arc<DashSet<u64>>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
     // Batch buffer to reduce lock acquisition frequency
@@ -103,7 +103,8 @@ pub(crate) async fn run_cleanup_worker(
 
 /// Processes a batch of cleanup requests efficiently.
 ///
-/// Batching reduces lock contention by acquiring `DashMap` shard locks fewer times.
+/// Batching reduces lock contention by acquiring `DashMap` shard locks fewer times. Entries that
+/// other tasks still use are kept, these tasks send their own request.
 #[inline]
 pub(crate) fn process_cleanup_batch(
     inflight: &DashMap<u64, InflightFetch>,
@@ -111,7 +112,7 @@ pub(crate) fn process_cleanup_batch(
     batch: &mut Vec<CleanupRequest>,
 ) {
     for req in batch.drain(..) {
-        inflight.remove(&req.block);
+        inflight.remove_if(&req.block, |_, fetch| !fetch.is_in_use());
         if req.release_fetch_lock {
             blocks_being_fetched.remove(&req.block);
         }
@@ -129,8 +130,8 @@ pub(crate) fn process_cleanup_batch(
 /// * `blocks_being_fetched` - Set of blocks currently being fetched
 /// * `shutdown_rx` - Broadcast receiver for shutdown signal
 pub async fn run_inflight_cleanup(
-    inflight: DashMap<u64, InflightFetch>,
-    blocks_being_fetched: DashSet<u64>,
+    inflight: Arc<DashMap<u64, InflightFetch>>,
+    blocks_being_fetched: Arc<DashSet<u64>>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(60)); // 60s intervals
@@ -144,7 +145,7 @@ pub async fn run_inflight_cleanup(
                 let mut to_remove = Vec::new();
 
                 // Cleanup inflight fetches
-                for entry in &inflight {
+                for entry in inflight.iter() {
                     let elapsed = now.duration_since(entry.value().started_at);
                     if elapsed > stale_threshold {
                         to_remove.push(*entry.key());

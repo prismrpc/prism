@@ -94,8 +94,8 @@ pub struct CacheManager {
     pub block_cache: Arc<BlockCache>,
     pub transaction_cache: Arc<TransactionCache>,
 
-    blocks_being_fetched: DashSet<u64>,
-    inflight: DashMap<u64, InflightFetch>,
+    blocks_being_fetched: Arc<DashSet<u64>>,
+    inflight: Arc<DashMap<u64, InflightFetch>>,
 
     /// Shared chain state - single source of truth for tip/finalized/hash.
     /// This is a shared reference to the same ChainState instance used by
@@ -158,7 +158,7 @@ RAII guard that automatically releases fetch locks when dropped.
 pub struct FetchGuard {
     cleanup_tx: mpsc::UnboundedSender<CleanupRequest>,
     block: u64,
-    _permit: OwnedSemaphorePermit,
+    permit: Option<OwnedSemaphorePermit>,
     has_fetch_lock: bool,
 }
 ```
@@ -166,7 +166,7 @@ pub struct FetchGuard {
 **Fields** (lines 114-123 in `crates/prism-core/src/cache/manager/fetch_guard.rs`):
 - **`cleanup_tx`**: Channel sender for cleanup requests (cheap clone - reference counted)
 - **`block`**: Block number being fetched
-- **`_permit`**: Owned semaphore permit (dropped after cleanup request is sent)
+- **`permit`**: Owned semaphore permit (dropped before the cleanup request is sent)
 - **`has_fetch_lock`**: Whether we hold the fetch lock (`blocks_being_fetched` entry)
 
 **Drop Implementation** (lines 158-177 in `fetch_guard.rs`):
@@ -241,7 +241,7 @@ cache_manager.start_all_background_tasks(&shutdown_tx);
 
 3. **Background Cleanup** (lines 726-761 in `cache_manager.rs`): Runs cache cleanup at configured intervals
    - Time-based: every `cleanup_interval_seconds`
-   - Block-based: triggered by `update_tip()` every `cleanup_every_n_blocks`
+   - Block-based: triggered by new blocks every `cleanup_every_n_blocks`
 
 ---
 
@@ -780,7 +780,7 @@ let permit = entry.semaphore.acquire_owned().await; // DEADLOCK!
    - Gracefully shuts down on shutdown signal
 
 2. **Block-Based** (lines 610-628 in `cache_manager.rs`):
-   - Triggered by `update_tip()` every `cleanup_every_n_blocks`
+   - Triggered by new blocks every `cleanup_every_n_blocks`
    - Uses atomic compare-exchange to prevent concurrent cleanup
    - Spawns cleanup as background task
    - Updates `last_cleanup_block` after completion

@@ -295,6 +295,10 @@ Establishes WebSocket connection and subscribes to `newHeads` events.
 
 **Location:** Line 227-233 in `endpoint.rs`
 
+#### `fn is_websocket_connected(&self) -> bool`
+
+Returns whether there is a connection with a confirmed subscription.
+
 #### `async fn should_attempt_websocket_subscription(&self) -> bool`
 
 Checks if WebSocket subscription should be attempted based on failure history.
@@ -612,7 +616,8 @@ let reorg_manager = Arc::new(ReorgManager::new(
     cache_manager.clone()
 ));
 
-// Subscribe to new block headers
+// Subscribe to new block headers until the connection ends. `start_head_subscriptions` does
+// this for all endpoints and reconnects.
 if endpoint.config().supports_websocket {
     if endpoint.should_attempt_websocket_subscription().await {
         match endpoint.subscribe_to_new_heads(
@@ -620,7 +625,7 @@ if endpoint.config().supports_websocket {
             reorg_manager.clone()
         ).await {
             Ok(_) => {
-                println!("WebSocket subscription established");
+                println!("WebSocket connection ended");
                 endpoint.record_websocket_success().await;
             }
             Err(e) => {

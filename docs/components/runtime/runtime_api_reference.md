@@ -183,8 +183,7 @@ Returns `RuntimeError` if:
 ```rust
 let runtime = PrismRuntimeBuilder::new()
     .with_config(config)
-    .build()
-    .await?;
+    .build()?;
 ```
 
 **Source:** Lines 163-252 in `builder.rs`
@@ -334,18 +333,30 @@ runtime.shutdown().await;
 
 **Source:** Lines 129-157 in `lifecycle.rs`
 
+#### `shutdown_handle(&self) -> ShutdownHandle`
+
+Returns a handle that shuts down the runtime from another task. It can be cloned.
+
+```rust
+let handle = runtime.shutdown_handle();
+tokio::spawn(async move {
+    condition_to_stop().await;
+    handle.shutdown();
+});
+runtime.wait_for_shutdown().await;
+```
+
 #### `async fn wait_for_shutdown(self)`
 
-Waits indefinitely for a shutdown signal without consuming the runtime. This is useful for server implementations that need to keep the runtime alive while waiting for external shutdown signals (SIGTERM, Ctrl+C, etc.).
+Waits for Ctrl+C, SIGTERM or a `ShutdownHandle`, then shuts down the runtime. A shutdown that was requested before the call counts as well.
 
 **Example:**
 ```rust
 // Server is running...
 runtime.wait_for_shutdown().await;
-// Shutdown signal received, cleanup happens automatically
 ```
 
-**Source:** Lines 163-168 in `lifecycle.rs`
+Programs with their own HTTP server can use `prism_core::runtime::shutdown_signal()` for it and call `shutdown()` afterwards. `crates/server/examples/server_with_runtime.rs` shows how.
 
 ---
 
@@ -552,8 +563,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_config(config)
         .enable_health_checker()
         .enable_websocket_subscriptions()
-        .build()
-        .await?;
+        .build()?;
 
     let proxy = runtime.proxy_engine();
     // ... set up HTTP server with proxy ...
@@ -576,8 +586,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_config(config)
         .disable_health_checker()
         .disable_websocket_subscriptions()
-        .build()
-        .await?;
+        .build()?;
 
     let proxy = runtime.proxy_engine();
     // ... custom application logic ...
@@ -601,7 +610,6 @@ async fn test_with_runtime() {
         .disable_health_checker()
         .disable_websocket_subscriptions()
         .build()
-        .await
         .expect("Failed to build runtime");
 
     // Test logic...

@@ -1,6 +1,17 @@
 use futures_util::{SinkExt, StreamExt};
-use std::{sync::Arc, time::Duration};
-use tokio::{sync::RwLock, time::Instant};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    sync::RwLock,
+    time::{timeout, timeout_at, Instant},
+};
+use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 use crate::{
     cache::{
@@ -115,6 +126,67 @@ impl WebSocketFailureTracker {
     }
 }
 
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Limits that tell a broken connection from a quiet one.
+#[derive(Debug, Clone, Copy)]
+struct Timeouts {
+    /// For opening the connection, and for sending a message.
+    connect: Duration,
+    /// For the answer to the subscription request.
+    subscribe: Duration,
+    /// Time without a new block after which the connection is checked with a ping. Some chains
+    /// only create blocks if there are transactions, so this alone is no error.
+    idle: Duration,
+    /// For the answer to the ping, and for a block that is known from elsewhere.
+    pong: Duration,
+}
+
+impl Default for Timeouts {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(10),
+            subscribe: Duration::from_secs(10),
+            idle: Duration::from_secs(60),
+            pong: Duration::from_secs(30),
+        }
+    }
+}
+
+/// A ping that was sent because no new blocks arrived.
+struct Ping {
+    answered: bool,
+    /// Whether the chain was already ahead of the announced blocks when the ping was sent.
+    behind: bool,
+}
+
+/// What a message from the provider means for the subscription.
+#[derive(Debug, PartialEq, Eq)]
+enum Received {
+    Confirmation,
+    /// The provider rejected or ended the subscription, with this error.
+    Rejection(String),
+    /// A new block with this number.
+    Head(u64),
+    Other,
+}
+
+/// Marks the subscription as active until it is dropped.
+struct Active<'a>(&'a AtomicBool);
+
+impl<'a> Active<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::Release);
+        Self(flag)
+    }
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 /// WebSocket subscription handler for chain head notifications.
 ///
 /// Manages WebSocket connections to upstream RPC providers, subscribing
@@ -123,6 +195,8 @@ pub struct WebSocketHandler {
     config: UpstreamConfig,
     http_client: Arc<HttpClient>,
     failure_tracker: Arc<RwLock<WebSocketFailureTracker>>,
+    timeouts: Timeouts,
+    subscribed: AtomicBool,
 }
 
 impl WebSocketHandler {
@@ -133,7 +207,15 @@ impl WebSocketHandler {
             config,
             http_client,
             failure_tracker: Arc::new(RwLock::new(WebSocketFailureTracker::default())),
+            timeouts: Timeouts::default(),
+            subscribed: AtomicBool::new(false),
         }
+    }
+
+    /// Returns whether there is a connection with a confirmed subscription.
+    #[must_use]
+    pub fn is_subscribed(&self) -> bool {
+        self.subscribed.load(Ordering::Acquire)
     }
 
     /// Subscribes to `newHeads` events via WebSocket.
@@ -141,23 +223,23 @@ impl WebSocketHandler {
     /// Establishes a WebSocket connection, sends the subscription request,
     /// and processes incoming block notifications to update the cache.
     ///
+    /// Returns `Ok(())` when a working connection ends: one that announced blocks, or lasted for
+    /// a while. The caller should then connect again soon.
+    ///
     /// # Errors
     ///
-    /// Returns an error if connection fails, subscription fails, or
-    /// the WebSocket stream encounters an error.
+    /// Returns an error if the connection or the subscription fails, or if the connection ends
+    /// before it was of any use. The caller should wait longer after each error.
     pub async fn subscribe_to_new_heads(
         &self,
         cache_manager: Arc<CacheManager>,
         reorg_manager: Arc<ReorgManager>,
     ) -> Result<(), UpstreamError> {
         let ws_url = self.validate_and_get_ws_url()?;
-        let ws_stream = self.connect_websocket(ws_url).await?;
-        let (mut write, mut read) = ws_stream.split();
+        let mut socket = self.connect_websocket(ws_url).await?;
 
-        self.send_subscription_message(&mut write).await?;
-        self.handle_websocket_messages(&mut read, cache_manager, reorg_manager).await?;
-
-        Ok(())
+        self.send_subscription_message(&mut socket).await?;
+        self.receive_heads(&mut socket, &cache_manager, &reorg_manager).await
     }
 
     /// Returns whether a WebSocket subscription attempt should be made.
@@ -242,21 +324,19 @@ impl WebSocketHandler {
     ///
     /// # Errors
     ///
-    /// Returns an error if the connection fails. Provides specific error
+    /// Returns an error if the connection fails or takes too long. Provides specific error
     /// messages for common failure cases like unsupported WebSocket protocol,
     /// method not allowed, or forbidden access.
-    async fn connect_websocket(
-        &self,
-        ws_url: &str,
-    ) -> Result<
-        tokio_tungstenite::WebSocketStream<
-            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-        >,
-        UpstreamError,
-    > {
+    async fn connect_websocket(&self, ws_url: &str) -> Result<Socket, UpstreamError> {
         tracing::info!(ws_url = %mask_url(ws_url), upstream = %self.config.name, "connecting to websocket");
 
-        let result = tokio_tungstenite::connect_async(ws_url).await;
+        let limit = self.timeouts.connect;
+        let Ok(result) = timeout(limit, tokio_tungstenite::connect_async(ws_url)).await else {
+            return Err(UpstreamError::ConnectionFailed(format!(
+                "WebSocket connection not open after {} seconds",
+                limit.as_secs()
+            )));
+        };
 
         match result {
             Ok((ws_stream, response)) => {
@@ -269,12 +349,6 @@ impl WebSocketHandler {
             }
             Err(e) => {
                 let error_msg = e.to_string();
-                tracing::error!(
-                    upstream = %self.config.name,
-                    error = %e,
-                    "websocket connection failed"
-                );
-
                 if error_msg.contains("HTTP error: 200 OK") {
                     Err(UpstreamError::ConnectionFailed(format!(
                         "Server returned 200 OK but does not support WebSocket protocol for upstream {}",
@@ -304,17 +378,7 @@ impl WebSocketHandler {
     /// # Errors
     ///
     /// Returns an error if sending the subscription message fails.
-    async fn send_subscription_message(
-        &self,
-        write: &mut futures_util::stream::SplitSink<
-            tokio_tungstenite::WebSocketStream<
-                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-            >,
-            tokio_tungstenite::tungstenite::Message,
-        >,
-    ) -> Result<(), UpstreamError> {
-        use tokio_tungstenite::tungstenite::Message;
-
+    async fn send_subscription_message(&self, socket: &mut Socket) -> Result<(), UpstreamError> {
         let subscribe_msg = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
@@ -328,58 +392,97 @@ impl WebSocketHandler {
             "sending subscription message"
         );
 
-        write
-            .send(Message::Text(subscribe_msg.to_string().into()))
-            .await
-            .map_err(|e| UpstreamError::ConnectionFailed(format!("WebSocket send error: {e}")))?;
+        self.send(socket, Message::Text(subscribe_msg.to_string().into())).await?;
 
         tracing::debug!(upstream = %self.config.name, "subscription message sent successfully");
         Ok(())
     }
 
-    /// Processes incoming WebSocket messages in a loop.
+    async fn send(&self, socket: &mut Socket, message: Message) -> Result<(), UpstreamError> {
+        match timeout(self.timeouts.connect, socket.send(message)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => {
+                Err(UpstreamError::ConnectionFailed(format!("WebSocket send error: {e}")))
+            }
+            Err(_) => Err(UpstreamError::ConnectionFailed("WebSocket send timed out".to_string())),
+        }
+    }
+
+    /// Processes the messages of a connection until it ends.
     ///
-    /// Handles text messages, close frames, and errors. Dispatches
-    /// text messages for further processing.
+    /// A connection can break without being closed, for example behind a load balancer. So it is
+    /// given up if the provider does not answer the subscription request or a ping, or if the
+    /// chain moves on without new blocks from this provider.
     ///
     /// # Errors
     ///
-    /// Always returns `Ok(())` even if the stream ends or encounters errors,
-    /// as this is expected behavior for long-running subscriptions.
-    async fn handle_websocket_messages(
+    /// Returns an error if the subscription was rejected, or if the connection ended early and
+    /// without a new block.
+    async fn receive_heads(
         &self,
-        read: &mut futures_util::stream::SplitStream<
-            tokio_tungstenite::WebSocketStream<
-                tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
-            >,
-        >,
-        cache_manager: Arc<CacheManager>,
-        reorg_manager: Arc<ReorgManager>,
+        socket: &mut Socket,
+        cache_manager: &Arc<CacheManager>,
+        reorg_manager: &Arc<ReorgManager>,
     ) -> Result<(), UpstreamError> {
-        use tokio_tungstenite::tungstenite::Message;
+        let started = Instant::now();
+        let mut deadline = started + self.timeouts.subscribe;
+        let mut active = None;
+        let mut ping: Option<Ping> = None;
+        let mut received_head = false;
+        let mut last_head = reorg_manager.get_current_tip();
 
-        while let Some(msg) = read.next().await {
-            match msg {
-                Ok(Message::Text(text)) => {
-                    self.process_text_message(&text, &cache_manager, &reorg_manager).await;
+        let reason = loop {
+            let Ok(message) = timeout_at(deadline, socket.next()).await else {
+                if active.is_none() {
+                    break "no answer to the subscription request".to_string();
                 }
-                Ok(Message::Close(_)) => {
-                    tracing::warn!(upstream = %self.config.name, "websocket connection closed");
-                    break;
+                match ping.take() {
+                    Some(Ping { answered: false, .. }) => break "no answer to a ping".to_string(),
+                    Some(Ping { behind: true, .. }) => {
+                        break "new blocks were not announced".to_string();
+                    }
+                    Some(_) => deadline = Instant::now() + self.timeouts.idle,
+                    None => {
+                        if let Err(e) = self.send(socket, Message::Ping(Vec::new().into())).await {
+                            break e.to_string();
+                        }
+                        let behind = reorg_manager.get_current_tip() > last_head;
+                        ping = Some(Ping { answered: false, behind });
+                        deadline = Instant::now() + self.timeouts.pong;
+                    }
                 }
-                Err(e) => {
-                    tracing::error!(
-                        upstream = %self.config.name,
-                        error = %e,
-                        "websocket error"
-                    );
-                    break;
-                }
-                _ => {}
+                continue;
+            };
+            if let Some(ping) = &mut ping {
+                ping.answered = true;
             }
-        }
 
-        Ok(())
+            let text = match message {
+                Some(Ok(Message::Text(text))) => text,
+                Some(Ok(Message::Close(_))) | None => break "closed by the provider".to_string(),
+                Some(Ok(_)) => continue,
+                Some(Err(e)) => break e.to_string(),
+            };
+            match self.process_text_message(&text, cache_manager, reorg_manager).await {
+                Received::Confirmation => {}
+                Received::Head(number) => {
+                    received_head = true;
+                    last_head = last_head.max(number);
+                }
+                Received::Rejection(error) => break format!("subscription rejected: {error}"),
+                Received::Other => continue,
+            }
+            active.get_or_insert_with(|| Active::new(&self.subscribed));
+            ping = None;
+            deadline = Instant::now() + self.timeouts.idle;
+        };
+
+        if received_head || (active.is_some() && started.elapsed() >= self.timeouts.idle) {
+            tracing::warn!(upstream = %self.config.name, reason, "websocket connection ended");
+            Ok(())
+        } else {
+            Err(UpstreamError::ConnectionFailed(format!("WebSocket connection ended: {reason}")))
+        }
     }
 
     /// Processes a text message received from the WebSocket.
@@ -391,24 +494,22 @@ impl WebSocketHandler {
         text: &str,
         cache_manager: &Arc<CacheManager>,
         reorg_manager: &Arc<ReorgManager>,
-    ) {
+    ) -> Received {
         tracing::debug!(upstream = %self.config.name, message = text, "received websocket message");
 
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {
-            tracing::debug!(
-                upstream = %self.config.name,
-                json = ?json,
-                "parsed json"
-            );
-
-            if self.handle_subscription_confirmation(&json) {
-                return;
-            }
-
-            self.handle_new_heads_notification(&json, cache_manager, reorg_manager).await;
-        } else {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(text) else {
             tracing::warn!(upstream = %self.config.name, message = text, "failed to parse json");
+            return Received::Other;
+        };
+        if self.handle_subscription_confirmation(&json) {
+            return Received::Confirmation;
         }
+        if let Some(error) = json.get("error").filter(|error| !error.is_null()) {
+            return Received::Rejection(error.to_string());
+        }
+        self.handle_new_heads_notification(&json, cache_manager, reorg_manager)
+            .await
+            .map_or(Received::Other, Received::Head)
     }
 
     /// Handles subscription confirmation messages.
@@ -431,43 +532,33 @@ impl WebSocketHandler {
 
     /// Handles `newHeads` notification messages.
     ///
-    /// Extracts block data from the notification and processes it.
+    /// Extracts block data from the notification and processes it. Returns the block number.
     async fn handle_new_heads_notification(
         &self,
         json: &serde_json::Value,
         cache_manager: &Arc<CacheManager>,
         reorg_manager: &Arc<ReorgManager>,
-    ) {
-        if let Some(params) = json.get("params") {
-            if let Some(result) = params.get("result") {
-                tracing::debug!(
-                    upstream = %self.config.name,
-                    result = ?result,
-                    "processing result"
-                );
-
-                self.process_block_data(result, cache_manager, reorg_manager).await;
-            } else {
-                tracing::debug!(upstream = %self.config.name, "no result found in params");
-            }
-        } else {
-            tracing::debug!(upstream = %self.config.name, "no params found in message");
-        }
+    ) -> Option<u64> {
+        let Some(result) = json.get("params").and_then(|params| params.get("result")) else {
+            tracing::debug!(upstream = %self.config.name, "message without a block");
+            return None;
+        };
+        self.process_block_data(result, cache_manager, reorg_manager).await
     }
 
     /// Processes block data from a `newHeads` notification.
     ///
     /// Notifications are processed one after the other, as their order tells which block is the
-    /// current one. The full block is fetched in the background.
+    /// current one. The full block is fetched in the background. Returns the block number.
     async fn process_block_data(
         &self,
         result: &serde_json::Value,
         cache_manager: &Arc<CacheManager>,
         reorg_manager: &Arc<ReorgManager>,
-    ) {
+    ) -> Option<u64> {
         let Some(head) = Head::from_json(result) else {
             tracing::warn!(upstream = %self.config.name, "no valid block number and hash found");
-            return;
+            return None;
         };
         Self::process_head(head, cache_manager, reorg_manager, &self.config.name).await;
 
@@ -477,7 +568,7 @@ impl WebSocketHandler {
                 upstream = %self.config.name,
                 "head is outdated, not fetching the block"
             );
-            return;
+            return Some(head.number);
         }
 
         let cache_manager = Arc::clone(cache_manager);
@@ -515,6 +606,7 @@ impl WebSocketHandler {
                 );
             }
         });
+        Some(head.number)
     }
 
     /// Passes a new head on to the reorg manager, which updates the chain tip.
@@ -1237,6 +1329,90 @@ mod tests {
         };
         let http_client = Arc::new(HttpClient::new().unwrap());
         WebSocketHandler::new(config, http_client)
+    }
+
+    /// How a provider behaves after the connection was opened.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Silence {
+        /// It does not even answer the WebSocket handshake.
+        BeforeHandshake,
+        /// It does not answer the subscription request.
+        BeforeConfirmation,
+        /// It confirms the subscription and then does not answer anything.
+        AfterConfirmation,
+        /// It confirms the subscription and answers pings, but announces no blocks.
+        NoBlocks,
+    }
+
+    /// Subscribes to a provider that announces no blocks. The chain tip is raised after a moment
+    /// if `chain_moves`. Returns `None` if the connection was still in use after two seconds.
+    async fn subscribe_to_silent_provider(
+        silence: Silence,
+        chain_moves: bool,
+    ) -> Option<Result<(), UpstreamError>> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            if silence == Silence::BeforeHandshake {
+                std::future::pending::<()>().await;
+            }
+            let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+            socket.next().await.unwrap().unwrap();
+            if silence != Silence::BeforeConfirmation {
+                let answer = r#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
+                socket.send(Message::Text(answer.into())).await.unwrap();
+            }
+            // Pings are answered while reading
+            while silence == Silence::NoBlocks && matches!(socket.next().await, Some(Ok(_))) {}
+            std::future::pending::<()>().await;
+        });
+
+        let chain_state = Arc::new(crate::chain::ChainState::new());
+        let config = crate::cache::CacheManagerConfig::default();
+        let cache_manager = Arc::new(CacheManager::new(&config, Arc::clone(&chain_state)).unwrap());
+        let reorg_manager = Arc::new(ReorgManager::new(
+            crate::cache::reorg_manager::ReorgManagerConfig::default(),
+            Arc::clone(&chain_state),
+            Arc::clone(&cache_manager),
+        ));
+        let mut handler = create_test_handler(Some(url));
+        let limit = Duration::from_millis(200);
+        handler.timeouts = Timeouts { connect: limit, subscribe: limit, idle: limit, pong: limit };
+
+        let subscription = handler.subscribe_to_new_heads(cache_manager, reorg_manager);
+        let check = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert_eq!(
+                handler.is_subscribed(),
+                matches!(silence, Silence::AfterConfirmation | Silence::NoBlocks)
+            );
+            if chain_moves {
+                let _ = chain_state.update_tip_simple(100).await;
+            }
+        };
+        let (result, ()) = tokio::join!(timeout(Duration::from_secs(2), subscription), check);
+        assert!(!handler.is_subscribed());
+        result.ok()
+    }
+
+    #[tokio::test]
+    async fn test_silent_connections_are_given_up() {
+        for silence in [Silence::BeforeHandshake, Silence::BeforeConfirmation] {
+            let result = subscribe_to_silent_provider(silence, false).await;
+            assert!(matches!(result, Some(Err(_))), "{result:?}");
+        }
+        // This connection worked for a while, so it is not a failure
+        let result = subscribe_to_silent_provider(Silence::AfterConfirmation, false).await;
+        assert!(matches!(result, Some(Ok(()))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_connection_without_new_blocks_is_given_up_if_the_chain_moves_on() {
+        let result = subscribe_to_silent_provider(Silence::NoBlocks, true).await;
+        assert!(matches!(result, Some(Ok(()))), "{result:?}");
+        let result = subscribe_to_silent_provider(Silence::NoBlocks, false).await;
+        assert!(result.is_none(), "a quiet chain is no reason to reconnect: {result:?}");
     }
 
     #[test]

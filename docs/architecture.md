@@ -529,7 +529,7 @@ server/main.rs:27-163
 9. Add upstream providers (loop)
 10. HealthChecker::new() + start_with_shutdown()  # Health monitoring
 11. ProxyEngine::new()                    # Request processor
-12. subscribe_to_all_upstreams()          # WebSocket subscriptions
+12. start_head_subscriptions()            # WebSocket subscriptions
 13. create_app_with_security()            # Build Axum router
 14. Start HTTP server with graceful shutdown
 ```
