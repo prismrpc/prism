@@ -142,3 +142,4 @@ port = 3031
 # rate_limit_max_tokens = 100
 # rate_limit_refill_rate = 10
 # dynamic_upstreams_file = "db/dynamic_upstreams.json"  # Upstreams added via the admin API
+# alert_rules_file = "db/alert_rules.json"              # Alert rules from the admin API

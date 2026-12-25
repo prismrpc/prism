@@ -273,6 +273,42 @@ async fn added_upstreams_are_restored_after_a_restart() {
 }
 
 #[tokio::test]
+async fn alert_rules_are_restored_after_a_restart() {
+    use prism_core::alerts::{AlertCondition, AlertRule, AlertSeverity};
+
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let file = directory.path().join("alert_rules.json");
+    let mut config = create_test_config_no_auth();
+    config.admin.dynamic_upstreams_file = String::new();
+    config.admin.alert_rules_file = file.display().to_string();
+    let (shutdown_tx, _) = broadcast::channel(1);
+    let rule = AlertRule::new(
+        "id".to_string(),
+        "All down".to_string(),
+        AlertCondition::AllUpstreamsDown,
+        AlertSeverity::Critical,
+        true,
+        300,
+    );
+
+    let services = init_core_services(&config, &shutdown_tx).expect("start");
+    assert!(services.proxy_engine.get_alert_manager().add_rule(rule));
+
+    let services = init_core_services(&config, &shutdown_tx).expect("restart");
+    let rules = services.proxy_engine.get_alert_manager().get_rules();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].name, "All down");
+
+    std::fs::write(&file, "not JSON").expect("file can be written");
+    let error = init_core_services(&config, &shutdown_tx).err().expect("file is invalid");
+    assert!(error.to_string().contains("alert_rules.json"), "{error}");
+
+    config.admin.alert_rules_file = String::new();
+    let services = init_core_services(&config, &shutdown_tx).expect("start without a file");
+    assert!(services.proxy_engine.get_alert_manager().get_rules().is_empty());
+}
+
+#[tokio::test]
 async fn persisting_cannot_overwrite_other_files() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let victim = directory.path().join("config.toml");

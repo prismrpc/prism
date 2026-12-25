@@ -401,7 +401,8 @@ pub async fn list_rules(State(state): State<AdminState>) -> impl IntoResponse {
 
 /// POST /admin/alerts/rules
 ///
-/// Creates a new alert rule. Rules are kept in memory and are lost when Prism restarts.
+/// Creates a new alert rule. Rules are stored in the file from the setting
+/// `admin.alert_rules_file`.
 #[utoipa::path(
     post,
     path = "/admin/alerts/rules",

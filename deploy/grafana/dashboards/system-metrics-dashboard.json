@@ -136,11 +136,11 @@
       "id": 6,
       "title": "Circuit Breaker Transitions",
       "type": "timeseries",
-      "description": "Circuit breaker state transitions over time",
+      "description": "State changes of each circuit breaker in the last 5 minutes",
       "targets": [
         {
-          "expr": "rate(rpc_circuit_breaker_transitions_total[5m])",
-          "legendFormat": "{{upstream}} -> {{to_state}}",
+          "expr": "changes(rpc_circuit_breaker_state[5m])",
+          "legendFormat": "{{upstream}}",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }
       ],
@@ -152,7 +152,7 @@
       },
       "yAxes": [
         {
-          "label": "Transitions/sec",
+          "label": "Transitions",
           "min": 0
         }
       ]

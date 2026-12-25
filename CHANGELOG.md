@@ -63,6 +63,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * In the library, `quorum::find_consensus` needs a function that ranks the upstreams, and scores use the block lag from the time when an upstream reported its newest block
 
 ### Added
+* Alert rules are stored in `db/alert_rules.json` and still exist after a restart. `admin.alert_rules_file` changes the file, and an empty value turns this off
 * `enabled` in the list of upstreams in the admin API, which also contains disabled ones
 * `PrismRuntime::shutdown_handle` stops the runtime from another task, and `start_head_subscriptions` keeps the WebSocket subscriptions of all providers running
 * `prism-cli auth create --scope` creates keys for the admin API. `auth list` shows scope and methods
@@ -71,6 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The admin API can set the limits of a new API key and returns the limits of existing ones
 
 ### Fixed
+* Changes of several upstreams via the admin API at the same time no longer damage the file in which they are stored
+* The Grafana panel for circuit breaker transitions shows data
 * Documentation: batches go to `POST /`, there is no `/batch`. The names of environment variables are correct, for example `PRISM__SERVER__BIND_PORT`. Lists such as the providers can only be set in the configuration file
 * Devnet: the transaction spammer deploys its contract and creates logs, and `devnet.sh` rejects unknown options. `devnet.sh start fork` never had an effect and no longer exists
 * Devnet: all nodes follow the chain after `devnet.sh reorg`, and `geth-rpc-1` answers the requests instead of the sealer

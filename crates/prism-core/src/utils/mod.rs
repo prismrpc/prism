@@ -18,6 +18,9 @@
 //! - Zero-allocation parsing of "latest", "finalized", etc.
 //! - Hex string parsing without intermediate allocations
 //!
+//! ## Stored State (`json_file`)
+//! - JSON files that are replaced as a whole, for state that has to survive a restart
+//!
 //! ## URL Masking (`mask`)
 //! - Hides credentials in URLs before they are logged or shown
 //!
@@ -32,11 +35,13 @@
 
 pub mod block_param;
 pub mod hex_buffer;
+pub mod json_file;
 pub mod json_hash;
 pub mod mask;
 
 pub use block_param::{BlockParameter, BlockRef, BlockTag, ParseError as BlockParseError};
 pub use hex_buffer::{format_address, format_hash32, format_hex, format_hex_large, format_hex_u64};
+pub use json_file::JsonFile;
 pub use json_hash::{
     get_json_buffer_stats as get_json_hash_buffer_stats, hash_json_response, hash_json_value,
 };
