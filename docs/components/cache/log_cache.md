@@ -37,7 +37,7 @@ pub struct LogCacheConfig {
 |-------|------|---------|---------|
 | `chunk_size` | `u64` | `1000` | Number of blocks per chunk. Logs are organized into chunks for efficient indexing and invalidation. |
 | `max_exact_results` | `usize` | `10_000` | Maximum number of exact query results to cache. Uses Moka cache for LRU eviction. |
-| `max_bitmap_entries` | `usize` | `100_000` | Maximum entries per bitmap in inverted indexes. Prevents unbounded memory growth. |
+| `max_bitmap_entries` | `usize` | `100_000` | Maximum entries per bitmap in inverted indexes. Prevents unbounded memory growth. If an address or topic has more logs in a chunk, queries for it fetch that chunk from the upstream. |
 | `safety_depth` | `u64` | `12` | Blocks from chain tip considered unsafe to cache (may be reorganized). |
 
 **Implementation**: Lines 13-28 in `log_cache.rs` (`LogCacheConfig` struct)
@@ -52,11 +52,12 @@ Main cache structure with deduplicated storage and multiple indexes.
 pub struct LogCache {
     config: LogCacheConfig,
     log_store: DashMap<LogId, Arc<LogRecord>, RandomState>,
-    address_index: DashMap<[u8; 20], Arc<RoaringBitmap>, RandomState>,
-    topic_indexes: [DashMap<[u8; 32], Arc<RoaringBitmap>, RandomState>; 4],
+    address_index: DashMap<(u64, [u8; 20]), Arc<RoaringBitmap>, RandomState>,
+    topic_indexes: [DashMap<(u64, [u8; 32]), Arc<RoaringBitmap>, RandomState>; 4],
     chunk_index: DashMap<u64, Arc<RoaringBitmap>, RandomState>,
     block_index: DashMap<u64, Vec<LogId>, RandomState>,
     covered_blocks: DashMap<u64, Arc<RoaringBitmap>, RandomState>,
+    filtered_coverage: moka::sync::Cache<(CoverageKey, u64), Arc<RoaringBitmap>, RandomState>,
     exact_results: Cache<LogFilter, Vec<LogId>>,
     stats: Arc<RwLock<CacheStats>>,
     last_stats_update: Arc<RwLock<Instant>>,
@@ -67,11 +68,12 @@ pub struct LogCache {
 **Fields:**
 
 - **`log_store`**: Primary storage mapping `LogId` to `Arc<LogRecord>`. Each log stored exactly once, Arc-wrapped for efficient cloning (line 52 in `log_cache/mod.rs`).
-- **`address_index`**: Inverted index mapping contract addresses to `Arc<RoaringBitmap>` of LogIds. Arc-wrapped for O(1) cloning in queries (line 55).
-- **`topic_indexes`**: Array of 4 inverted indexes for topics at positions 0-3. Each maps topic hash to `Arc<RoaringBitmap>` of LogIds. Arc-wrapped for O(1) cloning (line 57).
+- **`address_index`**: Inverted index mapping `(chunk_id, address)` to `Arc<RoaringBitmap>` of LogIds. The chunk is part of the key because packed LogIds are only unique within a chunk. Arc-wrapped for O(1) cloning in queries.
+- **`topic_indexes`**: Array of 4 inverted indexes for topics at positions 0-3. Each maps `(chunk_id, topic)` to `Arc<RoaringBitmap>` of LogIds. Arc-wrapped for O(1) cloning.
 - **`chunk_index`**: Maps chunk ID to `Arc<RoaringBitmap>` of LogIds in that chunk. Arc-wrapped for O(1) cloning (line 59).
 - **`block_index`**: Reverse index mapping block number to `Vec<LogId>` for efficient invalidation during reorgs (line 63).
-- **`covered_blocks`**: Explicit coverage tracking - which blocks have been successfully fetched. Maps chunk_id to `Arc<RoaringBitmap>` of covered block offsets (line 78).
+- **`covered_blocks`**: Explicit coverage tracking - which blocks have been fetched without a filter, so that all their logs are cached. Maps chunk_id to `Arc<RoaringBitmap>` of covered block offsets.
+- **`filtered_coverage`**: Coverage of ranges that were fetched with an address or topics, tracked per filter and chunk. Holds at most `max_exact_results` entries.
 - **`chunk_index`**: Maps chunk ID to bitmap of all LogIds in that chunk. Used for range queries and coverage detection (line 60).
 - **`exact_results`**: Moka cache storing complete query results for frequently repeated filters (line 62).
 - **`stats`**: Cache statistics updated asynchronously (line 64).
@@ -406,8 +408,8 @@ chunk_id = block_number / chunk_size  // Default chunk_size = 1000
 Inverted indexes use compressed RoaringBitmaps for fast set operations.
 
 **Index Structure:**
-- `address_index`: `{address -> RoaringBitmap<packed_log_id>}`
-- `topic_indexes[i]`: `{topic -> RoaringBitmap<packed_log_id>}` for position i
+- `address_index`: `{(chunk_id, address) -> RoaringBitmap<packed_log_id>}`
+- `topic_indexes[i]`: `{(chunk_id, topic) -> RoaringBitmap<packed_log_id>}` for position i
 - `chunk_index`: `{chunk_id -> RoaringBitmap<packed_log_id>}`
 
 **Query Process:**
@@ -459,7 +461,7 @@ for chunk_id in start_chunk..=end_chunk {
 
 **4. Filter Intersection Strategy** (Lines 234-256, 334-350)
 ```rust
-let filter_bitmaps = self.prepare_filter_bitmaps(filter);
+let filter_bitmaps = self.prepare_filter_bitmaps(chunk_id, filter);
 let filtered = Self::intersect_filters_in_order(&chunk_bitmap, bitmaps);
 ```
 - Prepare bitmaps for address and topic filters
@@ -467,13 +469,17 @@ let filtered = Self::intersect_filters_in_order(&chunk_bitmap, bitmaps);
 - Early termination if intersection becomes empty
 - **Optimization**: Smallest bitmaps first reduces computation
 
-**5. Coverage Detection** (Lines 238-244, 319-332)
+**5. Coverage Detection**
 ```rust
-Self::add_chunk_coverage(chunk_id, &chunk_bitmap, from_block,
-                         effective_to_block, &mut covered_blocks);
+let coverage_keys = CoverageKey::covering(filter);
+if !self.is_index_overflowed(chunk_id, filter) {
+    self.add_chunk_coverage(chunk_id, filter.from_block, effective_to_block,
+                            &coverage_keys, &mut covered_blocks);
+}
 ```
-- Track which blocks have at least one log in the chunk
-- Used to identify gaps in coverage
+- A block is covered if it was fetched with the same filter or a broader one: without any filter, or with only some of the conditions
+- A cached log says nothing about its block. For example, a cached receipt holds the logs of a single transaction
+- A chunk stays uncovered if the index for the address or a topic has overflowed, because that index does not know all logs
 
 **6. Missing Range Detection** (Lines 260-261, 366-395)
 ```rust
@@ -531,6 +537,26 @@ Query: `eth_getLogs` for blocks 1000-2000 filtering by address `0xABC...`
 - Lower upstream rate limit consumption
 
 **When a missing range cannot be fetched:** the whole request fails with the upstream's error. The cached logs are not returned on their own, because the client could not tell that some are missing. Ranges that were fetched stay cached, so a retry only requests the ones that failed.
+
+### Marking Coverage
+
+The logs handler marks a range with `mark_filter_covered(filter)` after an upstream response was cached. The rules that keep a covered range complete:
+
+- Only blocks up to `current_tip - safety_depth` are marked, with the tip from before the request. Blocks after the tip do not exist yet, so an empty response for them means nothing.
+- Nothing is marked if a log in the response could not be parsed.
+- Logs are inserted first and the range is marked last, so a concurrent query never sees a covered range without its logs.
+- If a response contradicts cached logs of a block (another block hash, or a cached log is gone), the block was replaced without a reported reorg. It is invalidated in all caches before the new logs are inserted.
+
+The `WebSocket` handler marks a block with `mark_range_covered()` after all its receipts were cached.
+
+### Filters the Cache Does Not Support
+
+`LogFilter` holds one address and one value per topic position. These filters go to the upstream without reading or filling the cache (see `is_exact_log_filter()` in `converter.rs`):
+
+- a list of addresses
+- a list of alternatives for a topic
+- a trailing `null` topic, which only matches logs that have at least that many topics
+- `topicsAnywhere`, which the cache does not apply
 
 ## Performance Optimizations
 
@@ -873,7 +899,7 @@ let effective_to_block = filter.to_block.min(safe_upper);
 **Rationale:**
 - Last 12 blocks may be reorganized
 - Don't cache them to avoid stale data
-- Still serve them (from upstream) but don't persist
+- Still serve them (from upstream) but don't mark them as covered
 
 **Configuration**: `LogCacheConfig.safety_depth` (default: 12)
 
@@ -1027,8 +1053,8 @@ From performance testing (typical workload):
 
 ### Known Limitations
 
-1. **Topic Anywhere Not Indexed**: `topics_anywhere` filter parsed but not used in bitmap indexes (lines 164, 189-194 in types.rs)
-2. **Max Bitmap Entries**: Popular addresses/topics hit capacity limit and may miss some logs
+1. **Unsupported Filters**: Address lists, topic alternatives, trailing `null` topics and `topicsAnywhere` are not cached
+2. **Max Bitmap Entries**: Chunks where an address or topic hits the capacity limit are fetched from the upstream for each query
 3. **Memory-Only**: No persistence across restarts
 4. **Single-node**: No distributed cache support
 5. **Fixed Chunk Size**: Same chunk size for all block heights

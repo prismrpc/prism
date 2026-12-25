@@ -677,6 +677,43 @@ pub fn json_params_to_log_filter(params: &Value) -> Option<LogFilter> {
     Some(log_filter)
 }
 
+/// Checks whether [`json_params_to_log_filter`] keeps every condition of an `eth_getLogs` filter.
+///
+/// It drops what [`LogFilter`] cannot hold: lists of addresses, lists of alternatives for a topic,
+/// trailing `null` topics (which require a log to have at least that many topics) and `blockHash`.
+/// `topicsAnywhere` does not count as exact either, because the log cache does not apply it.
+#[must_use]
+pub fn is_exact_log_filter(params: &Value) -> bool {
+    let Some(filter) = params.as_array().and_then(|params| params.first()) else {
+        return false;
+    };
+
+    let address_is_exact = match filter.get("address") {
+        None | Some(Value::Null) => true,
+        Some(address) => address.as_str().and_then(hex_to_array::<20>).is_some(),
+    };
+
+    let topics_are_exact = match filter.get("topics") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(topics)) => {
+            topics.len() <= 4 &&
+                !matches!(topics.last(), Some(Value::Null)) &&
+                topics.iter().all(|topic| {
+                    topic.is_null() || topic.as_str().and_then(hex_to_array::<32>).is_some()
+                })
+        }
+        Some(_) => false,
+    };
+
+    let has_topics_anywhere = match filter.get("topicsAnywhere") {
+        None | Some(Value::Null) => false,
+        Some(topics) => topics.as_array().is_none_or(|topics| !topics.is_empty()),
+    };
+    let has_block_hash = filter.get("blockHash").is_some_and(|hash| !hash.is_null());
+
+    address_is_exact && topics_are_exact && !has_topics_anywhere && !has_block_hash
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2250,6 +2287,43 @@ mod tests {
         assert!(filter.topics[1].is_some());
         assert!(filter.topics[2].is_none());
         assert!(filter.topics[3].is_some());
+    }
+
+    #[test]
+    fn test_is_exact_log_filter() {
+        use serde_json::json;
+
+        let address = format!("0x{}", "11".repeat(20));
+        let topic = format!("0x{}", "22".repeat(32));
+
+        for filter in [
+            json!({}),
+            json!({"address": null, "topics": null, "topicsAnywhere": null}),
+            json!({"address": address}),
+            json!({"topics": []}),
+            json!({"address": address, "topics": [topic, null, topic]}),
+            json!({"topicsAnywhere": []}),
+        ] {
+            assert!(is_exact_log_filter(&json!([filter])), "should be exact: {filter}");
+        }
+
+        for filter in [
+            json!({"address": [address]}),
+            json!({"address": "0x1234"}),
+            json!({"topics": [[topic, topic]]}),
+            json!({"topics": [topic, null]}),
+            json!({"topics": [null]}),
+            json!({"topics": ["0x1234"]}),
+            json!({"topics": [topic, topic, topic, topic, topic]}),
+            json!({"topics": topic}),
+            json!({"topicsAnywhere": [topic]}),
+            json!({"blockHash": topic}),
+        ] {
+            assert!(!is_exact_log_filter(&json!([filter])), "should not be exact: {filter}");
+        }
+
+        assert!(!is_exact_log_filter(&json!([])));
+        assert!(!is_exact_log_filter(&json!({})));
     }
 
     #[test]

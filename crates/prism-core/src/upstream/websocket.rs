@@ -894,6 +894,17 @@ impl WebSocketHandler {
         }
     }
 
+    /// Checks whether every log of a block was read from its receipts.
+    ///
+    /// Without receipts the answer is `false`, because the upstream may not have them yet.
+    fn is_complete_log_set(receipts: &[serde_json::Value], log_count: usize) -> bool {
+        let expected: Option<usize> = receipts
+            .iter()
+            .map(|receipt| receipt.get("logs")?.as_array().map(Vec::len))
+            .sum();
+        !receipts.is_empty() && expected == Some(log_count)
+    }
+
     /// Fetches and caches receipts and logs for a block.
     ///
     /// Makes an `eth_getBlockReceipts` request and caches both receipts
@@ -934,16 +945,13 @@ impl WebSocketHandler {
             let t_conv_start = Instant::now();
             for receipt_json in receipts_array {
                 if let Some(logs) = receipt_json.get("logs").and_then(|v| v.as_array()) {
-                    for log in logs {
-                        if let Some((log_id, log_record)) = json_log_to_log_record(log) {
-                            log_records.push((log_id, log_record));
-                        }
-                    }
+                    log_records.extend(logs.iter().filter_map(json_log_to_log_record));
                 }
                 if let Some(receipt) = json_receipt_to_receipt_record(receipt_json) {
                     receipts_vec.push(receipt);
                 }
             }
+            let has_all_logs = Self::is_complete_log_set(receipts_array, log_records.len());
             let conv_ms = t_conv_start.elapsed().as_millis();
             tracing::debug!(
                 block_number = block_number,
@@ -995,6 +1003,10 @@ impl WebSocketHandler {
 
             let (logs_result, receipts_result) = tokio::join!(logs_fut, receipts_fut);
 
+            if has_all_logs {
+                cache_manager.log_cache.mark_range_covered(block_number, block_number);
+            }
+
             if let Some((insert_ms, stats_ms)) = logs_result {
                 tracing::debug!(
                     block_number = block_number,
@@ -1019,6 +1031,21 @@ impl WebSocketHandler {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn test_is_complete_log_set() {
+        let receipts = [
+            serde_json::json!({"logs": [{}, {}]}),
+            serde_json::json!({"logs": []}),
+            serde_json::json!({"logs": [{}]}),
+        ];
+        assert!(WebSocketHandler::is_complete_log_set(&receipts, 3));
+        assert!(!WebSocketHandler::is_complete_log_set(&receipts, 2), "a log was not parsed");
+
+        let without_logs = [receipts[0].clone(), serde_json::json!({"status": "0x1"})];
+        assert!(!WebSocketHandler::is_complete_log_set(&without_logs, 2));
+        assert!(!WebSocketHandler::is_complete_log_set(&[], 0));
+    }
 
     #[test]
     fn test_failure_tracker_default() {
