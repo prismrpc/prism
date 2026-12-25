@@ -29,7 +29,6 @@ curl -o config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config
 docker run -d \
   --name prism \
   -p 3030:3030 \
-  -p 9090:9090 \
   -v $(pwd)/config.toml:/app/config/config.toml:ro \
   -v prism-db:/app/db \
   ghcr.io/prismrpc/prism:0.1.0-alpha.4
@@ -73,10 +72,8 @@ docker run -d \
   --name prism \
   --restart unless-stopped \
   -p 3030:3030 \
-  -p 9090:9090 \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
   -v $(pwd)/db:/app/db \
-  -e RUST_LOG=info \
   ghcr.io/prismrpc/prism:0.1.0-alpha.4
 ```
 
@@ -183,7 +180,6 @@ User=prism
 Group=prism
 WorkingDirectory=/opt/prism
 Environment="PRISM_CONFIG=/opt/prism/config/config.toml"
-Environment="RUST_LOG=info,prism_core=info,server=info"
 ExecStart=/opt/prism/prism-server
 Restart=on-failure
 RestartSec=5s
@@ -226,7 +222,7 @@ sudo systemctl status prism
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `PRISM_CONFIG` | Path to configuration file | `config/config.toml` |
-| `RUST_LOG` | Logging level | `info` |
+| `RUST_LOG` | Log filter, replaces `logging.level` | not set |
 | `RUST_BACKTRACE` | Enable backtraces | `0` |
 
 ### Key Configuration Options
@@ -258,7 +254,6 @@ database_url = "sqlite:///app/db/auth.db"
 
 [metrics]
 enabled = true
-prometheus_port = 9090
 
 [logging]
 level = "info"
@@ -463,7 +458,7 @@ docker logs prism
 # Systemd
 journalctl -u prism -f
 
-# Enable debug logging
+# Enable debug logging (or set logging.level = "debug" in the configuration)
 RUST_LOG=debug ./prism-server
 ```
 

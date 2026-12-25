@@ -178,9 +178,9 @@ impl PrismRuntimeBuilder {
         }
         let cache_manager = Arc::new(
             CacheManager::new(&cache_config, chain_state.clone())
-                .map_err(|e| RuntimeError::Initialization(format!("Cache manager: {e}")))?,
+                .map_err(|e| RuntimeError::Initialization(format!("Cache manager: {e}")))?
+                .with_enabled(config.cache.enabled),
         );
-        debug!("Cache manager initialized");
         cache_manager.start_all_background_tasks(&shutdown_tx);
         debug!(
             cleanup_enabled = cache_config.enable_auto_cleanup,

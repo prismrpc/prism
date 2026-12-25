@@ -168,24 +168,29 @@ pub struct AuthConfig {
     pub database_url: String,
 }
 
-/// Prometheus metrics collection and export configuration.
+/// Prometheus metrics export configuration.
 ///
-/// When enabled, metrics are exposed at `/metrics` on the configured port.
+/// When enabled, metrics are exposed at `/metrics` on the port of the RPC server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetricsConfig {
-    /// Whether metrics collection is enabled. Defaults to `true`.
+    /// Whether `/metrics` is available. Defaults to `true`.
     pub enabled: bool,
 
-    /// Port to expose Prometheus metrics endpoint. Defaults to `9090`.
+    /// Has no effect. Only read to warn about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prometheus_port: Option<u16>,
 }
+
+/// Values that `logging.level` accepts.
+const LOG_LEVELS: [&str; 6] = ["trace", "debug", "info", "warn", "error", "off"];
 
 /// Application logging configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingConfig {
-    /// Log level (e.g., "trace", "debug", "info", "warn", "error"). Defaults to `"info"`.
+    /// Log level of Prism: `"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"` or `"off"`.
+    /// Defaults to `"info"`. The environment variable `RUST_LOG` has priority.
     pub level: String,
 
     /// Output format: `"json"` or `"pretty"`. Defaults to `"pretty"`.
@@ -287,16 +292,18 @@ fn default_rate_limit_refill_rate() -> Option<u32> {
 
 /// Caching system configuration.
 ///
-/// Includes basic TTL settings and advanced caching options via [`CacheManagerConfig`].
+/// Contains the main switch and advanced caching options via [`CacheManagerConfig`].
 /// Supports block caching, transaction caching, and partial-range fulfillment for `eth_getLogs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheConfig {
-    /// Whether caching is enabled. Defaults to `true`.
+    /// Whether caching is enabled. Defaults to `true`. If not, every request is sent to a
+    /// provider.
     pub enabled: bool,
 
-    /// Default cache entry time-to-live in seconds. Must be greater than 0. Defaults to `300`.
-    pub cache_ttl_seconds: u64,
+    /// Has no effect. Only read to warn about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_seconds: Option<u64>,
 
     /// Advanced cache manager settings for fine-grained control.
     #[serde(default)]
@@ -437,7 +444,7 @@ impl Default for AuthConfig {
 
 impl Default for MetricsConfig {
     fn default() -> Self {
-        Self { enabled: true, prometheus_port: Some(9090) }
+        Self { enabled: true, prometheus_port: None }
     }
 }
 
@@ -467,7 +474,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            cache_ttl_seconds: 300,
+            cache_ttl_seconds: None,
             manager_config: CacheManagerConfig::default(),
         }
     }
@@ -511,10 +518,8 @@ impl AppConfig {
             .set_default("server.request_timeout_seconds", default_request_timeout_seconds())?
             .set_default("health_check.interval_seconds", 60)?
             .set_default("cache.enabled", true)?
-            .set_default("cache.cache_ttl_seconds", 300)?
             .set_default("auth.enabled", false)?
             .set_default("metrics.enabled", true)?
-            .set_default("metrics.prometheus_port", 9090)?
             .set_default("logging.level", "info")?
             .set_default("logging.format", "pretty")?
             .add_source(File::with_name(&config_path.as_ref().to_string_lossy()).required(false))
@@ -606,7 +611,7 @@ impl AppConfig {
     /// - At least one upstream provider is configured
     /// - All URLs are properly formatted
     /// - All numeric values are greater than zero where required
-    /// - Logging format is either `"json"` or `"pretty"`
+    /// - Logging level and format are known
     ///
     /// # Errors
     ///
@@ -636,8 +641,14 @@ impl AppConfig {
             }
         }
 
-        if self.cache.cache_ttl_seconds == 0 {
-            return Err("Cache TTL must be greater than 0".to_string());
+        if self.cache.cache_ttl_seconds.is_some() {
+            warn!("cache.cache_ttl_seconds has no effect and can be removed");
+        }
+        if self.metrics.prometheus_port.is_some() {
+            warn!(
+                "metrics.prometheus_port has no effect and can be removed, because /metrics is \
+                 on the port of the RPC server"
+            );
         }
 
         if self.health_check.interval_seconds == 0 {
@@ -676,6 +687,10 @@ impl AppConfig {
 
         if self.server.bind_port == 0 {
             return Err("Bind port must be greater than 0".to_string());
+        }
+
+        if !LOG_LEVELS.iter().any(|level| self.logging.level.eq_ignore_ascii_case(level)) {
+            return Err(format!("Logging level must be one of {}", LOG_LEVELS.join(", ")));
         }
 
         if !["json", "pretty"].contains(&self.logging.format.as_str()) {
@@ -725,12 +740,6 @@ impl AppConfig {
         self.to_legacy_upstreams()
     }
 
-    /// Returns the cache TTL in seconds.
-    #[must_use]
-    pub fn cache_ttl_seconds(&self) -> u64 {
-        self.cache.cache_ttl_seconds
-    }
-
     /// Returns the health check interval in seconds.
     #[must_use]
     pub fn health_check_interval_seconds(&self) -> u64 {
@@ -761,7 +770,7 @@ impl AppConfig {
         self.server.bind_port
     }
 
-    /// Returns whether advanced caching is enabled.
+    /// Returns whether caching is enabled.
     #[must_use]
     pub fn advanced_cache_enabled(&self) -> bool {
         self.cache.enabled
@@ -903,7 +912,42 @@ cache_ttl_seconds = 600
         let config: AppConfig = toml::from_str(toml_content).unwrap();
         assert_eq!(config.server.bind_port, 8080);
         assert_eq!(config.upstreams.providers[0].name, "test");
-        assert_eq!(config.cache.cache_ttl_seconds, 600);
+        assert_eq!(config.cache.cache_ttl_seconds, Some(600));
+    }
+
+    #[test]
+    fn test_settings_without_effect_are_accepted() {
+        let provider = "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\n\
+                        https_url = \"https://a.example\"\n";
+        let config = load_toml(provider);
+        assert_eq!(config.cache.cache_ttl_seconds, None);
+        assert_eq!(config.metrics.prometheus_port, None);
+        assert!(config.validate().is_ok());
+
+        let config = load_toml(&format!(
+            "{provider}[cache]\ncache_ttl_seconds = 0\n[metrics]\nprometheus_port = 9090\n"
+        ));
+        assert!(config.cache.enabled && config.metrics.enabled);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_logging_level_is_validated() {
+        let mut config = AppConfig::default();
+        config.upstreams.providers = load_toml(
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\n\
+             https_url = \"https://a.example\"\n",
+        )
+        .upstreams
+        .providers;
+        for level in ["trace", "DEBUG", "info", "off"] {
+            config.logging.level = level.to_string();
+            assert!(config.validate().is_ok(), "{level}");
+        }
+        for level in ["", "warning", "info,hyper=debug"] {
+            config.logging.level = level.to_string();
+            assert!(config.validate().unwrap_err().contains("Logging level"), "{level}");
+        }
     }
 
     /// Loads `toml` the way the server does, from a file.

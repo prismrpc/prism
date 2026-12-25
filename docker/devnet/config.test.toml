@@ -75,7 +75,6 @@ circuit_breaker_timeout_seconds = 5
 
 [cache]
 enabled = true
-cache_ttl_seconds = 60
 
 [cache.manager_config]
 retain_blocks = 100
@@ -117,7 +116,6 @@ database_url = "sqlite://db/auth.db"
 
 [metrics]
 enabled = true
-prometheus_port = 9091
 
 [logging]
 level = "debug"

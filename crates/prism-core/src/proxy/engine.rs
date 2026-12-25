@@ -199,8 +199,12 @@ impl ProxyEngine {
     ///
     /// Methods with caching support (`eth_getLogs`, `eth_getBlockByNumber`, etc.)
     /// are routed to specialized handlers. All other methods are forwarded directly
-    /// to upstream providers without caching.
+    /// to upstream providers without caching, and so is everything if the cache is disabled.
     async fn handle_request(&self, request: JsonRpcRequest) -> Result<JsonRpcResponse, ProxyError> {
+        if !self.ctx.cache_manager.is_enabled() {
+            return self.ctx.forward_to_upstream(&request).await;
+        }
+
         match request.method.as_str() {
             "eth_getLogs" => self.logs_handler.handle_advanced_logs_request(request).await,
             "eth_getBlockByNumber" => {

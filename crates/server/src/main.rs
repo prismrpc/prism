@@ -31,26 +31,30 @@ use tower_http::{compression::CompressionLayer, limit::RequestBodyLimitLayer};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+/// Returns the log filter: `RUST_LOG` if it is set, otherwise the level from the configuration.
+///
+/// A plain level from the configuration, and `debug` or `trace` in `RUST_LOG`, only apply to
+/// Prism itself. Libraries log warnings and errors.
+fn log_filter(rust_log: Option<&str>, level: &str) -> EnvFilter {
+    let prism_level = |level: &str| {
+        EnvFilter::new(format!(
+            "warn,prism_core={level},server={level},cli={level},tests={level},audit={level}"
+        ))
+    };
+    match rust_log.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(level @ ("debug" | "trace")) => prism_level(level),
+        Some(directives) => EnvFilter::try_new(directives).unwrap_or_else(|_| prism_level("debug")),
+        None if level.eq_ignore_ascii_case("off") => EnvFilter::new("off"),
+        None => prism_level(level),
+    }
+}
+
 /// Initializes the logging system based on the configuration.
 ///
 /// If a `LogBuffer` is provided, logs will also be captured into the buffer
 /// for querying via the admin API.
 fn init_logging(config: &AppConfig, log_buffer: Option<Arc<server::admin::logging::LogBuffer>>) {
-    let filter = if let Ok(env_filter) = std::env::var("RUST_LOG") {
-        if env_filter == "debug" {
-            EnvFilter::new("warn,prism_core=debug,server=debug,cli=debug,tests=debug,audit=debug")
-        } else if env_filter == "trace" {
-            EnvFilter::new("warn,prism_core=trace,server=trace,cli=trace,tests=trace,audit=trace")
-        } else {
-            EnvFilter::try_from_env("RUST_LOG").unwrap_or_else(|_| {
-                EnvFilter::new(
-                    "warn,prism_core=debug,server=debug,cli=debug,tests=debug,audit=debug",
-                )
-            })
-        }
-    } else {
-        EnvFilter::new("warn,prism_core=info,server=info,cli=info,tests=info,audit=info")
-    };
+    let filter = log_filter(std::env::var("RUST_LOG").ok().as_deref(), &config.logging.level);
 
     // Create the base registry with filter
     let registry = tracing_subscriber::registry().with(filter);
@@ -96,8 +100,12 @@ fn init_core_services(
 
     let cache_manager = Arc::new(
         CacheManager::new(&config.cache.manager_config, chain_state.clone())
-            .map_err(|e| anyhow::anyhow!("Cache manager initialization failed: {e}"))?,
+            .map_err(|e| anyhow::anyhow!("Cache manager initialization failed: {e}"))?
+            .with_enabled(config.cache.enabled),
     );
+    if !config.cache.enabled {
+        info!("Cache is disabled, every request is sent to a provider");
+    }
     cache_manager.start_all_background_tasks(shutdown_tx);
 
     let reorg_manager = Arc::new(ReorgManager::new(
@@ -351,9 +359,11 @@ fn create_app_with_security(
     let (set_request_id_public, propagate_request_id_public) =
         middleware::create_request_id_layers();
 
-    let public = Router::new()
-        .route("/health", get(router::handle_health))
-        .route("/metrics", get(router::handle_metrics))
+    let mut public = Router::new().route("/health", get(router::handle_health));
+    if config.metrics.enabled {
+        public = public.route("/metrics", get(router::handle_metrics));
+    }
+    let public = public
         .with_state(proxy_engine.clone())
         .layer(propagate_request_id_public)
         .layer(set_request_id_public);
@@ -415,15 +425,12 @@ mod tests {
             upstreams: UpstreamsConfig::default(),
             cache: prism_core::config::CacheConfig {
                 enabled: true,
-                cache_ttl_seconds: 300,
+                cache_ttl_seconds: None,
                 manager_config: CacheManagerConfig::default(),
             },
             health_check: prism_core::config::HealthCheckConfig { interval_seconds: 60 },
             auth: AuthConfig { enabled: false, database_url: "sqlite::memory:".to_string() },
-            metrics: prism_core::config::MetricsConfig {
-                enabled: true,
-                prometheus_port: Some(9090),
-            },
+            metrics: prism_core::config::MetricsConfig::default(),
             logging: prism_core::config::LoggingConfig {
                 level: "info".to_string(),
                 format: "pretty".to_string(),
@@ -465,6 +472,32 @@ mod tests {
             metrics_collector,
             alert_manager,
         ))
+    }
+
+    #[test]
+    fn test_log_filter() {
+        let config = "warn,prism_core=debug,server=debug,cli=debug,tests=debug,audit=debug";
+        let same = |filter: EnvFilter, expected: &str| {
+            assert_eq!(filter.to_string(), EnvFilter::new(expected).to_string());
+        };
+        same(log_filter(None, "debug"), config);
+        same(log_filter(None, "DEBUG"), config);
+        same(log_filter(None, "off"), "off");
+        same(log_filter(Some(""), "debug"), config);
+        same(log_filter(Some("debug"), "info"), config);
+        same(log_filter(Some("info,hyper=error"), "debug"), "info,hyper=error");
+    }
+
+    #[tokio::test]
+    async fn test_metrics_can_be_disabled() {
+        for (enabled, expected) in [(true, StatusCode::OK), (false, StatusCode::NOT_FOUND)] {
+            let mut config = create_test_config_no_auth();
+            config.metrics.enabled = enabled;
+            let app = create_app(create_test_proxy_engine(), &config).await.unwrap();
+            let request = Request::builder().uri("/metrics").body(Body::empty()).unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
     }
 
     async fn create_app(proxy_engine: Arc<ProxyEngine>, config: &AppConfig) -> Result<Router> {

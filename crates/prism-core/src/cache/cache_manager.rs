@@ -64,6 +64,9 @@ pub struct CacheManager {
     /// See [`crate::chain`] module docs for the ownership pattern explanation.
     pub(crate) chain_state: Arc<ChainState>,
 
+    /// Whether requests may be answered from the cache, and blocks be fetched into it.
+    enabled: bool,
+
     pub config: CacheManagerConfig,
     pub last_cleanup_block: Arc<AtomicU64>,
     cleanup_in_progress: Arc<AtomicBool>,
@@ -116,12 +119,29 @@ impl CacheManager {
             blocks_being_fetched: Arc::new(DashSet::new()),
             inflight: Arc::new(DashMap::new()),
             chain_state,
+            enabled: true,
             config: config.clone(),
             last_cleanup_block: Arc::new(AtomicU64::new(0)),
             cleanup_in_progress: Arc::new(AtomicBool::new(false)),
             cleanup_tx,
             cleanup_rx: Arc::new(std::sync::Mutex::new(Some(cleanup_rx))),
         })
+    }
+
+    /// Turns the cache on or off. It is on by default.
+    ///
+    /// If it is off, the proxy engine sends every request to a provider, and new blocks only
+    /// update the chain tip. Methods of the cache manager itself work in both cases.
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Returns whether requests may be answered from the cache.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
     }
 
     /// Starts all background maintenance tasks: inflight cleanup, stats updates, and cache pruning.

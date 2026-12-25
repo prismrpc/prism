@@ -32,7 +32,6 @@ AppConfig (Root)
 │       └── circuit_breaker_timeout_seconds
 ├── cache: CacheConfig
 │   ├── enabled
-│   ├── cache_ttl_seconds
 │   └── manager_config: CacheManagerConfig
 │       ├── log_cache
 │       ├── block_cache
@@ -48,8 +47,7 @@ AppConfig (Root)
 │   ├── enabled
 │   └── database_url
 ├── metrics: MetricsConfig
-│   ├── enabled
-│   └── prometheus_port
+│   └── enabled
 ├── logging: LoggingConfig
 │   ├── level
 │   └── format
@@ -182,16 +180,14 @@ Wrapper for cache system configuration.
 
 **Fields:**
 - `enabled: bool` - Master switch for caching system (default: true)
-- `cache_ttl_seconds: u64` - Default TTL for cached responses (default: 300)
 - `manager_config: CacheManagerConfig` - Advanced cache settings (nested struct)
 
 **Default Implementation (Lines 289-297 in `crates/prism-core/src/config/mod.rs`):**
 - `enabled`: true
-- `cache_ttl_seconds`: 300 (5 minutes)
 - `manager_config`: Delegated to `CacheManagerConfig::default()`
 
 **Functionality:**
-Controls the entire caching system. When `enabled` is false, all caching is bypassed. The `cache_ttl_seconds` provides a default expiration time for general cached responses. The nested `manager_config` configures specialized caches (block, transaction, log) with their own parameters.
+Controls the entire caching system. When `enabled` is false, every request is sent to a provider, and new blocks are not fetched in advance. Entries have no expiration time: they are removed by size, by age in blocks (`retain_blocks`) and when a block is replaced. `cache_ttl_seconds` from older configurations has no effect. The nested `manager_config` configures specialized caches (block, transaction, log) with their own parameters.
 
 **CacheManagerConfig Reference:**
 The nested `manager_config` field (from `crates/prism-core/src/cache/cache_manager.rs`) contains:
@@ -259,14 +255,12 @@ Prometheus metrics exporter configuration.
 
 **Fields:**
 - `enabled: bool` - Enable metrics collection and export (default: true)
-- `prometheus_port: Option<u16>` - Port for /metrics endpoint (default: Some(9090))
 
 **Default Implementation (Lines 277-280 in `crates/prism-core/src/config/mod.rs`):**
 - `enabled`: true
-- `prometheus_port`: Some(9090)
 
 **Functionality:**
-Controls whether the application collects and exposes Prometheus metrics. When enabled, metrics are accessible at `http://{bind_address}:{prometheus_port}/metrics`. Setting `prometheus_port` to None disables the HTTP endpoint while maintaining internal metric collection.
+Controls whether `/metrics` is available. It is on the port of the RPC server (`server.bind_port`) and needs no API key, so restrict it in your network or reverse proxy, or set `enabled` to false. Metrics are still collected for the admin API. `prometheus_port` from older configurations has no effect.
 
 ### LoggingConfig
 
@@ -275,7 +269,7 @@ Controls whether the application collects and exposes Prometheus metrics. When e
 Logging verbosity and formatting configuration.
 
 **Fields:**
-- `level: String` - Log level: "trace", "debug", "info", "warn", "error" (default: "info")
+- `level: String` - Log level of Prism: "trace", "debug", "info", "warn", "error" or "off" (default: "info")
 - `format: String` - Output format: "json" or "pretty" (default: "pretty")
 
 **Default Implementation (Lines 283-286 in `crates/prism-core/src/config/mod.rs`):**
@@ -283,7 +277,7 @@ Logging verbosity and formatting configuration.
 - `format`: "pretty"
 
 **Functionality:**
-Controls logging verbosity and output formatting. The `level` field determines minimum log severity. The `format` field switches between human-readable "pretty" output and machine-parseable "json" output. Validation enforces that format is either "json" or "pretty" (line 468).
+Controls logging verbosity and output formatting. The `level` field determines minimum log severity. If the environment variable `RUST_LOG` is set, it is used instead. The `format` field switches between human-readable "pretty" output and machine-parseable "json" output. Validation enforces that format is either "json" or "pretty" (line 468).
 
 ### HedgeConfig
 
@@ -709,7 +703,7 @@ pub fn validate(&self) -> Result<(), String>
    - WebSocket URLs (if present) start with "ws" or "wss"
 
 2. **Cache Configuration (Lines 452-454):**
-   - `cache_ttl_seconds` must be greater than 0
+   - No checks. A `cache_ttl_seconds` from older configurations only causes a warning
 
 3. **Health Check Configuration (Lines 456-458):**
    - `interval_seconds` must be greater than 0
@@ -828,7 +822,6 @@ A suite of convenience methods providing direct access to nested configuration v
 
 **Available Getters:**
 - `upstreams()` - Returns `Vec<UpstreamConfig>` (calls `to_legacy_upstreams()`)
-- `cache_ttl_seconds()` - Returns `u64`
 - `health_check_interval_seconds()` - Returns `u64`
 - `max_concurrent_requests()` - Returns `usize`
 - `request_timeout_seconds()` - Returns `u64`
@@ -899,7 +892,6 @@ circuit_breaker_timeout_seconds = 10
 
 [cache]
 enabled = true
-cache_ttl_seconds = 300
 
 [cache.manager_config]
 retain_blocks = 2000
@@ -937,7 +929,6 @@ database_url = "sqlite:///var/lib/prism/auth.db"
 
 [metrics]
 enabled = true
-prometheus_port = 9090
 
 [logging]
 level = "info"
@@ -964,7 +955,6 @@ wss_url = "wss://mainnet.infura.io/ws/v3/YOUR_DEV_KEY"
 
 [cache]
 enabled = true
-cache_ttl_seconds = 60  # Shorter TTL for development
 
 [health_check]
 interval_seconds = 60
@@ -974,7 +964,6 @@ enabled = false  # Disabled for easier development
 
 [metrics]
 enabled = true
-prometheus_port = 9090
 
 [logging]
 level = "debug"  # Verbose logging
@@ -1016,7 +1005,6 @@ circuit_breaker_timeout_seconds = 5
 
 [cache]
 enabled = true
-cache_ttl_seconds = 60
 
 [cache.manager_config]
 retain_blocks = 100
@@ -1053,7 +1041,6 @@ enabled = false
 
 [metrics]
 enabled = true
-prometheus_port = 9091
 
 [logging]
 level = "debug"
@@ -1214,9 +1201,7 @@ if config.auth_enabled() {
 }
 
 if config.metrics.enabled {
-    println!("Starting metrics exporter on port {}",
-             config.metrics.prometheus_port.unwrap_or(9090));
-    // Initialize MetricsCollector
+    println!("Metrics are at /metrics on port {}", config.server.bind_port);
 }
 ```
 
@@ -1285,12 +1270,10 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 | `upstreams.providers[].circuit_breaker_threshold` | 2 | u32 |
 | `upstreams.providers[].circuit_breaker_timeout_seconds` | 1 | u64 |
 | `cache.enabled` | true | bool |
-| `cache.cache_ttl_seconds` | 300 | u64 |
 | `health_check.interval_seconds` | 60 | u64 |
 | `auth.enabled` | false | bool |
 | `auth.database_url` | "sqlite://db/auth.db" | String |
 | `metrics.enabled` | true | bool |
-| `metrics.prometheus_port` | Some(9090) | Option<u16> |
 | `logging.level` | "info" | String |
 | `logging.format` | "pretty" | String |
 
