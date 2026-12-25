@@ -33,18 +33,18 @@ use crate::{
     auth::AuthError,
     middleware::validation::ValidationError,
     proxy::errors::ProxyError,
-    types::RpcMetrics,
+    types::{counted_method, RpcMetrics},
     upstream::{circuit_breaker::CircuitBreakerState, errors::UpstreamError},
 };
 use metrics::{counter, gauge, histogram};
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
     sync::{Arc, OnceLock},
-    time::Instant,
+    time::{Duration, Instant},
 };
-use tokio::sync::RwLock;
+use tokio::{sync::RwLock, task::JoinHandle};
 
 static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 
@@ -69,27 +69,6 @@ fn upstream_to_static(upstream: &str) -> Cow<'static, str> {
     let leaked: &'static str = Box::leak(owned.clone().into_boxed_str());
     pool.insert(owned, leaked);
     Cow::Borrowed(leaked)
-}
-
-#[inline]
-fn method_to_static(method: &str) -> Cow<'static, str> {
-    match method {
-        "net_version" => Cow::Borrowed("net_version"),
-        "eth_blockNumber" => Cow::Borrowed("eth_blockNumber"),
-        "eth_chainId" => Cow::Borrowed("eth_chainId"),
-        "eth_gasPrice" => Cow::Borrowed("eth_gasPrice"),
-        "eth_getBalance" => Cow::Borrowed("eth_getBalance"),
-        "eth_getBlockByHash" => Cow::Borrowed("eth_getBlockByHash"),
-        "eth_getBlockByNumber" => Cow::Borrowed("eth_getBlockByNumber"),
-        "eth_getLogs" => Cow::Borrowed("eth_getLogs"),
-        "eth_getTransactionByHash" => Cow::Borrowed("eth_getTransactionByHash"),
-        "eth_getTransactionReceipt" => Cow::Borrowed("eth_getTransactionReceipt"),
-        "eth_getCode" => Cow::Borrowed("eth_getCode"),
-        "eth_call" => Cow::Borrowed("eth_call"),
-        "eth_estimateGas" => Cow::Borrowed("eth_estimateGas"),
-        "eth_getTransactionCount" => Cow::Borrowed("eth_getTransactionCount"),
-        _ => Cow::Owned(method.to_string()),
-    }
 }
 
 pub trait MetricsState {
@@ -248,7 +227,25 @@ impl MetricsState for ProxyError {
 
 fn try_init_prometheus_recorder(
 ) -> Result<PrometheusHandle, metrics_exporter_prometheus::BuildError> {
-    PrometheusBuilder::new().install_recorder()
+    prometheus_builder()?.install_recorder()
+}
+
+/// Upper bounds of the histogram buckets for durations, from 1 ms to a minute.
+const DURATION_BUCKETS: &[f64] =
+    &[0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
+
+/// Upper bounds of the histogram buckets for the number of requests in a batch.
+const BATCH_SIZE_BUCKETS: &[f64] = &[1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
+
+/// Configures buckets for the histograms that dashboards and the admin API query. Without buckets
+/// they would be exported as summaries, which cannot be combined over methods or instances.
+fn prometheus_builder() -> Result<PrometheusBuilder, metrics_exporter_prometheus::BuildError> {
+    PrometheusBuilder::new()
+        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_string()), DURATION_BUCKETS)?
+        .set_buckets_for_metric(
+            Matcher::Full("rpc_batch_request_size".to_string()),
+            BATCH_SIZE_BUCKETS,
+        )
 }
 
 #[allow(clippy::expect_used)]
@@ -263,7 +260,7 @@ fn init_prometheus_recorder() -> PrometheusHandle {
                         "Failed to install primary Prometheus recorder, attempting fallback"
                     );
 
-                    let recorder = PrometheusBuilder::new().build_recorder();
+                    let recorder = prometheus_builder().unwrap_or_default().build_recorder();
                     tracing::warn!(
                         "Using fallback Prometheus recorder (install error: {e}) - metrics may not be globally visible"
                     );
@@ -273,6 +270,9 @@ fn init_prometheus_recorder() -> PrometheusHandle {
         })
         .clone()
 }
+
+/// How often recorded durations and sizes are summed up.
+const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 pub struct MetricsCollector {
     metrics: Arc<RwLock<RpcMetrics>>,
@@ -287,6 +287,22 @@ impl MetricsCollector {
         let prometheus_handle = init_prometheus_recorder();
 
         Ok(Self { metrics: Arc::new(RwLock::new(RpcMetrics::new())), prometheus_handle })
+    }
+
+    /// Starts a task that regularly sums up the recorded durations and sizes.
+    ///
+    /// Each one is kept in memory until then. Reading the metrics does the same, but without
+    /// monitoring nobody reads them.
+    #[must_use]
+    pub fn start_upkeep(&self) -> JoinHandle<()> {
+        let handle = self.prometheus_handle.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(UPKEEP_INTERVAL);
+            loop {
+                interval.tick().await;
+                handle.run_upkeep();
+            }
+        })
     }
 
     /// Record an RPC request
@@ -306,12 +322,13 @@ impl MetricsCollector {
     ) {
         // Hot path: lock-free Prometheus metrics (always recorded)
         // Use interned strings to eliminate allocations
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         let upstream_cow = upstream_to_static(upstream);
 
-        counter!("rpc_requests_total", "method" => method_cow.clone(), "upstream" => upstream_cow.clone()).increment(1);
+        counter!("rpc_requests_total", "method" => method_cow, "upstream" => upstream_cow.clone())
+            .increment(1);
         #[allow(clippy::cast_precision_loss)]
-        histogram!("rpc_request_duration_seconds", "method" => method_cow.clone(), "upstream" => upstream_cow.clone()).record(latency_ms as f64 / 1000.0);
+        histogram!("rpc_request_duration_seconds", "method" => method_cow, "upstream" => upstream_cow.clone()).record(latency_ms as f64 / 1000.0);
 
         if success {
             counter!("rpc_requests_success_total", "method" => method_cow, "upstream" => upstream_cow).increment(1);
@@ -338,13 +355,13 @@ impl MetricsCollector {
         }
         // If lock contention occurs, skip internal metrics update but still record to Prometheus
 
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!("rpc_cache_hits_total", "method" => method_cow).increment(1);
     }
 
     /// Record a cache miss
     pub fn record_cache_miss(&self, method: &str) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!("rpc_cache_misses_total", "method" => method_cow).increment(1);
     }
 
@@ -419,7 +436,7 @@ impl MetricsCollector {
 
     /// Record request validation metrics
     pub fn record_validation(&self, method: &str, success: bool, error_type: Option<&str>) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         if success {
             counter!("rpc_validation_success_total", "method" => method_cow).increment(1);
         } else {
@@ -478,9 +495,8 @@ impl MetricsCollector {
 
     /// Record partial cache fulfillment metrics
     pub fn record_partial_cache_fulfillment(&self, method: &str, fulfilled_percentage: f64) {
-        let method_cow = method_to_static(method);
-        counter!("rpc_partial_cache_fulfillments_total", "method" => method_cow.clone())
-            .increment(1);
+        let method_cow = counted_method(method);
+        counter!("rpc_partial_cache_fulfillments_total", "method" => method_cow).increment(1);
         histogram!("rpc_partial_cache_fulfillment_percentage", "method" => method_cow)
             .record(fulfilled_percentage);
     }
@@ -496,7 +512,7 @@ impl MetricsCollector {
 
     // Circuit Breaker Metrics
 
-    /// Record circuit breaker state transition
+    /// Record the current state of a circuit breaker
     pub fn record_circuit_breaker_state(
         &self,
         upstream: &str,
@@ -505,12 +521,6 @@ impl MetricsCollector {
     ) {
         gauge!("rpc_circuit_breaker_state", "upstream" => upstream.to_string())
             .set(state.as_gauge_value());
-        counter!(
-            "rpc_circuit_breaker_transitions_total",
-            "upstream" => upstream.to_string(),
-            "to_state" => state.as_metric_str().to_string()
-        )
-        .increment(1);
         gauge!("rpc_circuit_breaker_failure_count", "upstream" => upstream.to_string())
             .set(f64::from(failure_count));
     }
@@ -839,12 +849,12 @@ impl MetricsCollector {
 
     /// Record request/response sizes
     pub fn record_request_size(&self, method: &str, request_bytes: usize, response_bytes: usize) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         #[allow(clippy::cast_precision_loss)]
         {
             histogram!(
                 "rpc_request_size_bytes",
-                "method" => method_cow.clone()
+                "method" => method_cow
             )
             .record(request_bytes as f64);
             histogram!(
@@ -886,7 +896,7 @@ impl MetricsCollector {
 
     /// Record a validation error with type breakdown
     pub fn record_validation_error(&self, method: &str, error: &ValidationError) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!(
             "rpc_validation_errors_by_type_total",
             "method" => method_cow,
@@ -912,7 +922,7 @@ impl MetricsCollector {
 
     /// Record a proxy error with type breakdown
     pub fn record_proxy_error(&self, method: &str, error: &ProxyError) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!(
             "rpc_proxy_errors_by_type_total",
             "method" => method_cow,
@@ -946,7 +956,7 @@ impl MetricsCollector {
         duration_ms: u64,
     ) {
         self.record_request(method, upstream, true, duration_ms).await;
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!("rpc_operations_success_total", "operation" => operation.to_string(), "method" => method_cow).increment(1);
     }
 
@@ -960,7 +970,7 @@ impl MetricsCollector {
         error_type: &str,
     ) {
         self.record_request(method, upstream, false, duration_ms).await;
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!("rpc_operations_failure_total", "operation" => operation.to_string(), "method" => method_cow, "error_type" => error_type.to_string()).increment(1);
     }
 
@@ -1127,48 +1137,35 @@ mod tests {
         assert_eq!(summary.auth_failures, 2);
     }
 
-    // method_to_static Tests
-
     #[test]
-    fn test_method_to_static_common_methods() {
-        // Common methods should return Borrowed (static strings)
-        let methods = [
-            "net_version",
-            "eth_blockNumber",
-            "eth_chainId",
-            "eth_gasPrice",
-            "eth_getBalance",
-            "eth_getBlockByHash",
-            "eth_getBlockByNumber",
-            "eth_getLogs",
-            "eth_getTransactionByHash",
-            "eth_getTransactionReceipt",
-            "eth_getCode",
-            "eth_call",
-            "eth_estimateGas",
-            "eth_getTransactionCount",
-        ];
+    fn test_histograms_have_buckets() {
+        let recorder = prometheus_builder().unwrap().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            histogram!("rpc_request_duration_seconds").record(0.02);
+            histogram!("rpc_batch_request_size").record(3.0);
+        });
 
-        for method in &methods {
-            let cow = method_to_static(method);
-            assert!(
-                matches!(cow, Cow::Borrowed(_)),
-                "Method {method} should return Borrowed, got Owned"
-            );
+        let output = recorder.handle().render();
+        for line in [
+            "# TYPE rpc_request_duration_seconds histogram",
+            r#"rpc_request_duration_seconds_bucket{le="0.01"} 0"#,
+            r#"rpc_request_duration_seconds_bucket{le="0.025"} 1"#,
+            r#"rpc_batch_request_size_bucket{le="2"} 0"#,
+            r#"rpc_batch_request_size_bucket{le="5"} 1"#,
+        ] {
+            assert!(output.contains(line), "{line} is missing in:\n{output}");
         }
     }
 
-    #[test]
-    fn test_method_to_static_unknown_method() {
-        let cow = method_to_static("custom_unknown_method");
-        assert!(matches!(cow, Cow::Owned(_)));
-    }
+    // Method Label Tests
 
     #[test]
-    fn test_method_to_static_values() {
-        assert_eq!(method_to_static("eth_blockNumber").as_ref(), "eth_blockNumber");
-        assert_eq!(method_to_static("eth_getLogs").as_ref(), "eth_getLogs");
-        assert_eq!(method_to_static("custom_method").as_ref(), "custom_method");
+    fn test_method_names_from_clients_do_not_become_labels() {
+        for method in crate::types::ALLOWED_METHODS {
+            assert_eq!(counted_method(method), *method);
+        }
+        assert_eq!(counted_method("custom_method"), "unsupported");
+        assert_eq!(counted_method(""), "unsupported");
     }
 
     // upstream_to_static Tests

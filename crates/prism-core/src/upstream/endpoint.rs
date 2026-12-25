@@ -88,10 +88,13 @@ impl UpstreamEndpoint {
     /// the WebSocket handler for chain tip subscriptions.
     #[must_use]
     pub fn new(config: UpstreamConfig, http_client: Arc<HttpClient>) -> Self {
-        let circuit_breaker = Arc::new(CircuitBreaker::new(
-            config.circuit_breaker_threshold,
-            config.circuit_breaker_timeout_seconds,
-        ));
+        let circuit_breaker = Arc::new(
+            CircuitBreaker::new(
+                config.circuit_breaker_threshold,
+                config.circuit_breaker_timeout_seconds,
+            )
+            .for_upstream(Arc::clone(&config.name)),
+        );
 
         let websocket_handler = WebSocketHandler::new(config.clone(), http_client.clone());
 

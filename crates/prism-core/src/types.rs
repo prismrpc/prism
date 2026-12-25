@@ -138,6 +138,16 @@ pub fn is_method_allowed(method: &str) -> bool {
     ALLOWED_METHODS_SET.contains(method)
 }
 
+/// Name under which methods that Prism does not support are counted. Clients choose these names, so
+/// storing them would let a client fill memory and database.
+pub(crate) const UNSUPPORTED_METHOD: &str = "unsupported";
+
+/// Returns the name under which requests for a method are counted.
+#[inline]
+pub(crate) fn counted_method(method: &str) -> &'static str {
+    ALLOWED_METHODS_SET.get(method).copied().unwrap_or(UNSUPPORTED_METHOD)
+}
+
 /// Describes how a request was served from cache or upstream.
 ///
 /// Cache status is attached to RPC responses to indicate whether data came from cache,

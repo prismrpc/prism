@@ -196,6 +196,7 @@ async fn main() -> Result<()> {
     config.validate().map_err(|e| anyhow::anyhow!("Invalid configuration: {e}"))?;
 
     let services = init_core_services(&config, &shutdown_tx)?;
+    let metrics_handle = services.proxy_engine.get_metrics_collector().start_upkeep();
     let health_handle = services.health_checker.start_with_shutdown(shutdown_tx.subscribe());
 
     // Start alert evaluator background task
@@ -248,6 +249,7 @@ async fn main() -> Result<()> {
     let _ = websocket_handle.await;
     health_handle.abort();
     alert_evaluator_handle.abort();
+    metrics_handle.abort();
     if let Some(handle) = usage_flush_handle {
         handle.abort();
     }

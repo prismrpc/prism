@@ -36,6 +36,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * An empty batch is answered with the error `-32600` instead of an empty list
 * Responses have either `result` or `error`. They used to have both, one of them `null`
 * In the library, `ProxyError::InvalidRequest` is now `InvalidParams`, `UpstreamError::RpcError` has the `data` of the error as a third field, and `handle_rpc` of the server crate needs an `RpcState`
+* Durations and batch sizes in `/metrics` are histograms with buckets instead of summaries. Time series with the label `quantile` no longer exist. Use `histogram_quantile` with `rpc_request_duration_seconds_bucket` instead
+* Methods that Prism does not support are counted in `/metrics` as `method="unsupported"`
+* `timeRange` in the admin API is limited to one year
 * Prism does not start with `admin_token = "***"`, which is what a configuration export without secrets contains
 
 ### Added
@@ -99,6 +102,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * With hedging, a slow request was cancelled and sent again to the same provider instead of only asking a second one, so it took longer than without hedging
 * With hedging, clients got "No healthy upstreams available" instead of the error of the provider, and a failed request was not sent to another provider if `max_parallel` was 1 or nothing was known about the latency
 * With hedging, the first provider in the configuration was always asked first, even if it was the slowest. Its failures were not counted if another provider answered
+* Every invented method name was kept in memory and in `/metrics` forever, so that clients could use up the memory
+* If nobody read `/metrics`, every request took up some more memory until a restart
+* Repeated `eth_getLogs` requests for the newest blocks took up more memory each time and became slower
+* The latency charts of the admin API and two Grafana panels were always empty with Prometheus
+* The charts for request volume and cache hit rate in the admin API mixed the values of all methods instead of adding them up
+* `rpc_circuit_breaker_transitions_total` went up with every health check instead of only when the state changed
+* Every query of the admin API was sent to Prometheus, because the cached result was never found
+* A very long `timeRange` made requests to the admin API fail
+* The rate limiter of the admin API never forgot clients
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 
 ## [Released]
