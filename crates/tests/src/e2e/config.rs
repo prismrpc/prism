@@ -21,8 +21,6 @@ pub struct E2eConfig {
     pub timeout_seconds: u64,
     /// Pre-funded test account address (from deterministic mnemonic)
     pub test_account: String,
-    /// Pre-funded test account private key
-    pub test_private_key: String,
 }
 
 impl Default for E2eConfig {
@@ -42,8 +40,6 @@ impl Default for E2eConfig {
             timeout_seconds: 30,
             // First account from "test test test test test test test test test test test junk"
             test_account: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266".to_string(),
-            test_private_key: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
-                .to_string(),
         }
     }
 }

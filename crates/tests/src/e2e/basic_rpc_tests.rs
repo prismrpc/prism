@@ -68,7 +68,7 @@ async fn test_eth_get_balance() {
         "Test account should have a non-zero balance, got {balance}"
     );
 
-    println!("Balance for {test_account}: {balance} (took {duration:?})");
+    println!("Balance of the test account: {balance} (took {duration:?})");
 }
 
 #[tokio::test]

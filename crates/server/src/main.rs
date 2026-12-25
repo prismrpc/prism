@@ -640,6 +640,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_rpc_body_limits() {
+        async fn send(body: Body) -> (StatusCode, String) {
+            let config = create_test_config_no_auth();
+            let app = create_app(create_test_proxy_engine(), &config).await.unwrap();
+            let request = Request::post("/")
+                .header("content-type", "application/json")
+                .body(body)
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, String::from_utf8(bytes.to_vec()).unwrap())
+        }
+        let request_with = |params: &str| {
+            format!(r#"{{"jsonrpc":"2.0","method":"unsupported","params":{params},"id":1}}"#)
+        };
+        let request_of_size = |size: usize| {
+            let filler = size - request_with(r#"[""]"#).len();
+            request_with(&format!(r#"["{}"]"#, "a".repeat(filler)))
+        };
+        // Without a content length, so that the size is only known while reading
+        let in_chunks = |text: String| {
+            let chunks: Vec<_> = text
+                .into_bytes()
+                .chunks(64 * 1024)
+                .map(|chunk| Ok::<_, std::io::Error>(chunk.to_vec()))
+                .collect();
+            Body::from_stream(futures::stream::iter(chunks))
+        };
+        let limit = 1024 * 1024;
+
+        // These are read completely and rejected only because of their method
+        for body in [Body::from(request_of_size(limit)), in_chunks(request_of_size(limit))] {
+            let (_, answer) = send(body).await;
+            assert!(answer.contains("-32601"), "{answer}");
+        }
+        for body in [Body::from(request_of_size(limit + 1)), in_chunks(request_of_size(limit + 1))]
+        {
+            let (status, answer) = send(body).await;
+            assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{answer}");
+        }
+
+        // Deeply nested values would otherwise overflow the stack
+        let nested = request_with(&format!("{}{}", "[".repeat(100_000), "]".repeat(100_000)));
+        let (status, answer) = send(Body::from(nested)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(answer.contains("recursion limit exceeded"), "{answer}");
+    }
+
+    #[tokio::test]
     async fn test_batch_rpc_route_registered() {
         let proxy_engine = create_test_proxy_engine();
         let config = create_test_config_no_auth();
