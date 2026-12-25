@@ -1,0 +1,17 @@
+# Used by docker/docker-compose.prod.yml, where every service has its own container.
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: 'rpc-aggregator'
+    static_configs:
+      - targets: ['prism:3030']
+    metrics_path: '/metrics'
+    scrape_interval: 5s
+    scrape_timeout: 3s
+    honor_labels: true
+
+  - job_name: 'prometheus'
+    static_configs:
+      - targets: ['localhost:9090']

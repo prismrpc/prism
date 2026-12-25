@@ -629,28 +629,28 @@ docker run -it --rm \
 [tasks.docker-up]
 description = "Start production stack with Docker Compose"
 command = "docker"
-args = ["compose", "-f", "docker-compose.prod.yml", "up", "-d"]
+args = ["compose", "-f", "docker/docker-compose.prod.yml", "up", "-d"]
 
 [tasks.docker-up-monitoring]
 description = "Start production stack with monitoring (Prometheus + Grafana)"
 command = "docker"
-args = ["compose", "-f", "docker-compose.prod.yml", "--profile", "monitoring", "up", "-d"]
+args = ["compose", "-f", "docker/docker-compose.prod.yml", "--profile", "monitoring", "up", "-d"]
 
 [tasks.docker-down]
 description = "Stop Docker Compose stack"
 command = "docker"
-args = ["compose", "-f", "docker-compose.prod.yml", "--profile", "monitoring", "down"]
+args = ["compose", "-f", "docker/docker-compose.prod.yml", "--profile", "monitoring", "down"]
 
 [tasks.docker-logs]
 description = "Follow Docker container logs"
 command = "docker"
-args = ["compose", "-f", "docker-compose.prod.yml", "logs", "-f", "prism"]
+args = ["compose", "-f", "docker/docker-compose.prod.yml", "logs", "-f", "prism"]
 
 [tasks.docker-clean]
 description = "Remove Docker images and volumes"
 script = '''
 echo "Stopping containers..."
-docker compose -f docker-compose.prod.yml --profile monitoring down -v 2>/dev/null || true
+docker compose -f docker/docker-compose.prod.yml --profile monitoring down -v 2>/dev/null || true
 
 echo "Removing images..."
 docker images prism-rpc -q | xargs -r docker rmi 2>/dev/null || true

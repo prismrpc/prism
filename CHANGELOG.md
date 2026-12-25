@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The `config.example.toml` in the release archives works as it is. It used to require an API key database that did not exist
 * A config section with a missing field uses the default for that field. Prism used to refuse to start, also with the minimal configuration from the README
 * The release archives include the license files
+* API keys could not be created, listed or checked, because the key database had no `blind_index` and `scope` columns ([#20](https://github.com/prismrpc/prism/pull/20))
+* Prism creates the API key database when it does not exist. The Docker image used to stop at the start because of the missing database. A database made with an old `db/init.sql` never worked, move it away to get a new one
+* `docker/docker-compose.prod.yml` and its monitoring work from the repository root
 * An `eth_getLogs` request ending at the highest possible block number kept a CPU core busy forever. A few of them could stop the server
 * Malformed hashes in `eth_getBlockByHash`, `eth_getTransactionByHash` and `eth_getTransactionReceipt` closed the connection, which also lost all other answers of a batch. They now return an error
 * A long error page from a provider with special characters could stop the health checks until a restart
