@@ -195,12 +195,8 @@
 //! let cache_manager =
 //!     Arc::new(CacheManager::new(&CacheManagerConfig::default(), chain_state.clone())?);
 //!
-//! let reorg_config = ReorgManagerConfig {
-//!     safety_depth: 12,
-//!     max_reorg_depth: 100,
-//!     reorg_detection_threshold: 2,
-//!     coalesce_window_ms: 100,
-//! };
+//! let reorg_config =
+//!     ReorgManagerConfig { safety_depth: 12, max_reorg_depth: 100, coalesce_window_ms: 100 };
 //!
 //! let reorg_manager = ReorgManager::new(reorg_config, chain_state.clone(), cache_manager.clone());
 //!
@@ -228,7 +224,6 @@
 //!
 //! - `safety_depth`: Blocks beyond this depth from tip are considered safe (default: 12)
 //! - `max_reorg_depth`: Maximum blocks to search backwards for divergence (default: 100)
-//! - `reorg_detection_threshold`: Consecutive reorgs before alerting (currently unused)
 //! - `coalesce_window_ms`: Time window for batching rapid reorgs (default: 100ms)
 //!
 //! # Metrics

@@ -116,8 +116,10 @@
 //! # Example Usage
 //!
 //! ```rust,no_run
-//! use prism_core::auth::{repository::SqliteRepository, ApiKeyScope, AuthenticatedKey};
-//! use std::sync::Arc;
+//! use prism_core::auth::{
+//!     repository::{ApiKeyRepository, SqliteRepository},
+//!     AuthenticatedKey,
+//! };
 //!
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! // Initialize repository
