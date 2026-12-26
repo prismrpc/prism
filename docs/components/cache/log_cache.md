@@ -37,7 +37,7 @@ pub struct LogCacheConfig {
 |-------|------|---------|---------|
 | `chunk_size` | `u64` | `1000` | Number of blocks per chunk. Logs are organized into chunks for efficient indexing and invalidation. |
 | `max_exact_results` | `usize` | `10_000` | Maximum number of exact query results to cache. Uses Moka cache for LRU eviction. |
-| `max_bitmap_entries` | `usize` | `100_000` | Maximum entries per bitmap in inverted indexes. Prevents unbounded memory growth. If an address or topic has more logs in a chunk, queries for it fetch that chunk from the upstream. |
+| `max_bitmap_entries` | `usize` | `100_000` | Maximum entries per bitmap in inverted indexes. Prevents unbounded memory growth. If an address or topic has more logs in a chunk, queries for it fetch that chunk from the upstream, and one warning is logged. |
 | `safety_depth` | `u64` | `12` | Blocks from chain tip considered unsafe to cache (may be reorganized). |
 
 **Implementation**: Lines 13-28 in `log_cache.rs` (`LogCacheConfig` struct)

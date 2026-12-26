@@ -5,10 +5,13 @@
 //! concurrent access.
 
 use super::LogCache;
-use crate::cache::types::{LogId, LogRecord};
+use crate::{
+    cache::types::{LogId, LogRecord},
+    utils::hex_buffer::{format_address, format_hash32},
+};
 use roaring::RoaringBitmap;
 use std::sync::{atomic::Ordering, Arc};
-use tracing::{error, info, trace};
+use tracing::{error, info, trace, warn};
 
 impl LogCache {
     // ===== Insert Operations =====
@@ -82,14 +85,14 @@ impl LogCache {
                 let max_u64 = u64::try_from(self.config.max_bitmap_entries).unwrap_or(u64::MAX);
                 if entry.len() < max_u64 {
                     Arc::make_mut(&mut entry).insert(packed_id);
-                } else {
-                    self.overflow_addresses.insert(key);
-                    error!(
-                        address = ?log_record.address,
+                } else if self.overflow_addresses.insert(key) {
+                    // Only for the first log that does not fit, because thousands can follow
+                    warn!(
+                        address = %format_address(&log_record.address),
                         cap = self.config.max_bitmap_entries,
                         block = log_id.block_number,
-                        log_index = log_id.log_index,
-                        "address index bitmap overflow - queries for this address will not use the cache for these blocks"
+                        chunk_size = self.config.chunk_size,
+                        "address index is full, queries for this address do not use the cache for this chunk of blocks"
                     );
                 }
             }
@@ -113,16 +116,19 @@ impl LogCache {
                             u64::try_from(self.config.max_bitmap_entries).unwrap_or(u64::MAX);
                         if entry.len() < max_u64 {
                             Arc::make_mut(&mut entry).insert(packed_id);
-                        } else {
-                            #[allow(clippy::cast_possible_truncation)]
-                            self.overflow_topics.insert((chunk_id, i as u8, *topic));
-                            error!(
-                                topic = ?topic,
+                            continue;
+                        }
+
+                        #[allow(clippy::cast_possible_truncation)]
+                        let is_first = self.overflow_topics.insert((chunk_id, i as u8, *topic));
+                        if is_first {
+                            warn!(
+                                topic = %format_hash32(topic),
                                 topic_position = i,
                                 cap = self.config.max_bitmap_entries,
                                 block = log_id.block_number,
-                                log_index = log_id.log_index,
-                                "topic index bitmap overflow - queries for this topic will not use the cache for these blocks"
+                                chunk_size = self.config.chunk_size,
+                                "topic index is full, queries for this topic do not use the cache for this chunk of blocks"
                             );
                         }
                     }
