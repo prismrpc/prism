@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 * `request_timeout_seconds` is 90 if the configuration does not set it, as documented. It was still 30 in version 0.1.0, which is as long as a provider may take for `eth_getLogs`. If a provider did not answer such a request, the client got a timeout instead of the answer of another provider
 * `eth_getLogs` requests for an address or topic with more than `max_bitmap_entries` logs in 1000 blocks are answered from the cache. They were always sent to a provider. On mainnet this affected `Transfer` events after about 500 cached blocks
+* If a provider does not answer a request because of its own limits, up to two others are asked. For example, some accept `eth_getLogs` only with an address, or only for small ranges. The client used to get the error although another provider would have answered
 
 ### Security
 * Updated dependencies with known vulnerabilities, among them the libraries for TLS, HTTP/2 and JSON

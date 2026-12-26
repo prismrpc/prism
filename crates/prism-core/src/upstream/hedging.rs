@@ -186,8 +186,9 @@ impl HedgeExecutor {
     /// The upstreams are used in the given order. The answer names the one that sent it.
     ///
     /// # Errors
-    /// Returns the last error if all requests fail, and an error caused by the request itself
-    /// immediately, because it is the same everywhere. Returns
+    /// Returns the last error if all requests fail, preferably one of an upstream that does not
+    /// serve the request. Invalid requests and reverts are returned immediately, because they are
+    /// the same everywhere. Returns
     /// [`UpstreamError::NoHealthyUpstreams`] if there are no upstreams.
     pub async fn execute_hedged(
         &self,
@@ -273,12 +274,7 @@ impl HedgeExecutor {
                 biased;
                 result = running.next() => match result {
                     Some(Err(e)) if e.should_try_next_upstream() => {
-                        // Nothing was sent in this case, so earlier errors say more
-                        if !matches!(e, UpstreamError::CircuitBreakerOpen) ||
-                            matches!(last_error, UpstreamError::NoHealthyUpstreams)
-                        {
-                            last_error = e;
-                        }
+                        last_error = last_error.or_more_useful(e);
                         if start.elapsed() < FAILOVER_WINDOW {
                             running.extend(next.next().map(|next| self.start(next, request)));
                         }

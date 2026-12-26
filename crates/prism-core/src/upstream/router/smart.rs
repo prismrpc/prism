@@ -74,9 +74,10 @@ impl SmartRouter {
 
     /// Sends the request to one upstream after the other until one of them answers.
     ///
-    /// The next upstream is only tried if the previous one failed or limits its requests. Errors
-    /// caused by the request are returned, because they are the same everywhere. The upstream is
-    /// selected by score if scoring is enabled, and by response time otherwise.
+    /// The next upstream is tried if the previous one failed, limits its requests or does not
+    /// serve this one. Invalid requests and reverts are returned, because they are the same
+    /// everywhere. The upstream is selected by score if scoring is enabled, and by response time
+    /// otherwise.
     async fn route_with_failover(
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
@@ -84,7 +85,7 @@ impl SmartRouter {
         let start = Instant::now();
         let mut candidates = ctx.get_capable_upstreams(request).await;
         let mut attempts = 0;
-        let mut last_error = None;
+        let mut last_error = UpstreamError::NoHealthyUpstreams;
 
         while attempts < MAX_ATTEMPTS && start.elapsed() < FAILOVER_WINDOW {
             let Some(upstream) = Self::select_upstream(&candidates, ctx).await else {
@@ -94,26 +95,24 @@ impl SmartRouter {
 
             match Self::send_to_upstream(&upstream, request, ctx).await {
                 Ok(response) => return Ok(response),
-                // Nothing was sent, so this is not an attempt and says less than earlier errors
-                Err(UpstreamError::CircuitBreakerOpen) => {
-                    last_error.get_or_insert(UpstreamError::CircuitBreakerOpen);
-                }
                 Err(e) if e.should_try_next_upstream() => {
-                    warn!(
-                        upstream = %upstream.config().name,
-                        method = %request.method,
-                        error = %e,
-                        other_upstreams = candidates.len(),
-                        "request to upstream failed"
-                    );
-                    attempts += 1;
-                    last_error = Some(e);
+                    let upstream = &upstream.config().name;
+                    let (method, others) = (&request.method, candidates.len());
+                    if e.is_request_error() {
+                        // Clients can cause these at will
+                        debug!(%upstream, %method, error = %e, others, "upstream refused the request");
+                    } else if !matches!(e, UpstreamError::CircuitBreakerOpen) {
+                        warn!(%upstream, %method, error = %e, others, "request to upstream failed");
+                    }
+                    // Nothing is sent if the circuit breaker is open, so that is not an attempt
+                    attempts += usize::from(!matches!(e, UpstreamError::CircuitBreakerOpen));
+                    last_error = last_error.or_more_useful(e);
                 }
                 Err(e) => return Err(e),
             }
         }
 
-        Err(last_error.unwrap_or(UpstreamError::NoHealthyUpstreams))
+        Err(last_error)
     }
 
     /// Selects the best of the given upstreams. One that should be avoided at the moment is only

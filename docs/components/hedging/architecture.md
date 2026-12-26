@@ -397,8 +397,8 @@ There is no hedge delay, and so only failover, if `max_parallel` is 1 or nothing
 
 | Outcome | Result |
 |---------|--------|
-| Error caused by the request, such as invalid parameters | Returned immediately, because it is the same everywhere |
-| All upstreams fail | The last error |
+| Invalid request or revert | Returned immediately, because it is the same everywhere |
+| All upstreams fail | The last error, preferably one of an upstream that does not serve the request |
 | No upstreams | `UpstreamError::NoHealthyUpstreams` |
 
 ## Integration Points

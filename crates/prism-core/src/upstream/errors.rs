@@ -311,14 +311,41 @@ impl UpstreamError {
 
     /// Returns `true` if another upstream can probably answer the request.
     ///
-    /// This is the case if the upstream failed, limits the requests or is blocked by its circuit
-    /// breaker. Errors caused by the request itself are the same everywhere, and
-    /// [`Self::ConcurrencyLimit`] is a limit of Prism that all upstreams share.
+    /// This is the case if the upstream failed, limits the requests, is blocked by its circuit
+    /// breaker or does not serve this block, state or range. Invalid requests and reverts are the
+    /// same everywhere, and [`Self::ConcurrencyLimit`] is a limit of Prism that all upstreams
+    /// share.
     #[must_use]
     pub fn should_try_next_upstream(&self) -> bool {
         self.should_penalize_upstream() ||
             self.is_rate_limit() ||
+            self.is_request_error() ||
             matches!(self, Self::CircuitBreakerOpen)
+    }
+
+    /// Returns `true` if the upstream works but does not answer this particular request.
+    #[must_use]
+    pub fn is_request_error(&self) -> bool {
+        self.rpc_category() == Some(RpcErrorCategory::RequestError)
+    }
+
+    /// Returns the error that tells a client more, or `other` if both are equally useful.
+    ///
+    /// Clients can react to a refusal, for example with a smaller range. Without a request being
+    /// sent, there is the least to say.
+    #[must_use]
+    pub(crate) fn or_more_useful(self, other: Self) -> Self {
+        let rank = |error: &Self| match error {
+            Self::NoHealthyUpstreams => 0,
+            Self::CircuitBreakerOpen => 1,
+            _ if error.is_request_error() => 3,
+            _ => 2,
+        };
+        if rank(&other) >= rank(&self) {
+            other
+        } else {
+            self
+        }
     }
 
     /// Returns `true` if this error is the upstream's fault. Such errors lower its score and
@@ -474,7 +501,7 @@ mod tests {
             assert_eq!(category, RpcErrorCategory::RequestError, "{code} {message}");
             assert!(!category.should_penalize_upstream());
             assert!(!category.should_trigger_circuit_breaker());
-            assert!(!UpstreamError::RpcError(code, message.into(), None).should_try_next_upstream());
+            assert!(UpstreamError::RpcError(code, message.into(), None).should_try_next_upstream());
         }
 
         // The contract chooses the reason of a revert
@@ -503,6 +530,7 @@ mod tests {
             UpstreamError::RpcError(-32603, "Internal error".into(), None),
             UpstreamError::RpcError(-32005, "limit exceeded".into(), None),
             UpstreamError::RpcError(-32016, "over rate limit".into(), None),
+            UpstreamError::RpcError(-32701, "Please specify an address".into(), None),
         ] {
             assert!(error.should_try_next_upstream(), "{error:?}");
         }
@@ -515,6 +543,21 @@ mod tests {
             UpstreamError::RpcError(3, "execution reverted".into(), None),
         ] {
             assert!(!error.should_try_next_upstream(), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn test_or_more_useful() {
+        let refused = || UpstreamError::RpcError(-32000, "block range is too large".into(), None);
+        for (first, second, expected) in [
+            (UpstreamError::NoHealthyUpstreams, UpstreamError::CircuitBreakerOpen, "breaker"),
+            (UpstreamError::Timeout, UpstreamError::CircuitBreakerOpen, "timeout"),
+            (UpstreamError::Timeout, UpstreamError::HttpError(503, "down".into()), "down"),
+            (UpstreamError::Timeout, refused(), "range"),
+            (refused(), UpstreamError::Timeout, "range"),
+        ] {
+            let error = format!("{:?}", first.or_more_useful(second)).to_lowercase();
+            assert!(error.contains(expected), "{error} should contain {expected}");
         }
     }
 
