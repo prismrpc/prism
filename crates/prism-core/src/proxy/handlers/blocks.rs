@@ -7,6 +7,7 @@ use crate::{
         converter::{
             block_header_and_body_to_json, block_with_transactions_to_json, json_block_to_records,
         },
+        log_cache::CacheSnapshot,
         types::{BlockBody, BlockHeader},
     },
     proxy::engine::SharedContext,
@@ -79,10 +80,12 @@ impl BlocksHandler {
         debug!(block_number = block_number, "block cache miss, fetching from upstream");
         self.ctx.metrics_collector.record_cache_miss("eth_getBlockByNumber");
 
+        let snapshot = self.ctx.cache_manager.log_cache.snapshot();
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_block_from_response(result, |h| h.number == block_number, true).await;
+            self.cache_block_from_response(result, |h| h.number == block_number, true, snapshot)
+                .await;
         }
 
         Ok(response)
@@ -129,10 +132,11 @@ impl BlocksHandler {
         debug!(block_hash = block_hash, "block cache miss, fetching from upstream");
         self.ctx.metrics_collector.record_cache_miss("eth_getBlockByHash");
 
+        let snapshot = self.ctx.cache_manager.log_cache.snapshot();
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_block_from_response(result, |h| h.hash == block_hash_array, false)
+            self.cache_block_from_response(result, |h| h.hash == block_hash_array, false, snapshot)
                 .await;
         }
 
@@ -170,6 +174,7 @@ impl BlocksHandler {
         block_json: &Value,
         is_requested: impl Fn(&BlockHeader) -> bool,
         canonical: bool,
+        snapshot: CacheSnapshot,
     ) {
         if block_json.is_null() {
             return;
@@ -185,7 +190,10 @@ impl BlocksHandler {
             );
             return;
         }
-        self.ctx.cache_manager.insert_block(header, body, transactions, canonical).await;
+        let cache_manager = &self.ctx.cache_manager;
+        let (block_number, block_hash) = (header.number, header.hash);
+        let store = cache_manager.insert_block(header, body, transactions, canonical);
+        cache_manager.store_if_current(snapshot, block_number, &block_hash, store).await;
     }
 }
 

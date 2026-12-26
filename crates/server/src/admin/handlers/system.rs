@@ -75,17 +75,23 @@ pub async fn get_status(State(state): State<AdminState>) -> impl IntoResponse {
     )
 )]
 pub async fn get_info(State(state): State<AdminState>) -> impl IntoResponse {
+    let upstreams = state.proxy_engine.get_upstream_manager();
     let info = SystemInfo {
         instance_name: state.config.admin.instance_name.clone(),
         version: format!("v{}", state.version),
         build_date: state.build_date.to_string(),
         git_commit: state.git_commit.to_string(),
-        features: vec![
-            "cache".to_string(),
-            "hedging".to_string(),
-            "scoring".to_string(),
-            "circuit-breaker".to_string(),
-        ],
+        features: [
+            ("cache", state.config.cache.enabled),
+            ("hedging", upstreams.get_hedge_config().enabled),
+            ("scoring", upstreams.get_scoring_config().enabled),
+            ("consensus", upstreams.is_consensus_enabled().await),
+            ("circuit-breaker", true),
+        ]
+        .into_iter()
+        .filter(|(_, is_enabled)| *is_enabled)
+        .map(|(name, _)| name.to_string())
+        .collect(),
         capabilities: Capabilities {
             supports_web_socket: false,
             supports_batch: true,

@@ -13,7 +13,10 @@ use parking_lot::Mutex;
 use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -32,6 +35,8 @@ const VERIFY_LOCKS: usize = 64;
 pub struct ApiKeyAuth {
     repository: Arc<dyn ApiKeyRepository>,
     cache: DashMap<String, CachedAuth>,
+    /// Number of keys that were changed or revoked
+    changes: AtomicU64,
     usage: DashMap<i64, Arc<Mutex<KeyUsage>>>,
     verify_locks: Vec<tokio::sync::Mutex<()>>,
     lock_hasher: RandomState,
@@ -122,6 +127,7 @@ impl ApiKeyAuth {
         Self {
             repository,
             cache: DashMap::new(),
+            changes: AtomicU64::new(0),
             usage: DashMap::new(),
             verify_locks: (0..VERIFY_LOCKS).map(|_| tokio::sync::Mutex::new(())).collect(),
             lock_hasher: RandomState::new(),
@@ -148,6 +154,7 @@ impl ApiKeyAuth {
             return Ok(key);
         }
 
+        let changes = self.changes.load(Ordering::Acquire);
         let api_key_record = self
             .repository
             .find_and_verify_key(api_key)
@@ -187,6 +194,10 @@ impl ApiKeyAuth {
             api_key.to_string(),
             CachedAuth { key: authenticated.clone(), cached_at: Instant::now() },
         );
+        // A key can be changed or revoked while it is verified
+        if self.changes.load(Ordering::Acquire) != changes {
+            self.cache.remove(api_key);
+        }
 
         Ok(authenticated)
     }
@@ -201,6 +212,7 @@ impl ApiKeyAuth {
     /// Makes the next request with this key read it from the database again. Call it after changing
     /// or revoking a key.
     pub fn forget(&self, key_id: i64) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
         self.cache.retain(|_, cached| cached.key.id != key_id);
     }
 

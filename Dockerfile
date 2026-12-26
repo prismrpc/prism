@@ -17,6 +17,8 @@ WORKDIR /build
 
 # Copy workspace manifests first for better layer caching
 COPY Cargo.toml Cargo.lock ./
+# rustup installs the compiler that the tests use
+COPY rust-toolchain.toml ./
 COPY crates/ ./crates/
 # Compiled into the binaries, which create the API key database with it
 COPY db/init.sql ./db/init.sql

@@ -68,6 +68,14 @@ fn validate_config(file: &str) -> CliResult<()> {
         AppConfig::from_file(file).map_err(|e| super::utils::CliError::Config(e.to_string()))?;
 
     print_info("Validating configuration...");
+    // Problems that do not keep Prism from starting are only logged
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .without_time()
+        .with_target(false)
+        .finish();
+    let _ = tracing_subscriber::util::SubscriberInitExt::try_init(subscriber);
     config.validate().map_err(super::utils::CliError::Config)?;
 
     print_success("Configuration is valid!");
@@ -105,8 +113,8 @@ fn validate_config(file: &str) -> CliResult<()> {
 }
 
 fn show_config(file: &str, show_sensitive: bool) -> CliResult<()> {
-    let config =
-        AppConfig::from_file(file).map_err(|e| super::utils::CliError::Config(e.to_string()))?;
+    let config = AppConfig::from_existing_file(file)
+        .map_err(|e| super::utils::CliError::Config(e.to_string()))?;
 
     println!("Configuration from {file}:");
     println!("{}", render_config(&config, show_sensitive));
@@ -264,8 +272,8 @@ format = "pretty"
 }
 
 async fn test_upstreams(file: &str, timeout: u64) -> CliResult<()> {
-    let config =
-        AppConfig::from_file(file).map_err(|e| super::utils::CliError::Config(e.to_string()))?;
+    let config = AppConfig::from_existing_file(file)
+        .map_err(|e| super::utils::CliError::Config(e.to_string()))?;
 
     print_info(&format!("Testing {} upstream providers...", config.upstreams.providers.len()));
 

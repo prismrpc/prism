@@ -279,6 +279,10 @@ impl HedgeExecutor {
                             running.extend(next.next().map(|next| self.start(next, request)));
                         }
                     }
+                    // Says nothing about the requests that are still running
+                    Some(Err(e @ UpstreamError::ConcurrencyLimit(_))) if !running.is_empty() => {
+                        last_error = last_error.or_more_useful(e);
+                    }
                     Some(result) => {
                         if let (true, Ok(response), Some(primary)) = (is_hedged, &result, primary) {
                             let winner = response.serving_upstream.as_ref().unwrap_or(primary);

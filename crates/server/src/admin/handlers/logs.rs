@@ -17,6 +17,20 @@ use crate::admin::{
     AdminState,
 };
 
+/// Rejects timestamps that cannot be read, because the answer would contain logs of all times.
+fn check_timestamps(params: &LogQueryParams) -> Result<(), (StatusCode, String)> {
+    for (name, value) in [("from", &params.from), ("to", &params.to)] {
+        if let Some(value) = value {
+            chrono::DateTime::parse_from_rfc3339(value).map_err(|_| {
+                let example = "2026-01-31T12:00:00Z";
+                let message = format!("{name} is not a timestamp such as {example}: {value}");
+                (StatusCode::BAD_REQUEST, message)
+            })?;
+        }
+    }
+    Ok(())
+}
+
 /// GET /admin/logs
 ///
 /// Query logs with filtering and pagination.
@@ -35,15 +49,16 @@ use crate::admin::{
     ),
     responses(
         (status = 200, description = "Log query results", body = LogQueryResponse),
+        (status = 400, description = "from or to is not a valid timestamp"),
         (status = 500, description = "Internal server error")
     )
 )]
 pub async fn query_logs(
     State(state): State<AdminState>,
     Query(params): Query<LogQueryParams>,
-) -> impl IntoResponse {
-    let response = state.log_buffer.query(&params);
-    Json(response)
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    check_timestamps(&params)?;
+    Ok(Json(state.log_buffer.query(&params)))
 }
 
 /// GET /admin/logs/services
@@ -84,13 +99,15 @@ pub async fn list_log_services(State(state): State<AdminState>) -> impl IntoResp
     ),
     responses(
         (status = 200, description = "Log export file", body = LogQueryResponse, content_type = "application/json"),
+        (status = 400, description = "from or to is not a valid timestamp"),
         (status = 500, description = "Internal server error")
     )
 )]
 pub async fn export_logs(
     State(state): State<AdminState>,
     Query(params): Query<LogQueryParams>,
-) -> impl IntoResponse {
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    check_timestamps(&params)?;
     let response = state.log_buffer.query(&params);
 
     // Generate filename with timestamp
@@ -99,12 +116,12 @@ pub async fn export_logs(
     let content_disposition = format!("attachment; filename=\"{filename}\"");
 
     // Return with Content-Disposition header for download
-    (
+    Ok((
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/json".to_string()),
             (header::CONTENT_DISPOSITION, content_disposition),
         ],
         Json(response),
-    )
+    ))
 }

@@ -1,7 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -197,6 +197,8 @@ pub struct WebSocketHandler {
     failure_tracker: Arc<RwLock<WebSocketFailureTracker>>,
     timeouts: Timeouts,
     subscribed: AtomicBool,
+    /// Highest block that the upstream has announced, shared with its endpoint
+    height: Arc<AtomicU64>,
 }
 
 impl WebSocketHandler {
@@ -209,7 +211,14 @@ impl WebSocketHandler {
             failure_tracker: Arc::new(RwLock::new(WebSocketFailureTracker::default())),
             timeouts: Timeouts::default(),
             subscribed: AtomicBool::new(false),
+            height: Arc::default(),
         }
+    }
+
+    /// Raises this height when the upstream announces a new head.
+    pub(super) fn with_height(mut self, height: Arc<AtomicU64>) -> Self {
+        self.height = height;
+        self
     }
 
     /// Returns whether there is a connection with a confirmed subscription.
@@ -329,6 +338,12 @@ impl WebSocketHandler {
     /// method not allowed, or forbidden access.
     async fn connect_websocket(&self, ws_url: &str) -> Result<Socket, UpstreamError> {
         tracing::info!(ws_url = %mask_url(ws_url), upstream = %self.config.name, "connecting to websocket");
+
+        // rustls panics without a default if several providers are compiled in. The server sets one
+        // at the start, other programs that use this library may not
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
 
         let limit = self.timeouts.connect;
         let Ok(result) = timeout(limit, tokio_tungstenite::connect_async(ws_url)).await else {
@@ -561,6 +576,8 @@ impl WebSocketHandler {
             tracing::warn!(upstream = %self.config.name, "no valid block number and hash found");
             return None;
         };
+        // Before the tip moves, so that requests for the new block find an upstream
+        self.height.fetch_max(head.number, Ordering::Relaxed);
         Self::process_head(head, cache_manager, reorg_manager, &self.config.name).await;
 
         if !reorg_manager.validate_block_hash(head.number, head.hash) {
@@ -749,7 +766,7 @@ impl WebSocketHandler {
             }
         };
 
-        if let Some(error) = json.get("error") {
+        if let Some(error) = json.get("error").filter(|error| !error.is_null()) {
             tracing::warn!(
                 what = what,
                 upstream = upstream_name,
@@ -958,6 +975,20 @@ impl WebSocketHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Programs that use the library do not have to choose a provider for rustls.
+    #[tokio::test]
+    async fn test_encrypted_connections_work_without_a_default_provider() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let config = UpstreamConfig { ws_url: Some(url.clone()), ..UpstreamConfig::default() };
+        let handler = WebSocketHandler::new(config, Arc::new(HttpClient::new().unwrap()));
+
+        // Used to panic. The server closes the connection, so there is only an error
+        assert!(handler.connect_websocket(&url).await.is_err());
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
     use std::sync::Arc;
 
     #[test]

@@ -216,7 +216,7 @@ pub enum AuthError {
     UnsupportedMethod(String),
 
     /// Another API key already has this name
-    #[error("An API key named '{0}' already exists")]
+    #[error("An API key named '{0}' already exists. Revoked keys keep their name")]
     KeyNameTaken(String),
 
     /// Database operation failed

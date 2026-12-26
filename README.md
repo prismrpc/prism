@@ -61,7 +61,7 @@ cargo make build-release
 
 ### Minimal Configuration
 
-Prism reads configuration from a TOML file. You can set the path with the `PRISM_CONFIG` environment variable. If not set, Prism will look for `config/config.toml`.
+Prism reads configuration from a TOML file. You can set the path with the `PRISM_CONFIG` environment variable. If not set, Prism will look for `config/config.toml`. If that does not exist, Prism starts with two example providers that do not work without an API key, and logs an error.
 
 #### Example minimal config
 
@@ -287,7 +287,7 @@ The Admin API provides the following endpoint groups:
 | **Upstreams** | `/admin/upstreams/*` | List, create, update, delete upstreams; health checks; circuit breaker control. Upstreams that were added are still there after a restart |
 | **Cache** | `/admin/cache/*` | Statistics, hit rates, memory usage, cache invalidation |
 | **Metrics** | `/admin/metrics/*` | KPIs, latency percentiles, request volume, error distribution |
-| **Alerts** | `/admin/alerts/*` | Alert management, rule configuration, acknowledgment. Rules are lost on restart |
+| **Alerts** | `/admin/alerts/*` | Alert management, rule configuration, acknowledgment. Rules are still there after a restart, alerts are not |
 | **API Keys** | `/admin/apikeys/*` | Key management (when auth is enabled) |
 | **Logs** | `/admin/logs/*` | Log querying and export |
 | **Config** | `/admin/config/*` | Configuration export and persistence |

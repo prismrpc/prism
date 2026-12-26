@@ -66,6 +66,18 @@ async fn rules_store_the_name_of_an_upstream() {
         assert_eq!(status, StatusCode::OK, "{created}");
         assert_eq!(created["condition"], unhealthy(name));
     }
+
+    let (path, new_name) = (format!("/admin/upstreams/{}", added.id), json!({"name": "renamed"}));
+    let (status, _) = servers.admin(Method::PUT, &path, AUTH, Some(&new_name)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, rules) = servers.admin(Method::GET, RULES, AUTH, None).await;
+    let conditions: Vec<_> = rules
+        .as_array()
+        .expect("a list")
+        .iter()
+        .map(|rule| &rule["condition"])
+        .collect();
+    assert_eq!(conditions, [&unhealthy("infura"), &unhealthy("renamed")]);
 }
 
 #[tokio::test]
@@ -132,5 +144,18 @@ async fn bulk_changes_are_in_the_audit_log() {
             .collect();
         assert_eq!(fields.len(), 1, "only alerts that existed: {fields:?}");
         assert!(fields[0].contains("alert-1") && fields[0].contains("127.0.0.1"), "{fields:?}");
+    }
+}
+
+#[tokio::test]
+async fn logs_are_not_returned_for_invalid_timestamps() {
+    let servers = start().await;
+    for (path, status) in [
+        ("/admin/logs?from=2099-01-01T00:00:00%2B00:00", StatusCode::OK),
+        // The plus sign means a space
+        ("/admin/logs?from=2099-01-01T00:00:00+00:00", StatusCode::BAD_REQUEST),
+        ("/admin/logs/export?to=2099-01-01", StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(servers.admin(Method::GET, path, AUTH, None).await.0, status, "{path}");
     }
 }

@@ -93,12 +93,10 @@ safety_depth = 6
 hot_window_size = 50
 max_headers = 1000
 max_bodies = 1000
-safety_depth = 6
 
 [cache.manager_config.transaction_cache]
 max_transactions = 5000
 max_receipts = 5000
-safety_depth = 6
 
 [cache.manager_config.reorg_manager]
 safety_depth = 12

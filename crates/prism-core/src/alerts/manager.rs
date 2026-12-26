@@ -4,7 +4,7 @@ use std::{path::PathBuf, sync::Arc};
 
 use parking_lot::RwLock;
 
-use super::types::{Alert, AlertRule, AlertStatus};
+use super::types::{Alert, AlertCondition, AlertRule, AlertStatus};
 use crate::utils::JsonFile;
 
 /// Maximum number of alerts to keep in memory.
@@ -133,6 +133,22 @@ impl AlertManager {
 
         self.save_rules();
         Some(enabled)
+    }
+
+    /// Changes the name of an upstream in all rules about it.
+    pub fn rename_upstream(&self, old_name: &str, new_name: &str) {
+        let mut is_changed = false;
+        for rule in self.rules.write().iter_mut() {
+            if let AlertCondition::UpstreamUnhealthy { upstream_id } = &mut rule.condition {
+                if upstream_id == old_name {
+                    *upstream_id = new_name.to_string();
+                    is_changed = true;
+                }
+            }
+        }
+        if is_changed {
+            self.save_rules();
+        }
     }
 
     /// Gets all alert rules.
@@ -291,6 +307,36 @@ impl Default for AlertManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rules_follow_a_renamed_upstream() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let manager = AlertManager::with_rules_file(path.clone()).unwrap();
+        for (id, upstream) in [("1", "old"), ("2", "other")] {
+            assert!(manager.add_rule(AlertRule::new(
+                id.to_string(),
+                "down".to_string(),
+                AlertCondition::UpstreamUnhealthy { upstream_id: upstream.to_string() },
+                AlertSeverity::Critical,
+                true,
+                60,
+            )));
+        }
+
+        manager.rename_upstream("old", "new");
+
+        // Also after a restart
+        for manager in [manager, AlertManager::with_rules_file(path).unwrap()] {
+            let names: Vec<_> = manager.get_rules().into_iter().map(|r| r.condition).collect();
+            assert_eq!(
+                names,
+                ["new", "other"].map(|name| AlertCondition::UpstreamUnhealthy {
+                    upstream_id: name.to_string()
+                })
+            );
+        }
+    }
     use crate::alerts::types::{AlertCondition, AlertSeverity};
 
     #[test]

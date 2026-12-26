@@ -4,6 +4,7 @@ use axum::{
     response::{IntoResponse, Response},
     Extension, Json,
 };
+use futures::{stream, StreamExt};
 use prism_core::{
     auth::AuthError,
     middleware::KeySession,
@@ -29,6 +30,8 @@ const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct RpcState {
     proxy_engine: Arc<ProxyEngine>,
     permits: Arc<Semaphore>,
+    /// How many requests of the same batch are processed at the same time.
+    batch_concurrency: usize,
     request_timeout: Duration,
 }
 
@@ -36,6 +39,7 @@ impl RpcState {
     /// Creates the state for the RPC route.
     ///
     /// At most `max_concurrent_requests` requests are processed at the same time, and others wait.
+    /// Each request of a batch counts, and one batch uses at most half of them.
     /// A request that is not finished after `request_timeout` is answered with an error.
     #[must_use]
     pub fn new(
@@ -44,7 +48,12 @@ impl RpcState {
         request_timeout: Duration,
     ) -> Self {
         let permits = Semaphore::new(max_concurrent_requests.min(Semaphore::MAX_PERMITS));
-        Self { proxy_engine, permits: Arc::new(permits), request_timeout }
+        Self {
+            proxy_engine,
+            permits: Arc::new(permits),
+            batch_concurrency: (max_concurrent_requests / 2).max(1),
+            request_timeout,
+        }
     }
 }
 
@@ -136,13 +145,19 @@ fn answer(status: StatusCode, cache_status: String, body: &impl serde::Serialize
     (status, [("x-cache-status", cache_status)], Json(body)).into_response()
 }
 
-/// Processes one request, within the limits of the API key it was made with.
+/// Processes one request, within the limits of the server and of the API key it was made with.
 async fn process_request(
-    proxy_engine: &ProxyEngine,
+    state: &RpcState,
     session: Option<&KeySession>,
     deadline: Deadline,
     payload: Value,
 ) -> Result<JsonRpcResponse, RequestFailure> {
+    let Ok(Ok(_permit)) = timeout(deadline.remaining(), state.permits.acquire()).await else {
+        warn!("request timed out while waiting for other requests to finish");
+        return Err(RequestFailure::TimedOut);
+    };
+
+    let proxy_engine = &state.proxy_engine;
     let request: JsonRpcRequest =
         serde_json::from_value(payload).map_err(|e| RequestFailure::Invalid(e.to_string()))?;
     let method = request.method.clone();
@@ -162,6 +177,11 @@ async fn process_request(
         result.map_err(RequestFailure::Failed)
     } else {
         warn!(method = %method, "request timed out");
+        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        proxy_engine
+            .get_metrics_collector()
+            .record_request(&method, "upstream", false, elapsed_ms)
+            .await;
         Err(RequestFailure::TimedOut)
     };
     if let Some(session) = session {
@@ -193,17 +213,10 @@ pub async fn handle_rpc(
     };
 
     let id = extract_request_id(&payload);
-    let Ok(Ok(_permit)) = timeout(deadline.remaining(), state.permits.acquire()).await else {
-        warn!("request timed out while waiting for other requests to finish");
-        return RequestFailure::TimedOut.into_answer(id);
-    };
-
     let session = session.as_ref().map(|Extension(session)| session);
     match payload {
-        Value::Array(items) => {
-            handle_batch_request(&state.proxy_engine, session, deadline, items).await
-        }
-        payload => match process_request(&state.proxy_engine, session, deadline, payload).await {
+        Value::Array(items) => handle_batch_request(&state, session, deadline, items).await,
+        payload => match process_request(&state, session, deadline, payload).await {
             Ok(response) => {
                 let cache_status =
                     response.cache_status.as_ref().unwrap_or(&CacheStatus::Miss).to_string();
@@ -215,7 +228,7 @@ pub async fn handle_rpc(
 }
 
 async fn handle_batch_request(
-    proxy_engine: &ProxyEngine,
+    state: &RpcState,
     session: Option<&KeySession>,
     deadline: Deadline,
     items: Vec<Value>,
@@ -232,14 +245,17 @@ async fn handle_batch_request(
         return RequestFailure::Invalid(reason).into_answer(Arc::default());
     }
 
-    // Runs all requests concurrently and keeps their order
-    let responses = futures::future::join_all(items.into_iter().map(|item| async move {
-        let id = extract_request_id(&item);
-        process_request(proxy_engine, session, deadline, item)
-            .await
-            .unwrap_or_else(|e| e.into_response(id))
-    }))
-    .await;
+    // Runs several requests concurrently and keeps their order
+    let responses: Vec<_> = stream::iter(items)
+        .map(|item| async move {
+            let id = extract_request_id(&item);
+            process_request(state, session, deadline, item)
+                .await
+                .unwrap_or_else(|e| e.into_response(id))
+        })
+        .buffered(state.batch_concurrency)
+        .collect()
+        .await;
 
     let has_cache_hit = responses.iter().any(|response| {
         matches!(
@@ -250,7 +266,8 @@ async fn handle_batch_request(
 
     #[allow(clippy::cast_possible_truncation)]
     let duration_ms = start_time.elapsed().as_millis() as u64;
-    proxy_engine
+    state
+        .proxy_engine
         .get_metrics_collector()
         .record_batch_request(batch_size, duration_ms);
 
@@ -665,6 +682,76 @@ mod tests {
         assert!(codes.eq(cases.iter().map(|(_, code)| code)), "{answers}");
     }
 
+    /// A provider that answers after 20 ms, and an engine that sends it at most `limit` requests
+    /// at the same time.
+    async fn slow_provider(limit: usize) -> Arc<ProxyEngine> {
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::post(|Json(request): Json<Value>| async move {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let result = &request["params"][0];
+                Json(serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let chain_state = Arc::new(ChainState::new());
+        let cache_config = prism_core::cache::manager::CacheManagerConfig::default();
+        let cache = CacheManager::new(&cache_config, chain_state.clone()).unwrap();
+        let upstreams = prism_core::upstream::UpstreamManagerBuilder::new()
+            .chain_state(chain_state)
+            .concurrency_limit(limit)
+            .build()
+            .unwrap();
+        upstreams.add_upstream(UpstreamConfig { url, ..UpstreamConfig::default() });
+        Arc::new(ProxyEngine::new(
+            Arc::new(cache),
+            Arc::new(upstreams),
+            Arc::new(MetricsCollector::new().unwrap()),
+            Arc::new(prism_core::alerts::AlertManager::new()),
+        ))
+    }
+
+    #[tokio::test]
+    async fn test_batch_larger_than_the_concurrency_limit_is_answered() {
+        const LIMIT: usize = 4;
+
+        let state = RpcState::new(slow_provider(LIMIT).await, LIMIT, Duration::from_secs(60));
+        let balance = |i: usize| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": i,
+                "method": "eth_getBalance",
+                "params": [format!("0x{i:040x}"), "latest"]
+            })
+        };
+        let send = |body: Value| {
+            let request = Request::post("/")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            handle_rpc(State(state.clone()), None, request)
+        };
+
+        let batch = tokio::spawn(send((0..200).map(balance).collect()));
+        while state.permits.available_permits() == LIMIT {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let other = body_to_json(send(balance(1000)).await.into_body()).await;
+        assert!(other["error"].is_null(), "{other}");
+        assert!(!batch.is_finished(), "other clients do not wait for the whole batch");
+
+        let answers = body_to_json(batch.await.unwrap().into_body()).await;
+        let answers = answers.as_array().unwrap();
+        assert_eq!(answers.len(), 200);
+        for (i, answer) in answers.iter().enumerate() {
+            assert_eq!(answer["id"], i);
+            assert_eq!(answer["result"], format!("0x{i:040x}"), "{answer}");
+        }
+    }
+
     #[tokio::test]
     async fn test_empty_batch_is_one_invalid_request() {
         let response = post(create_test_proxy_engine(), &serde_json::json!([])).await;
@@ -748,6 +835,27 @@ mod tests {
         assert_eq!(answers[0]["error"]["code"], -32002);
         assert_eq!(answers[0]["id"], 1);
         assert_eq!(answers[1]["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn test_requests_that_time_out_are_counted() {
+        let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = create_test_proxy_engine();
+        engine.get_upstream_manager().add_upstream(UpstreamConfig {
+            url: format!("http://{}/", provider.local_addr().unwrap()),
+            ..UpstreamConfig::default()
+        });
+        let request = Request::post("/")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":7,"method":"eth_chainId"}"#))
+            .unwrap();
+        let state = RpcState::new(engine.clone(), 10, Duration::from_millis(300));
+
+        let response = handle_rpc(State(state), None, request).await;
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let summary = engine.get_metrics_collector().get_metrics_summary().await;
+        assert_eq!(summary.total_requests, 1);
     }
 
     #[tokio::test(start_paused = true)]

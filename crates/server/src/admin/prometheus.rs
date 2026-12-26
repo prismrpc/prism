@@ -30,13 +30,9 @@ const PROMETHEUS_CACHE_TTL_SECS: u64 = 60;
 const MIN_TIME_RANGE_SECS: u64 = 60;
 const MAX_TIME_RANGE_SECS: u64 = 365 * 86400;
 
-/// Sanitize a string for use as a Prometheus label value.
-/// Removes characters that could break or inject into `PromQL` queries.
-fn sanitize_label_value(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-' || *c == '.')
-        .take(128) // Limit length
-        .collect()
+/// Escapes a string for use as a label value in double quotes in a `PromQL` query.
+fn escape_label_value(s: &str) -> String {
+    s.replace('\\', r"\\").replace('"', "\\\"").replace('\n', r"\n")
 }
 
 /// Errors that can occur when querying Prometheus.
@@ -381,8 +377,8 @@ impl PrometheusClient {
 
         // Query histogram quantiles for p50, p95, p99 filtered by upstream label
         // Note: metric name is "rpc_request_duration_seconds" (exported by MetricsCollector)
-        let sanitized_upstream = sanitize_label_value(upstream);
-        let selector = format!(r#"{{upstream="{sanitized_upstream}"}}"#);
+        let escaped_upstream = escape_label_value(upstream);
+        let selector = format!(r#"{{upstream="{escaped_upstream}"}}"#);
         self.query_latency_percentiles(&selector, start, end, &step).await
     }
 
@@ -625,10 +621,10 @@ impl PrometheusClient {
 
         // Query request counts by method filtered by upstream label
         // Note: metric name is "rpc_requests_total" (exported by MetricsCollector)
-        let sanitized_upstream = sanitize_label_value(upstream);
+        let escaped_upstream = escape_label_value(upstream);
         let query = format!(
             r#"sum by (method) (increase(rpc_requests_total{{upstream="{}"}}[{}s]))"#,
-            sanitized_upstream,
+            escaped_upstream,
             time_range.as_secs()
         );
 
@@ -933,33 +929,10 @@ mod tests {
     }
 
     #[test]
-    fn test_sanitize_label_value() {
-        // Allow alphanumeric, underscore, hyphen, and period
-        assert_eq!(sanitize_label_value("my-upstream_1.0"), "my-upstream_1.0");
-
-        // Filter out special characters that could break PromQL
-        assert_eq!(sanitize_label_value("upstream{test}"), "upstreamtest");
-        assert_eq!(sanitize_label_value("upstream\"quoted\""), "upstreamquoted");
-        assert_eq!(sanitize_label_value("upstream'quoted'"), "upstreamquoted");
-        assert_eq!(sanitize_label_value("upstream\\escape"), "upstreamescape");
-
-        // PromQL injection attempts
-        assert_eq!(
-            sanitize_label_value("test\"}}){__name__=~\".+\"}"),
-            "test__name__." // + is filtered out
-        );
-        assert_eq!(
-            sanitize_label_value("test\"}or{upstream=\"malicious"),
-            "testorupstreammalicious"
-        );
-
-        // Length limiting (max 128 chars)
-        let long_input = "a".repeat(200);
-        assert_eq!(sanitize_label_value(&long_input).len(), 128);
-
-        // Empty and special cases
-        assert_eq!(sanitize_label_value(""), "");
-        assert_eq!(sanitize_label_value("!!!"), "");
-        assert_eq!(sanitize_label_value("123-abc_xyz.test"), "123-abc_xyz.test");
+    fn test_escape_label_value() {
+        assert_eq!(escape_label_value("My Node: 1.0"), "My Node: 1.0");
+        assert_eq!(escape_label_value("a\\b\nc"), r"a\\b\nc");
+        // Cannot end the string and add to the query
+        assert_eq!(escape_label_value(r#"a"} or x{b="c"#), r#"a\"} or x{b=\"c"#);
     }
 }

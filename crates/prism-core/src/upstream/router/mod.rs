@@ -15,6 +15,7 @@ use crate::{
         load_balancer::LoadBalancer, scoring::ScoringEngine,
     },
 };
+use futures::{future::join_all, stream::FuturesUnordered, StreamExt};
 use std::sync::Arc;
 
 /// Shared context required by request routers.
@@ -93,34 +94,79 @@ impl RoutingContext {
 
     /// Returns healthy upstreams filtered by block availability if applicable.
     ///
-    /// If the request targets a specific block number, only returns upstreams
-    /// that have synced to that block. During reorgs, block-specific filtering
-    /// may temporarily return empty even when upstreams are healthy. This method
-    /// falls back to all healthy upstreams in that case to prevent spurious errors.
+    /// If the request targets a specific block number, only returns upstreams that have this
+    /// block. If none is known to have it, they are asked for their height, because one that lags
+    /// behind would answer `eth_getLogs` with an empty list. If none has the block, for example
+    /// during a reorg, all healthy upstreams are returned to prevent spurious errors.
     ///
     /// Upstreams that should be avoided at the moment come last.
     pub async fn get_capable_upstreams(
         &self,
         request: &JsonRpcRequest,
     ) -> Vec<Arc<UpstreamEndpoint>> {
-        let mut upstreams = if let Some(block_number) = extract_requested_block(request) {
-            let block_specific =
-                self.load_balancer.get_healthy_upstreams_for_block(block_number).await;
-
-            if block_specific.is_empty() {
-                tracing::debug!(
-                    block = block_number,
-                    "block-specific filtering returned empty, falling back to all healthy upstreams"
-                );
-                self.load_balancer.get_healthy_upstreams().await
-            } else {
-                block_specific
+        let mut upstreams = self.load_balancer.get_healthy_upstreams().await;
+        if let Some(block) = extract_requested_block(request) {
+            let mut capable = Vec::new();
+            for upstream in &upstreams {
+                if upstream.can_serve_block(block).await {
+                    capable.push(Arc::clone(upstream));
+                }
             }
-        } else {
-            self.load_balancer.get_healthy_upstreams().await
-        };
+            // Clients that wait for the next block ask for it all the time
+            let may_exist =
+                block <= self.chain_state.current_tip() || request.method == "eth_getLogs";
+            if capable.is_empty() && may_exist {
+                capable.extend(Self::find_block(&upstreams, block).await);
+            }
+            if capable.is_empty() {
+                tracing::debug!(block, "no upstream is known to have the block, using all");
+            } else {
+                upstreams = capable;
+            }
+        }
         upstreams.sort_by_key(|upstream| upstream.should_be_avoided());
         upstreams
+    }
+
+    /// Asks all of these upstreams for their height, and returns the first that has the block.
+    async fn find_block(
+        upstreams: &[Arc<UpstreamEndpoint>],
+        block: u64,
+    ) -> Option<Arc<UpstreamEndpoint>> {
+        // In tasks, so that the other answers are recorded as well
+        let mut checks: FuturesUnordered<_> = upstreams
+            .iter()
+            .map(|upstream| {
+                let upstream = Arc::clone(upstream);
+                tokio::spawn(async move { upstream.has_block(block).await.then_some(upstream) })
+            })
+            .collect();
+        while let Some(found) = checks.next().await {
+            if let Ok(Some(upstream)) = found {
+                return Some(upstream);
+            }
+        }
+        None
+    }
+
+    /// Returns healthy upstreams that have the requested block, but were not known to have it when
+    /// [`Self::get_capable_upstreams`] was called. `known` are the ones it returned.
+    pub(super) async fn find_other_upstreams(
+        &self,
+        request: &JsonRpcRequest,
+        known: &[Arc<str>],
+    ) -> Vec<Arc<UpstreamEndpoint>> {
+        let Some(block) = extract_requested_block(request) else {
+            return Vec::new();
+        };
+        let mut others = self.load_balancer.get_healthy_upstreams().await;
+        others.retain(|upstream| !known.contains(&upstream.config().name));
+        let have_block = join_all(others.iter().map(|upstream| upstream.has_block(block))).await;
+        others
+            .into_iter()
+            .zip(have_block)
+            .filter_map(|(u, has)| has.then_some(u))
+            .collect()
     }
 
     /// Checks if any healthy upstreams are available.
@@ -198,9 +244,16 @@ pub fn asks_for_head(request: &JsonRpcRequest) -> bool {
 /// - `eth_blockNumber` responses
 /// - `eth_getBlockByNumber` responses (block.number field)
 /// - `eth_getBlockByHash` responses (block.number field)
+///
+/// The pending block does not exist yet, so it does not count.
 #[must_use]
 pub fn extract_block_number(request: &JsonRpcRequest, response: &JsonRpcResponse) -> Option<u64> {
     use crate::utils::BlockParameter;
+
+    let first_param = request.params.as_ref().and_then(|params| params.get(0));
+    if first_param.is_some_and(|block| block == "pending") {
+        return None;
+    }
 
     match request.method.as_str() {
         "eth_blockNumber" => response.result.as_ref().and_then(BlockParameter::from_json_value),

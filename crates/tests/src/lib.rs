@@ -95,6 +95,8 @@ mod failover_tests;
 
 #[cfg(test)]
 mod reorg_tests;
+#[cfg(test)]
+mod replaced_block_tests;
 
 #[cfg(test)]
 mod subscription_tests;

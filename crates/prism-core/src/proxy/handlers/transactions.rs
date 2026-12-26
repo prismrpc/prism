@@ -7,6 +7,7 @@ use crate::{
             json_receipt_to_receipt_record, json_transaction_to_transaction_record,
             receipt_record_to_json, transaction_record_to_json,
         },
+        log_cache::CacheSnapshot,
         validation::validate_receipt_response,
     },
     proxy::engine::SharedContext,
@@ -74,10 +75,11 @@ impl TransactionsHandler {
         debug!(tx_hash = tx_hash, "transaction cache miss, fetching from upstream");
         self.ctx.metrics_collector.record_cache_miss("eth_getTransactionByHash");
 
+        let snapshot = self.ctx.cache_manager.log_cache.snapshot();
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_transaction_from_response(result).await;
+            self.cache_transaction_from_response(result, snapshot).await;
         }
 
         Ok(response)
@@ -128,23 +130,36 @@ impl TransactionsHandler {
         debug!(tx_hash = tx_hash, "receipt cache miss, fetching from upstream");
         self.ctx.metrics_collector.record_cache_miss("eth_getTransactionReceipt");
 
+        let snapshot = self.ctx.cache_manager.log_cache.snapshot();
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_receipt_from_response(result, &tx_hash_array).await;
+            self.cache_receipt_from_response(result, &tx_hash_array, snapshot).await;
         }
 
         Ok(response)
     }
 
     /// Caches a transaction, unless there is none or it is still pending.
-    async fn cache_transaction_from_response(&self, tx_json: &serde_json::Value) {
+    async fn cache_transaction_from_response(
+        &self,
+        tx_json: &serde_json::Value,
+        snapshot: CacheSnapshot,
+    ) {
         if tx_json.is_null() {
             return;
         }
-        if let Some(transaction) = json_transaction_to_transaction_record(tx_json) {
-            self.ctx.cache_manager.transaction_cache.insert_transaction(transaction).await;
-        }
+        let Some(transaction) = json_transaction_to_transaction_record(tx_json) else {
+            return;
+        };
+        let (Some(block_number), Some(block_hash)) =
+            (transaction.block_number, transaction.block_hash)
+        else {
+            return;
+        };
+        let cache_manager = &self.ctx.cache_manager;
+        let store = cache_manager.transaction_cache.insert_transaction(transaction);
+        cache_manager.store_if_current(snapshot, block_number, &block_hash, store).await;
     }
 
     /// Caches a receipt and adds its logs to the log cache.
@@ -152,6 +167,7 @@ impl TransactionsHandler {
         &self,
         receipt_json: &serde_json::Value,
         tx_hash: &[u8; 32],
+        snapshot: CacheSnapshot,
     ) {
         if receipt_json.is_null() {
             return;
@@ -165,13 +181,18 @@ impl TransactionsHandler {
             return;
         };
 
-        if !receipt.logs.is_empty() {
-            self.ctx.cache_manager.insert_logs_bulk_no_stats(receipt.logs.clone()).await;
-            if self.ctx.cache_manager.should_update_stats().await {
-                self.ctx.cache_manager.update_stats_on_demand().await;
+        let cache_manager = &self.ctx.cache_manager;
+        let (block_number, block_hash) = (receipt.block_number, receipt.block_hash);
+        let store = async {
+            if !receipt.logs.is_empty() {
+                cache_manager.insert_logs_bulk_no_stats(receipt.logs.clone()).await;
+                if cache_manager.should_update_stats().await {
+                    cache_manager.update_stats_on_demand().await;
+                }
             }
-        }
-        self.ctx.cache_manager.insert_receipt(receipt).await;
+            cache_manager.insert_receipt(receipt).await;
+        };
+        cache_manager.store_if_current(snapshot, block_number, &block_hash, store).await;
     }
 }
 

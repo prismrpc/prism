@@ -30,7 +30,15 @@ impl LogCache {
         trace!(block = log_id.block_number, log_index = log_id.log_index, "inserting log");
 
         let log_arc: Arc<LogRecord> = log_record.into();
-        self.log_store.insert(log_id, Arc::clone(&log_arc));
+        let replaced = self.log_store.insert(log_id, Arc::clone(&log_arc));
+        if let Some(replaced) = replaced {
+            if (replaced.address, replaced.topics) != (log_arc.address, log_arc.topics) {
+                if let Ok(packed_id) = log_id.pack_with_chunk_size(self.config.chunk_size) {
+                    let chunk_id = self.get_chunk_id(log_id.block_number);
+                    self.remove_from_filter_indexes(chunk_id, packed_id, &replaced);
+                }
+            }
+        }
 
         self.update_address_index(log_id, &log_arc);
         self.update_topic_indexes(log_id, &log_arc);
