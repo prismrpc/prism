@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* `eth_feeHistory` and `eth_maxPriorityFeePerGas`, which wallets use to suggest fees
+* `eth_getStorageAt`, which reads the storage of a contract. Like `eth_feeHistory`, it is sent to a provider that has the requested block
+
+### Fixed
+* Consensus does not penalize providers for another `eth_gasPrice`. Each provider estimates it in its own way
+
 ## [Released]
 
 ## [Version 0.2.0](https://github.com/prismrpc/prism/releases/tag/v0.2.0)

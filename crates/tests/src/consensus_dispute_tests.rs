@@ -273,6 +273,9 @@ async fn nobody_is_penalized_if_the_requested_block_moves() {
         ("eth_getBalance", json!(["0x1"]), true),
         ("eth_getBalance", json!(["0x1", "0x10"]), false),
         ("eth_getCode", json!(["0x1", "safe"]), true),
+        ("eth_getStorageAt", json!(["0x1", "0x0", "latest"]), true),
+        ("eth_getStorageAt", json!(["0x1", "0x0"]), true),
+        ("eth_getStorageAt", json!(["0x1", "0x0", "0x10"]), false),
         ("eth_getLogs", json!([{"fromBlock": "0x1", "toBlock": "latest"}]), true),
         ("eth_getLogs", json!([{"fromBlock": "0x1"}]), true),
         ("eth_getLogs", json!([{"fromBlock": "0x1", "toBlock": "0x10"}]), false),
@@ -281,6 +284,20 @@ async fn nobody_is_penalized_if_the_requested_block_moves() {
         let request = JsonRpcRequest::new(method, Some(params.clone()), json!(1));
         let penalized = Setup::is_penalized(&request, &json!("0x1"), &json!("0x2")).await;
         assert_eq!(penalized, !moves, "{method} {params}");
+    }
+}
+
+#[tokio::test]
+async fn nobody_is_penalized_for_another_estimate() {
+    for (method, params) in [
+        ("eth_estimateGas", json!([{}, "0x10"])),
+        ("eth_gasPrice", json!([])),
+        ("eth_maxPriorityFeePerGas", json!([])),
+        ("eth_feeHistory", json!(["0x1", "0x10", [50]])),
+    ] {
+        let request = JsonRpcRequest::new(method, Some(params), json!(1));
+        let penalized = Setup::is_penalized(&request, &json!("0x1"), &json!("0x2")).await;
+        assert!(!penalized, "{method}");
     }
 }
 
