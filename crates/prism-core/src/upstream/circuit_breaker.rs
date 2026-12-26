@@ -1,3 +1,4 @@
+use crate::metrics::MetricsState;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -41,6 +42,8 @@ pub struct CircuitBreaker {
     threshold: u32,
     /// Immutable: Time to wait in Open state before transitioning to `HalfOpen`.
     timeout: Duration,
+    /// Name of the upstream in metrics and logs.
+    upstream: Arc<str>,
 }
 
 /// Circuit breaker state machine.
@@ -72,6 +75,41 @@ impl CircuitBreaker {
             inner: Arc::new(RwLock::new(CircuitBreakerInternalState::new())),
             threshold,
             timeout: Duration::from_secs(timeout_seconds),
+            upstream: Arc::from("unknown"),
+        }
+    }
+
+    /// Sets the name under which state changes are counted and logged.
+    #[must_use]
+    pub fn for_upstream(mut self, name: Arc<str>) -> Self {
+        self.upstream = name;
+        self
+    }
+
+    /// Changes the state and counts the transition. Does nothing if the state stays the same.
+    fn change_state(&self, inner: &mut CircuitBreakerInternalState, state: CircuitBreakerState) {
+        if inner.state == state {
+            return;
+        }
+        inner.state = state;
+        metrics::counter!(
+            "rpc_circuit_breaker_transitions_total",
+            "upstream" => self.upstream.to_string(),
+            "to_state" => state.as_metric_str()
+        )
+        .increment(1);
+        match state {
+            CircuitBreakerState::Closed => {
+                tracing::info!(upstream = %self.upstream, "circuit breaker closed");
+            }
+            CircuitBreakerState::HalfOpen => {
+                tracing::warn!(upstream = %self.upstream, "circuit breaker half-open");
+            }
+            CircuitBreakerState::Open => tracing::warn!(
+                upstream = %self.upstream,
+                failures = inner.failure_count,
+                "circuit breaker opened after too many failures"
+            ),
         }
     }
 
@@ -113,8 +151,7 @@ impl CircuitBreaker {
             CircuitBreakerState::Open => {
                 if let Some(failure_time) = inner.last_failure_time {
                     if failure_time.elapsed() >= self.timeout {
-                        inner.state = CircuitBreakerState::HalfOpen;
-                        tracing::warn!("circuit breaker transitioning to half-open state");
+                        self.change_state(&mut inner, CircuitBreakerState::HalfOpen);
                         true
                     } else {
                         false
@@ -137,10 +174,9 @@ impl CircuitBreaker {
                 inner.failure_count = 0;
             }
             CircuitBreakerState::HalfOpen | CircuitBreakerState::Open => {
-                inner.state = CircuitBreakerState::Closed;
+                self.change_state(&mut inner, CircuitBreakerState::Closed);
                 inner.failure_count = 0;
                 inner.last_failure_time = None;
-                tracing::info!("circuit breaker closed after successful request");
             }
         }
     }
@@ -155,11 +191,7 @@ impl CircuitBreaker {
         inner.last_failure_time = Some(Instant::now());
 
         if inner.failure_count >= self.threshold {
-            inner.state = CircuitBreakerState::Open;
-            tracing::warn!(
-                threshold = self.threshold,
-                "circuit breaker opened after reaching failure threshold"
-            );
+            self.change_state(&mut inner, CircuitBreakerState::Open);
         }
     }
 
@@ -200,6 +232,29 @@ impl CircuitBreaker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_only_state_changes_are_counted() {
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _guard = metrics::set_default_local_recorder(&recorder);
+        let breaker = CircuitBreaker::new(2, 0).for_upstream(Arc::from("node"));
+
+        breaker.on_success().await;
+        for _ in 0..3 {
+            breaker.on_failure().await;
+        }
+        assert!(breaker.can_execute().await);
+        breaker.on_success().await;
+        breaker.on_success().await;
+
+        let output = recorder.handle().render();
+        for state in ["open", "half_open", "closed"] {
+            let line = format!(
+                r#"rpc_circuit_breaker_transitions_total{{upstream="node",to_state="{state}"}} 1"#
+            );
+            assert!(output.contains(&line), "{line} is missing in:\n{output}");
+        }
+    }
 
     #[tokio::test]
     async fn test_circuit_breaker() {

@@ -1,5 +1,6 @@
 //! Consensus configuration types and defaults.
 
+use crate::types::is_method_allowed;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -43,11 +44,14 @@ pub struct ConsensusConfig {
     #[serde(default = "default_consensus_methods")]
     pub methods: Vec<String>,
 
-    /// Score penalty for disagreeing upstreams (default: 10.0)
+    /// Whether disagreeing upstreams are penalized (default: 10.0)
+    ///
+    /// With any value above 0, disagreeing with a quorum counts as one failed request for the
+    /// score. 0 turns this off.
     #[serde(default = "default_disagreement_penalty")]
     pub disagreement_penalty: f64,
 
-    /// Consensus query timeout in seconds (default: 10)
+    /// How long to wait for the answers of the upstreams, in seconds (default: 10)
     #[serde(default = "default_timeout_seconds")]
     pub timeout_seconds: u64,
 
@@ -105,7 +109,7 @@ pub struct ConsensusConfig {
     #[serde(default)]
     pub misbehavior_log_path: Option<std::path::PathBuf>,
 
-    /// Maximum log file size in bytes before rotation (default: 100MB).
+    /// Maximum log file size in bytes before rotation (default: 100MB). 0 turns rotation off.
     #[serde(default = "default_max_log_size")]
     pub misbehavior_max_log_file_size_bytes: u64,
 }
@@ -180,6 +184,40 @@ impl Default for ConsensusConfig {
 }
 
 impl ConsensusConfig {
+    /// Checks the values. Without consensus they do not matter.
+    ///
+    /// # Errors
+    /// Returns a message that names the invalid setting.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.min_count == 0 {
+            return Err("consensus.min_count must be greater than 0".to_string());
+        }
+        if self.min_count > self.max_count {
+            return Err("consensus.min_count must not exceed consensus.max_count".to_string());
+        }
+        if self.timeout_seconds == 0 {
+            return Err("consensus.timeout_seconds must be greater than 0".to_string());
+        }
+        if self.max_concurrent_queries == 0 {
+            return Err("consensus.max_concurrent_queries must be greater than 0".to_string());
+        }
+        if !self.disagreement_penalty.is_finite() || self.disagreement_penalty < 0.0 {
+            return Err("consensus.disagreement_penalty must be 0 or greater".to_string());
+        }
+        if self.dispute_threshold == Some(0) {
+            return Err("consensus.dispute_threshold must be greater than 0. Remove it to turn \
+                        this off"
+                .to_string());
+        }
+        if let Some(method) = self.methods.iter().find(|method| !is_method_allowed(method)) {
+            return Err(format!("consensus.methods contains '{method}', which is not supported"));
+        }
+        Ok(())
+    }
+
     /// Creates a [`MisbehaviorConfig`] from the consensus configuration.
     ///
     /// Returns the misbehavior config which can be used to initialize a [`MisbehaviorTracker`].
@@ -207,26 +245,27 @@ impl ConsensusConfig {
 /// Dispute resolution strategy when responses don't match.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub enum DisputeBehavior {
-    /// Prefer chain tip leader
+    /// Prefer the answer of the upstream with the highest block
     #[default]
     PreferBlockHeadLeader,
     /// Return consensus failure error
     ReturnError,
-    /// Accept any valid response
+    /// Prefer the most common answer
     AcceptAnyValid,
-    /// Prefer highest score upstream
+    /// Prefer the answer of the upstream with the highest score
     PreferHighestScore,
 }
 
 /// Failure handling strategy.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub enum FailureBehavior {
-    /// Return error on any failure
+    /// Return an error if any upstream fails or does not answer in time
     ReturnError,
-    /// Accept any valid response
+    /// Ignore failed upstreams as long as another one answers
     #[default]
     AcceptAnyValid,
-    /// Use highest-scoring upstream
+    /// Like `AcceptAnyValid`, but if an upstream failed and there is no consensus, the
+    /// highest-scoring upstream wins
     UseHighestScore,
 }
 

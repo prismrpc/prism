@@ -188,11 +188,10 @@ let logs = cache_manager.get_logs(&filter, current_tip).await;
 
 ```rust
 // Insert block
-cache_manager.insert_header(header).await;
-cache_manager.insert_body(body).await;
+cache_manager.insert_block(header, body, transactions, true).await;
 
 // Retrieve block
-let block = cache_manager.get_block_by_number(1000).await;
+let block = cache_manager.get_block_by_number(1000);
 ```
 
 ### Transaction Operations
@@ -202,8 +201,8 @@ let block = cache_manager.get_block_by_number(1000).await;
 cache_manager.insert_transaction(transaction).await;
 cache_manager.insert_receipt(receipt).await;
 
-// Get receipt with resolved logs
-let (receipt, logs) = cache_manager.get_receipt_with_logs(&tx_hash).await;
+// Get receipt, including its logs
+let receipt = cache_manager.get_receipt(&tx_hash);
 ```
 
 ### Cache Warming
@@ -299,7 +298,7 @@ The current `CacheManager` implementation provides:
 
 1. **Unified caching interface** across logs, blocks, and transactions
 2. **Integrated reorg management** for chain tip updates via shared `ChainState`
-3. **Finality-aware cleanup** with safe head tracking
+3. **Eviction of the oldest entries** once a cache is full
 4. **Configurable memory limits** based on node capacity
 
 **Key Integration Points**:

@@ -521,7 +521,7 @@ if response.status() == StatusCode::TOO_MANY_REQUESTS {
 
 **Location**: Lines 405-424 in scoring.rs
 
-Records a block number seen from an upstream and updates the chain tip.
+Records the newest block of an upstream and updates the chain tip.
 
 **Parameters**:
 - `upstream_name`: Name of the upstream endpoint
@@ -538,6 +538,7 @@ if let Some(block_number) = extract_block_number(&response) {
 **Implementation**:
 - Updates upstream's last_block_seen (only if higher)
 - Updates global chain_tip (only if higher)
+- Updates how many blocks the upstream is behind the chain tip
 - Timestamp recorded for staleness detection
 
 ---

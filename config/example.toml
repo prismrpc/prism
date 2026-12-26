@@ -6,14 +6,13 @@
 bind_address = "127.0.0.1"
 bind_port = 3030
 max_concurrent_requests = 100
-request_timeout_seconds = 30
+request_timeout_seconds = 90
 
 [upstreams]
 [[upstreams.providers]]
 name = "mevblocker"
 chain_id = 1
 https_url = "https://rpc.mevblocker.io/fast"
-wss_url = "wss://rpc.mevblocker.io/fast"
 weight = 1
 timeout_seconds = 30
 circuit_breaker_threshold = 2
@@ -51,7 +50,6 @@ circuit_breaker_timeout_seconds = 1
 
 [cache]
 enabled = true
-cache_ttl_seconds = 300
 
 [cache.manager_config]
 retain_blocks = 1000
@@ -76,10 +74,45 @@ safety_depth = 12
 [cache.manager_config.reorg_manager]
 safety_depth = 64
 max_reorg_depth = 256
-reorg_detection_threshold = 3
 
 [health_check]
 interval_seconds = 60
+
+# Asks several providers for the same data and compares their answers. Every request for these
+# methods that the cache cannot answer goes to max_count providers.
+[consensus]
+enabled = false
+max_count = 3   # Providers to ask
+min_count = 2   # How many have to agree
+timeout_seconds = 10
+# Without agreement: PreferBlockHeadLeader, PreferHighestScore, AcceptAnyValid or ReturnError
+dispute_behavior = "PreferBlockHeadLeader"
+methods = [
+    "eth_getBlockByNumber",
+    "eth_getBlockByHash",
+    "eth_getTransactionByHash",
+    "eth_getTransactionReceipt",
+    "eth_getLogs",
+]
+# dispute_threshold = 10        # Exclude a provider that disagrees this often within the window
+# dispute_window_seconds = 300
+# sit_out_penalty_seconds = 60
+
+# Selects providers by latency, errors, rate limits and how far they are behind the chain tip,
+# instead of only by response time. `weight` of a provider applies in both cases.
+[scoring]
+enabled = false
+min_samples = 10
+max_block_lag = 5
+top_n = 3
+
+# Asks a second provider if the first one takes longer than usual. Not used if scoring is enabled.
+[hedging]
+enabled = false
+latency_quantile = 0.95
+min_delay_ms = 50
+max_delay_ms = 2000
+max_parallel = 2
 
 
 # API keys. Prism creates the database on the first start with this enabled. Add a key with
@@ -90,7 +123,6 @@ database_url = "sqlite://db/auth.db"
 
 [metrics]
 enabled = true
-prometheus_port = 9090
 
 [logging]
 level = "info"
@@ -108,3 +140,5 @@ port = 3031
 # admin_token = "your-secure-token-here"  # Required in production!
 # rate_limit_max_tokens = 100
 # rate_limit_refill_rate = 10
+# dynamic_upstreams_file = "db/dynamic_upstreams.json"  # Upstreams added via the admin API
+# alert_rules_file = "db/alert_rules.json"              # Alert rules from the admin API

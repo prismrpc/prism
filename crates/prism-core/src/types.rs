@@ -21,7 +21,7 @@
 
 use ahash::AHashSet;
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
 use std::{
     borrow::Cow,
     collections::{HashMap, VecDeque},
@@ -138,6 +138,16 @@ pub fn is_method_allowed(method: &str) -> bool {
     ALLOWED_METHODS_SET.contains(method)
 }
 
+/// Name under which methods that Prism does not support are counted. Clients choose these names, so
+/// storing them would let a client fill memory and database.
+pub(crate) const UNSUPPORTED_METHOD: &str = "unsupported";
+
+/// Returns the name under which requests for a method are counted.
+#[inline]
+pub(crate) fn counted_method(method: &str) -> &'static str {
+    ALLOWED_METHODS_SET.get(method).copied().unwrap_or(UNSUPPORTED_METHOD)
+}
+
 /// Describes how a request was served from cache or upstream.
 ///
 /// Cache status is attached to RPC responses to indicate whether data came from cache,
@@ -233,6 +243,7 @@ impl std::fmt::Display for CacheStatus {
 pub struct JsonRpcRequest {
     pub jsonrpc: Cow<'static, str>,
     pub method: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub params: Option<serde_json::Value>,
     pub id: Arc<serde_json::Value>,
 }
@@ -276,17 +287,35 @@ pub struct JsonRpcRequest {
 /// assert!(response.error.is_some());
 /// assert!(response.result.is_none());
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 pub struct JsonRpcResponse {
     pub jsonrpc: Cow<'static, str>,
     pub result: Option<serde_json::Value>,
     pub error: Option<JsonRpcError>,
     pub id: Arc<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_status: Option<CacheStatus>,
     /// Name of the upstream that served this request (used for metrics, not serialized to client)
     #[serde(skip)]
     pub serving_upstream: Option<Arc<str>>,
+}
+
+/// Writes either `error` or `result`, because clients take the presence of `error` for a failure.
+/// A missing result is written as `null`, which is the answer for an unknown block, for example.
+impl Serialize for JsonRpcResponse {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let fields = 3 + usize::from(self.cache_status.is_some());
+        let mut response = serializer.serialize_struct("JsonRpcResponse", fields)?;
+        response.serialize_field("jsonrpc", &self.jsonrpc)?;
+        match &self.error {
+            Some(error) => response.serialize_field("error", error)?,
+            None => response.serialize_field("result", &self.result)?,
+        }
+        response.serialize_field("id", &self.id)?;
+        if let Some(cache_status) = &self.cache_status {
+            response.serialize_field("cache_status", cache_status)?;
+        }
+        response.end()
+    }
 }
 
 impl JsonRpcRequest {
@@ -373,6 +402,7 @@ impl JsonRpcResponse {
 pub struct JsonRpcError {
     pub code: i32,
     pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub data: Option<serde_json::Value>,
 }
 
@@ -691,7 +721,6 @@ impl Default for UpstreamHealth {
 ///
 /// - `requests_total`: Total request count per RPC method
 /// - `cache_hits_total`: Cache hit count per RPC method
-/// - `upstream_errors_total`: Error count per upstream provider
 /// - `latency_histogram`: Bounded latency samples per method:upstream pair (max 10k samples)
 ///
 /// # Example
@@ -713,7 +742,6 @@ impl Default for UpstreamHealth {
 pub struct RpcMetrics {
     pub requests_total: HashMap<&'static str, u64>,
     pub cache_hits_total: HashMap<&'static str, u64>,
-    pub upstream_errors_total: HashMap<&'static str, u64>,
     pub latency_histogram: HashMap<&'static str, VecDeque<u64>>,
 }
 
@@ -723,7 +751,6 @@ impl RpcMetrics {
         Self {
             requests_total: HashMap::new(),
             cache_hits_total: HashMap::new(),
-            upstream_errors_total: HashMap::new(),
             latency_histogram: HashMap::new(),
         }
     }
@@ -742,14 +769,6 @@ impl RpcMetrics {
     #[inline]
     pub fn increment_cache_hits(&mut self, method: &str) {
         *self.cache_hits_total.entry(intern(method)).or_insert(0) += 1;
-    }
-
-    /// Increment error count for an upstream.
-    ///
-    /// Uses string interning to avoid allocation on the hot path.
-    #[inline]
-    pub fn increment_upstream_errors(&mut self, upstream: &str) {
-        *self.upstream_errors_total.entry(intern(upstream)).or_insert(0) += 1;
     }
 
     /// Record latency for a method/upstream combination.
@@ -784,6 +803,38 @@ mod tests {
     use super::*;
 
     // --- BlockRange tests ---
+
+    #[test]
+    fn test_response_has_either_result_or_error() {
+        let id = Arc::new(serde_json::json!(1));
+        let unknown_block = JsonRpcResponse::success(serde_json::Value::Null, Arc::clone(&id));
+        assert_eq!(
+            serde_json::to_value(unknown_block).unwrap(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null})
+        );
+
+        let mut failed = JsonRpcResponse::error(-32601, "Method not found".to_string(), id);
+        failed.result = Some(serde_json::Value::Null);
+        failed.cache_status = Some(CacheStatus::Miss);
+        assert_eq!(
+            serde_json::to_value(failed).unwrap(),
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "error": {"code": -32601, "message": "Method not found"},
+                "cache_status": "Miss"
+            })
+        );
+    }
+
+    #[test]
+    fn test_missing_params_are_left_out() {
+        let request = JsonRpcRequest::new("eth_chainId", None, serde_json::json!(1));
+        assert_eq!(
+            serde_json::to_value(request).unwrap(),
+            serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "eth_chainId"})
+        );
+    }
 
     #[test]
     fn test_block_range_new() {

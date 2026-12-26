@@ -37,7 +37,7 @@ pub struct LogCacheConfig {
 |-------|------|---------|---------|
 | `chunk_size` | `u64` | `1000` | Number of blocks per chunk. Logs are organized into chunks for efficient indexing and invalidation. |
 | `max_exact_results` | `usize` | `10_000` | Maximum number of exact query results to cache. Uses Moka cache for LRU eviction. |
-| `max_bitmap_entries` | `usize` | `100_000` | Maximum entries per bitmap in inverted indexes. Prevents unbounded memory growth. If an address or topic has more logs in a chunk, queries for it fetch that chunk from the upstream. |
+| `max_bitmap_entries` | `usize` | `100_000` | Maximum entries per bitmap in inverted indexes. Prevents unbounded memory growth. If an address or topic has more logs in a chunk, queries for it fetch that chunk from the upstream, and one warning is logged. |
 | `safety_depth` | `u64` | `12` | Blocks from chain tip considered unsafe to cache (may be reorganized). |
 
 **Implementation**: Lines 13-28 in `log_cache.rs` (`LogCacheConfig` struct)
@@ -543,16 +543,19 @@ Query: `eth_getLogs` for blocks 1000-2000 filtering by address `0xABC...`
 The logs handler marks a range with `mark_filter_covered(filter)` after an upstream response was cached. The rules that keep a covered range complete:
 
 - Only blocks up to `current_tip - safety_depth` are marked, with the tip from before the request. Blocks after the tip do not exist yet, so an empty response for them means nothing.
+- Blocks after the latest known block of the provider that answered are not marked. A provider that lags behind returns the logs it has without an error.
 - Nothing is marked if a log in the response could not be parsed.
+- Nothing is marked if blocks were invalidated or pruned since the request started. `snapshot()` is taken before the request, and `mark_filter_covered_since()` and `cache_exact_result_since()` compare it. Queries do the same, and count as a miss if logs were removed while they ran.
 - Logs are inserted first and the range is marked last, so a concurrent query never sees a covered range without its logs.
 - If a response contradicts cached logs of a block (another block hash, or a cached log is gone), the block was replaced without a reported reorg. It is invalidated in all caches before the new logs are inserted.
 
-The `WebSocket` handler marks a block with `mark_range_covered()` after all its receipts were cached.
+The `WebSocket` handler marks a block with `mark_filter_covered_since()` after all its receipts were cached.
 
 ### Filters the Cache Does Not Support
 
 `LogFilter` holds one address and one value per topic position. These filters go to the upstream without reading or filling the cache (see `is_exact_log_filter()` in `converter.rs`):
 
+- block tags such as `latest`, a missing `fromBlock` or `toBlock`, or a `blockHash`
 - a list of addresses
 - a list of alternatives for a topic
 - a trailing `null` topic, which only matches logs that have at least that many topics

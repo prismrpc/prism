@@ -1,4 +1,4 @@
-use crate::cache::types::{CacheStats, LogRecord, ReceiptRecord, TransactionRecord};
+use crate::cache::types::{BlockBody, CacheStats, ReceiptRecord, TransactionRecord};
 use ahash::RandomState;
 use dashmap::DashMap;
 use std::sync::{
@@ -38,6 +38,23 @@ impl Default for TransactionCacheConfig {
     }
 }
 
+/// Block number → hashes of the cached transactions or receipts of that block
+type BlockIndex = DashMap<u64, Vec<[u8; 32]>, RandomState>;
+
+/// Adds an entry that replaced one of block `old_block` to the index of its own block.
+fn index_entry(index: &BlockIndex, hash: [u8; 32], block: u64, old_block: Option<u64>) {
+    if old_block == Some(block) {
+        return;
+    }
+    if let Some(old_block) = old_block {
+        if let Some(mut hashes) = index.get_mut(&old_block) {
+            hashes.retain(|h| *h != hash);
+        }
+        index.remove_if(&old_block, |_, hashes| hashes.is_empty());
+    }
+    index.entry(block).or_default().push(hash);
+}
+
 /// Cache for transactions and receipts with explicit capacity management.
 ///
 /// This cache uses `DashMap` for fast concurrent lookups with explicit pruning
@@ -56,7 +73,9 @@ pub struct TransactionCache {
     max_receipts: usize,
 
     // Block number → transaction hashes for efficient block-level queries
-    block_transactions: DashMap<u64, Vec<[u8; 32]>, RandomState>,
+    block_transactions: BlockIndex,
+    // Block number → transaction hashes of the cached receipts
+    block_receipts: BlockIndex,
 
     stats: Arc<RwLock<CacheStats>>,
 
@@ -96,6 +115,7 @@ impl TransactionCache {
             receipts_by_hash: DashMap::with_hasher(RandomState::new()),
             max_receipts: config.max_receipts,
             block_transactions: DashMap::with_hasher(RandomState::new()),
+            block_receipts: DashMap::with_hasher(RandomState::new()),
             stats: Arc::new(RwLock::new(CacheStats::default())),
             tx_hits: std::sync::atomic::AtomicU64::new(0),
             tx_misses: std::sync::atomic::AtomicU64::new(0),
@@ -106,22 +126,34 @@ impl TransactionCache {
 
     /// Inserts a transaction into the cache and updates the block index.
     ///
-    /// Pending transactions (those without a `block_number`) won't be added to the block index
-    /// but will still be cached by hash. Automatically prunes oldest blocks when capacity
-    /// is exceeded.
+    /// Pending transactions are not cached, because their answer changes once they are in a
+    /// block. Automatically prunes oldest blocks when capacity is exceeded.
     pub async fn insert_transaction(&self, transaction: TransactionRecord) {
-        trace!(hash = ?transaction.hash, "inserting transaction");
+        self.insert_transactions(vec![transaction]).await;
+    }
 
-        let tx_arc = Arc::new(transaction);
-        self.transactions_by_hash.insert(tx_arc.hash, Arc::clone(&tx_arc));
+    /// Inserts several transactions, see [`insert_transaction`](Self::insert_transaction).
+    pub async fn insert_transactions(&self, transactions: Vec<TransactionRecord>) {
+        for transaction in transactions {
+            let (Some(_), Some(block_number)) = (transaction.block_hash, transaction.block_number)
+            else {
+                trace!(hash = ?transaction.hash, "not caching pending transaction");
+                continue;
+            };
+            trace!(hash = ?transaction.hash, "inserting transaction");
 
-        if let Some(block_number) = tx_arc.block_number {
-            self.block_transactions.entry(block_number).or_default().push(tx_arc.hash);
+            let hash = transaction.hash;
+            let old = self.transactions_by_hash.insert(hash, Arc::new(transaction));
+            let old_block = old.and_then(|old| old.block_number);
+            index_entry(&self.block_transactions, hash, block_number, old_block);
         }
 
-        // Prune if over capacity
         if self.transactions_by_hash.len() > self.max_transactions {
-            self.prune_transactions();
+            Self::prune_oldest(
+                &self.transactions_by_hash,
+                &self.block_transactions,
+                self.max_transactions,
+            );
         }
 
         self.update_stats().await;
@@ -129,16 +161,7 @@ impl TransactionCache {
 
     /// Inserts a receipt into the cache. Automatically prunes when capacity is exceeded.
     pub async fn insert_receipt(&self, receipt: ReceiptRecord) {
-        trace!(hash = ?receipt.transaction_hash, "inserting receipt");
-
-        let receipt_arc = Arc::new(receipt);
-        self.receipts_by_hash.insert(receipt_arc.transaction_hash, receipt_arc);
-
-        // Prune if over capacity
-        if self.receipts_by_hash.len() > self.max_receipts {
-            self.prune_receipts();
-        }
-
+        self.insert_receipts_bulk_no_stats(vec![receipt]).await;
         self.update_stats().await;
     }
 
@@ -151,13 +174,16 @@ impl TransactionCache {
     #[allow(clippy::unused_async)] // Keep async for API consistency
     pub async fn insert_receipts_bulk_no_stats(&self, receipts: Vec<ReceiptRecord>) {
         for receipt in receipts {
-            let receipt_arc = Arc::new(receipt);
-            self.receipts_by_hash.insert(receipt_arc.transaction_hash, receipt_arc);
+            trace!(hash = ?receipt.transaction_hash, "inserting receipt");
+
+            let (hash, block_number) = (receipt.transaction_hash, receipt.block_number);
+            let old = self.receipts_by_hash.insert(hash, Arc::new(receipt));
+            let old_block = old.map(|old| old.block_number);
+            index_entry(&self.block_receipts, hash, block_number, old_block);
         }
 
-        // Prune if over capacity after bulk insert
         if self.receipts_by_hash.len() > self.max_receipts {
-            self.prune_receipts();
+            Self::prune_oldest(&self.receipts_by_hash, &self.block_receipts, self.max_receipts);
         }
     }
 
@@ -187,42 +213,20 @@ impl TransactionCache {
         }
     }
 
-    /// Returns a receipt with all log references resolved to actual log records.
+    /// Returns the full transactions of a block in their order, or `None` unless all are cached.
     ///
-    /// Receipts store only `LogId` references - this method resolves them to full
-    /// `LogRecord` objects via the log cache. More convenient than manual resolution.
+    /// Does not count as hits or misses of the transaction cache.
     #[must_use]
-    pub fn get_receipt_with_logs(
-        &self,
-        tx_hash: &[u8; 32],
-        log_cache: &crate::cache::log_cache::LogCache,
-    ) -> Option<(Arc<ReceiptRecord>, Vec<Arc<LogRecord>>)> {
-        let receipt_arc = self.get_receipt(tx_hash)?;
-        let log_records = log_cache.get_log_records(&receipt_arc.logs);
-        Some((receipt_arc, log_records))
-    }
-
-    /// Updates where a transaction appears in the blockchain.
-    ///
-    /// Used to update pending transactions when they're confirmed, or to fix transaction
-    /// locations after a reorg. Pass `None` values to unset the location (e.g., moving
-    /// a transaction back to pending state).
-    pub fn update_transaction_location(
-        &self,
-        tx_hash: [u8; 32],
-        block_hash: Option<[u8; 32]>,
-        block_number: Option<u64>,
-        transaction_index: Option<u32>,
-    ) {
-        if let Some(tx_arc) = self.transactions_by_hash.get(&tx_hash).map(|r| Arc::clone(&r)) {
-            // Clone the record, update it, and re-insert as a new Arc
-            let mut transaction = (*tx_arc).clone();
-            transaction.block_hash = block_hash;
-            transaction.block_number = block_number;
-            transaction.transaction_index = transaction_index;
-
-            self.transactions_by_hash.insert(tx_hash, Arc::new(transaction));
-        }
+    pub fn get_transactions_of(&self, body: &BlockBody) -> Option<Vec<Arc<TransactionRecord>>> {
+        body.transactions
+            .iter()
+            .map(|hash| {
+                self.transactions_by_hash
+                    .get(hash)
+                    .filter(|tx| tx.block_hash == Some(body.hash))
+                    .map(|tx| Arc::clone(&tx))
+            })
+            .collect()
     }
 
     /// Removes all transactions and receipts for a given block.
@@ -234,6 +238,10 @@ impl TransactionCache {
         if let Some((_, tx_hashes)) = self.block_transactions.remove(&block_number) {
             for tx_hash in tx_hashes {
                 self.transactions_by_hash.remove(&tx_hash);
+            }
+        }
+        if let Some((_, tx_hashes)) = self.block_receipts.remove(&block_number) {
+            for tx_hash in tx_hashes {
                 self.receipts_by_hash.remove(&tx_hash);
             }
         }
@@ -251,6 +259,7 @@ impl TransactionCache {
         self.transactions_by_hash.clear();
         self.receipts_by_hash.clear();
         self.block_transactions.clear();
+        self.block_receipts.clear();
 
         self.update_stats().await;
     }
@@ -278,10 +287,10 @@ impl TransactionCache {
 
     /// Returns all cached receipts for a block.
     ///
-    /// Uses the block-to-transactions index. Returns empty vec if block not indexed.
+    /// Returns empty vec if none is cached.
     #[must_use]
     pub fn get_block_receipts(&self, block_number: u64) -> Vec<Arc<ReceiptRecord>> {
-        if let Some(tx_hashes) = self.block_transactions.get(&block_number) {
+        if let Some(tx_hashes) = self.block_receipts.get(&block_number) {
             let mut receipts = Vec::with_capacity(tx_hashes.len());
 
             for tx_hash in tx_hashes.iter() {
@@ -358,89 +367,37 @@ impl TransactionCache {
         self.receipt_misses.load(Ordering::Relaxed)
     }
 
-    /// Prunes transactions to stay within capacity by evicting from oldest blocks first.
+    /// Evicts entries until the cache is within its capacity, from the oldest blocks first.
     ///
     /// This strategy is optimal for blockchain caches since newer blocks are accessed
     /// more frequently than older ones.
-    fn prune_transactions(&self) {
-        let to_evict = self.transactions_by_hash.len().saturating_sub(self.max_transactions);
-        if to_evict == 0 {
-            return;
-        }
+    fn prune_oldest<T>(
+        entries: &DashMap<[u8; 32], Arc<T>, RandomState>,
+        index: &BlockIndex,
+        capacity: usize,
+    ) {
+        // Make some room, so that a full cache does not have to do this for every insert
+        let mut to_evict = entries.len().saturating_sub(capacity - capacity / 20);
 
-        // Collect block numbers - use partial sorting for efficiency
-        // Estimate: we need approximately to_evict / avg_txs_per_block blocks
-        // Use a minimum of 10 blocks as a starting estimate
-        let mut blocks: Vec<u64> = self.block_transactions.iter().map(|e| *e.key()).collect();
+        let mut blocks: Vec<u64> = index.iter().map(|entry| *entry.key()).collect();
+        blocks.sort_unstable();
 
-        if blocks.is_empty() {
-            return;
-        }
-
-        // Optimization: use select_nth_unstable for O(n) partial sorting
-        // instead of full O(n log n) sort when we only need oldest blocks
-        let estimated_blocks_needed = (to_evict / 10).max(10).min(blocks.len());
-        if estimated_blocks_needed < blocks.len() {
-            // Partition so that blocks[0..k] contains the k smallest block numbers
-            blocks.select_nth_unstable(estimated_blocks_needed.saturating_sub(1));
-            // Only sort the subset we'll actually use
-            blocks[..estimated_blocks_needed].sort_unstable();
-        } else {
-            // If we might need all blocks, just do a full sort
-            blocks.sort_unstable();
-        }
-
-        let mut evicted = 0;
         for block in blocks {
-            if evicted >= to_evict {
+            if let Some(mut hashes) = index.get_mut(&block) {
+                hashes.retain(|hash| {
+                    if to_evict == 0 {
+                        return true;
+                    }
+                    if entries.remove(hash).is_some() {
+                        to_evict -= 1;
+                    }
+                    false
+                });
+            }
+            index.remove_if(&block, |_, hashes| hashes.is_empty());
+            if to_evict == 0 {
                 break;
             }
-
-            // Get hashes for this block
-            let hashes: Vec<[u8; 32]> = self
-                .block_transactions
-                .get(&block)
-                .map(|entry| entry.clone())
-                .unwrap_or_default();
-
-            for hash in hashes {
-                if evicted >= to_evict {
-                    break;
-                }
-                if self.transactions_by_hash.remove(&hash).is_some() {
-                    evicted += 1;
-                }
-            }
-
-            // Clean up block index - remove evicted hashes
-            self.block_transactions.alter(&block, |_, mut v| {
-                v.retain(|h| self.transactions_by_hash.contains_key(h));
-                v
-            });
-
-            // Remove empty block entries
-            if self.block_transactions.get(&block).is_some_and(|v| v.is_empty()) {
-                self.block_transactions.remove(&block);
-            }
-        }
-    }
-
-    /// Prunes receipts to stay within capacity.
-    ///
-    /// Since receipts don't have a block index, we simply remove arbitrary entries
-    /// until under capacity. This is acceptable since receipt lookups are by tx hash.
-    fn prune_receipts(&self) {
-        let to_evict = self.receipts_by_hash.len().saturating_sub(self.max_receipts);
-        if to_evict == 0 {
-            return;
-        }
-
-        // Collect keys to evict (take first N from iterator)
-        let keys_to_evict: Vec<[u8; 32]> =
-            self.receipts_by_hash.iter().take(to_evict).map(|e| *e.key()).collect();
-
-        for key in keys_to_evict {
-            self.receipts_by_hash.remove(&key);
         }
     }
 }
@@ -475,6 +432,7 @@ mod tests {
             v: 27,
             r: [7u8; 32],
             s: [8u8; 32],
+            ..Default::default()
         };
 
         let receipt = ReceiptRecord {
@@ -487,12 +445,13 @@ mod tests {
             cumulative_gas_used: 21000,
             gas_used: 21000,
             contract_address: None,
-            logs: vec![LogId::new(1000, 0)],
+            logs: vec![(LogId::new(1000, 0), Arc::default())],
             status: 1,
             logs_bloom: vec![0u8; 256],
             effective_gas_price: Some(8),
             tx_type: Some(2),
             blob_gas_price: None,
+            ..Default::default()
         };
 
         cache.insert_transaction(transaction.clone()).await;
@@ -541,6 +500,7 @@ mod tests {
             v: 27,
             r: [7u8; 32],
             s: [8u8; 32],
+            ..Default::default()
         };
 
         let receipt = ReceiptRecord {
@@ -559,6 +519,7 @@ mod tests {
             effective_gas_price: None,
             tx_type: None,
             blob_gas_price: None,
+            ..Default::default()
         };
 
         cache.insert_transaction(transaction).await;
@@ -571,44 +532,6 @@ mod tests {
 
         assert!(cache.get_transaction(&[1u8; 32]).is_none());
         assert!(cache.get_receipt(&[1u8; 32]).is_none());
-    }
-
-    #[tokio::test]
-    async fn test_transaction_cache_location_update() {
-        let config = TransactionCacheConfig::default();
-        let cache = TransactionCache::new(&config).expect("valid config");
-
-        let transaction = TransactionRecord {
-            hash: [1u8; 32],
-            block_hash: None,
-            block_number: None,
-            transaction_index: None,
-            from: [3u8; 20],
-            to: Some([4u8; 20]),
-            value: [5u8; 32],
-            tx_type: Some(0), // Legacy transaction
-            gas_price: Some([6u8; 32]),
-            max_fee_per_gas: None,
-            max_priority_fee_per_gas: None,
-            max_fee_per_blob_gas: None,
-            gas_limit: 21000,
-            nonce: 0,
-            data: vec![],
-            v: 27,
-            r: [7u8; 32],
-            s: [8u8; 32],
-        };
-
-        cache.insert_transaction(transaction).await;
-
-        cache.update_transaction_location([1u8; 32], Some([2u8; 32]), Some(1000), Some(0));
-
-        let retrieved = cache.get_transaction(&[1u8; 32]);
-        assert!(retrieved.is_some());
-        let retrieved = retrieved.unwrap();
-        assert_eq!(retrieved.block_hash, Some([2u8; 32]));
-        assert_eq!(retrieved.block_number, Some(1000));
-        assert_eq!(retrieved.transaction_index, Some(0));
     }
 
     #[allow(clippy::cast_possible_truncation)]
@@ -632,6 +555,7 @@ mod tests {
             v: 27,
             r: [3u8; 32],
             s: [4u8; 32],
+            ..Default::default()
         }
     }
 
@@ -653,6 +577,7 @@ mod tests {
             effective_gas_price: Some(10),
             tx_type: Some(2),
             blob_gas_price: None,
+            ..Default::default()
         }
     }
 
@@ -753,19 +678,61 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_block_index_pending_transaction_not_indexed() {
-        let config = TransactionCacheConfig::default();
-        let cache = TransactionCache::new(&config).expect("valid config");
+    async fn test_pending_transaction_is_not_cached() {
+        let cache = TransactionCache::new(&TransactionCacheConfig::default()).expect("valid");
 
-        // Insert pending transaction (block_number = None)
-        let pending_tx = create_test_transaction([1u8; 32], None);
-        cache.insert_transaction(pending_tx).await;
+        cache.insert_transaction(create_test_transaction([1u8; 32], None)).await;
 
-        // Verify transaction is cached
-        assert!(cache.get_transaction(&[1u8; 32]).is_some());
+        assert!(cache.get_transaction(&[1u8; 32]).is_none());
+        assert!(cache.block_transactions.is_empty());
+    }
 
-        // Verify no block index entry (pending transactions aren't indexed by block)
-        assert_eq!(cache.block_transactions.len(), 0);
+    #[tokio::test]
+    async fn test_index_follows_an_entry_to_its_new_block() {
+        let cache = TransactionCache::new(&TransactionCacheConfig::default()).expect("valid");
+        for block in [100, 100, 101] {
+            cache.insert_transaction(create_test_transaction([1; 32], Some(block))).await;
+            cache.insert_receipt(create_test_receipt([1; 32], block)).await;
+        }
+        assert!(cache.get_block_transactions(100).is_empty());
+        assert_eq!(cache.get_block_transactions(101).len(), 1);
+        assert!(cache.get_block_receipts(100).is_empty());
+        assert_eq!(cache.get_block_receipts(101).len(), 1);
+
+        cache.invalidate_block(100).await;
+        assert!(cache.get_transaction(&[1; 32]).is_some());
+        assert!(cache.get_receipt(&[1; 32]).is_some());
+    }
+
+    #[tokio::test]
+    async fn test_reorg_removes_receipts_without_their_transactions() {
+        let cache = TransactionCache::new(&TransactionCacheConfig::default()).expect("valid");
+        cache.insert_receipt(create_test_receipt([1; 32], 100)).await;
+
+        cache.invalidate_block(100).await;
+
+        assert!(cache.get_receipt(&[1; 32]).is_none());
+    }
+
+    #[tokio::test]
+    async fn test_transactions_of_a_block_are_all_or_none() {
+        let cache = TransactionCache::new(&TransactionCacheConfig::default()).expect("valid");
+        let first = create_test_transaction([1; 32], Some(100));
+        let block_hash = first.block_hash.expect("block hash");
+        let body = BlockBody { hash: block_hash, transactions: vec![[2; 32], [1; 32]] };
+
+        cache.insert_transaction(first).await;
+        assert!(cache.get_transactions_of(&body).is_none());
+
+        cache.insert_transaction(create_test_transaction([2; 32], Some(100))).await;
+        let hashes = |txs: Vec<Arc<TransactionRecord>>| txs.iter().map(|t| t.hash).collect();
+        let found: Option<Vec<_>> = cache.get_transactions_of(&body).map(hashes);
+        assert_eq!(found, Some(body.transactions.clone()));
+
+        let other_block = BlockBody { hash: [0xEE; 32], ..body };
+        assert!(cache.get_transactions_of(&other_block).is_none());
+        let empty = BlockBody { hash: [0xEE; 32], transactions: vec![] };
+        assert_eq!(cache.get_transactions_of(&empty).map(|txs| txs.len()), Some(0));
     }
 
     #[tokio::test]
@@ -856,28 +823,6 @@ mod tests {
 
         let block_receipts = cache.get_block_receipts(9999);
         assert_eq!(block_receipts.len(), 0);
-    }
-
-    #[tokio::test]
-    async fn test_block_index_update_location_updates_record() {
-        let config = TransactionCacheConfig::default();
-        let cache = TransactionCache::new(&config).expect("valid config");
-
-        // Insert pending transaction
-        let tx = create_test_transaction([1u8; 32], None);
-        cache.insert_transaction(tx).await;
-
-        // Verify not in block index
-        assert_eq!(cache.block_transactions.len(), 0);
-
-        // Update location to confirm transaction
-        cache.update_transaction_location([1u8; 32], Some([10u8; 32]), Some(1000), Some(5));
-
-        // Verify transaction location is updated
-        let updated_tx = cache.get_transaction(&[1u8; 32]).unwrap();
-        assert_eq!(updated_tx.block_number, Some(1000));
-        assert_eq!(updated_tx.block_hash, Some([10u8; 32]));
-        assert_eq!(updated_tx.transaction_index, Some(5));
     }
 
     #[tokio::test]
@@ -1200,18 +1145,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_update_location_nonexistent_transaction_is_noop() {
-        let config = TransactionCacheConfig::default();
-        let cache = TransactionCache::new(&config).expect("valid config");
-
-        // Update location for non-existent transaction
-        cache.update_transaction_location([99u8; 32], Some([1u8; 32]), Some(1000), Some(0));
-
-        // Verify no transaction was created
-        assert!(cache.get_transaction(&[99u8; 32]).is_none());
-    }
-
-    #[tokio::test]
     async fn test_duplicate_insert_overwrites_existing() {
         let config = TransactionCacheConfig::default();
         let cache = TransactionCache::new(&config).expect("valid config");
@@ -1295,15 +1228,15 @@ mod tests {
 
         // Create receipt with log references
         let mut receipt = create_test_receipt([1u8; 32], 1000);
-        receipt.logs = vec![LogId::new(1000, 0), LogId::new(1000, 1), LogId::new(1000, 2)];
+        receipt.logs = (0..3).map(|i| (LogId::new(1000, i), Arc::default())).collect();
 
         cache.insert_receipt(receipt).await;
 
         // Verify receipt is cached with log IDs
         let cached = cache.get_receipt(&[1u8; 32]).unwrap();
         assert_eq!(cached.logs.len(), 3);
-        assert_eq!(cached.logs[0].block_number, 1000);
-        assert_eq!(cached.logs[0].log_index, 0);
+        assert_eq!(cached.logs[0].0.block_number, 1000);
+        assert_eq!(cached.logs[0].0.log_index, 0);
     }
 
     #[tokio::test]

@@ -6,10 +6,14 @@ use super::{
     scoring::{ScoringConfig, ScoringEngine, UpstreamScore},
     HedgeConfig, HedgeExecutor, LoadBalancer, UpstreamEndpoint, UpstreamError,
 };
-use crate::types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig};
+use crate::{
+    types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
+    utils::mask_url,
+};
+use parking_lot::Mutex;
 use std::sync::Arc;
-use tokio::sync::RwLock;
-use tracing::info;
+use tokio::sync::{watch, RwLock};
+use tracing::{info, warn};
 
 /// Manages upstream RPC endpoints with load balancing, retries, and circuit breaking.
 ///
@@ -52,15 +56,15 @@ pub struct UpstreamManager {
     routing_context: Arc<RoutingContext>,
     router: Arc<SmartRouter>,
     dynamic_registry: Arc<DynamicUpstreamRegistry>,
+    /// Held while dynamic upstreams change, so that the registry, its file and the load balancer
+    /// always agree
+    dynamic_changes: Mutex<()>,
+    upstreams_changed: watch::Sender<()>,
 }
 
 /// Configuration for the `UpstreamManager`.
 #[derive(Debug, Clone)]
 pub struct UpstreamManagerConfig {
-    /// Maximum number of retry attempts for failed requests
-    pub max_retries: u32,
-    /// Delay in milliseconds between retry attempts
-    pub retry_delay_ms: u64,
     /// Number of failures before opening circuit breaker
     pub circuit_breaker_threshold: u32,
     /// Seconds to wait before attempting to close an open circuit breaker
@@ -99,8 +103,6 @@ impl Default for UnhealthyBehaviorConfig {
 impl Default for UpstreamManagerConfig {
     fn default() -> Self {
         Self {
-            max_retries: 1,
-            retry_delay_ms: 1000,
             circuit_breaker_threshold: 2,
             circuit_breaker_timeout_seconds: 60,
             unhealthy_behavior: UnhealthyBehaviorConfig::default(),
@@ -136,13 +138,21 @@ impl UpstreamManager {
             routing_context,
             router,
             dynamic_registry,
+            dynamic_changes: Mutex::new(()),
+            upstreams_changed: watch::Sender::new(()),
         }
     }
 
     /// Adds a new upstream endpoint to the load balancer.
     pub fn add_upstream(&self, config: UpstreamConfig) {
-        info!(name = %config.name, url = %config.url, "adding upstream endpoint");
+        info!(name = %config.name, url = %mask_url(&config.url), "adding upstream endpoint");
         self.load_balancer.add_upstream(config, self.http_client.clone());
+        self.upstreams_changed.send_replace(());
+    }
+
+    /// Returns a receiver that is notified when upstreams are added, changed or removed.
+    pub(crate) fn watch_upstreams(&self) -> watch::Receiver<()> {
+        self.upstreams_changed.subscribe()
     }
 
     /// Removes an upstream endpoint by name.
@@ -151,19 +161,55 @@ impl UpstreamManager {
     pub fn remove_upstream(&self, name: &str) {
         info!(name = %name, "removing upstream endpoint");
         self.load_balancer.remove_upstream(name);
+        self.upstreams_changed.send_replace(());
+        self.remove_statistics(name);
+    }
 
-        // Clean up tracking data
+    /// Forgets scoring metrics and latencies of an upstream.
+    fn remove_statistics(&self, name: &str) {
         self.scoring_engine.remove_metrics(name);
         self.hedge_executor.remove_latency_tracker(name);
     }
 
     /// Updates an upstream endpoint's configuration atomically.
     ///
-    /// This preserves the upstream's position in the list and performs an atomic swap.
+    /// This preserves the upstream's position in the list and performs an atomic swap. The health,
+    /// the circuit breaker and all statistics of the upstream start anew. Use
+    /// [`Self::set_weight`] to change only the weight.
     /// Returns true if the upstream was found and updated, false otherwise.
     pub fn update_upstream(&self, name: &str, config: UpstreamConfig) -> bool {
-        info!(name = %name, url = %config.url, weight = config.weight, "updating upstream endpoint");
-        self.load_balancer.update_upstream(name, config, self.http_client.clone())
+        info!(name = %name, url = %mask_url(&config.url), weight = config.weight, "updating upstream endpoint");
+        let updated = self.load_balancer.update_upstream(name, config, self.http_client.clone());
+        self.upstreams_changed.send_replace(());
+        updated
+    }
+
+    /// Changes the weight of an upstream, which keeps its health and circuit breaker.
+    ///
+    /// Returns the previous weight, or `None` if there is no upstream with this name.
+    pub fn set_weight(&self, name: &str, weight: u32) -> Option<u32> {
+        let _changes = self.dynamic_changes.lock();
+
+        let active = self.load_balancer.get_upstream_by_name(name);
+        let dynamic = self.dynamic_registry.get_by_name(name);
+        let previous =
+            active.as_ref().map(|u| u.weight()).or(dynamic.as_ref().map(|u| u.weight))?;
+
+        if let Some(upstream) = active {
+            upstream.set_weight(weight);
+        }
+        if let Some(upstream) = dynamic {
+            let update = DynamicUpstreamUpdate { weight: Some(weight), ..Default::default() };
+            self.dynamic_registry.update(&upstream.id, update).ok()?;
+        }
+        Some(previous)
+    }
+
+    /// Returns whether an upstream has this name, including dynamic upstreams that are disabled.
+    #[must_use]
+    pub fn is_name_in_use(&self, name: &str) -> bool {
+        self.load_balancer.get_upstream_by_name(name).is_some() ||
+            self.dynamic_registry.get_by_name(name).is_some()
     }
 
     /// Returns all upstream endpoints, both healthy and unhealthy.
@@ -179,6 +225,13 @@ impl UpstreamManager {
     #[must_use]
     pub fn get_all_upstreams(&self) -> Arc<Vec<Arc<UpstreamEndpoint>>> {
         self.load_balancer.get_all_upstreams()
+    }
+
+    /// Returns the newest block an upstream is known to have, or `None` if it has not reported one.
+    pub async fn get_latest_block_of(&self, upstream_name: &str) -> Option<u64> {
+        let upstreams = self.load_balancer.get_all_upstreams();
+        let upstream = upstreams.iter().find(|u| u.config().name.as_ref() == upstream_name)?;
+        upstream.get_health().await.latest_block
     }
 
     /// Returns only the healthy upstream endpoints.
@@ -481,6 +534,35 @@ impl UpstreamManager {
         self.dynamic_registry.clone()
     }
 
+    /// Loads the dynamic upstreams that were stored before a restart, and adds those that are
+    /// enabled. Call this after all configured upstreams were added.
+    ///
+    /// A stored upstream with the name of a configured one is deleted, because an upstream that
+    /// was moved to the configuration file would exist twice otherwise.
+    ///
+    /// Returns the number of dynamic upstreams.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists but cannot be read.
+    pub fn restore_dynamic_upstreams(&self) -> std::io::Result<usize> {
+        let _changes = self.dynamic_changes.lock();
+
+        self.dynamic_registry.load_from_disk()?;
+        for upstream in self.dynamic_registry.list_all() {
+            if self.load_balancer.get_upstream_by_name(&upstream.name).is_some() {
+                warn!(
+                    name = %upstream.name,
+                    "deleting stored upstream, because the configuration has one with this name"
+                );
+                let _ = self.dynamic_registry.remove(&upstream.id);
+            } else if upstream.enabled {
+                self.add_upstream(upstream.to_upstream_config());
+            }
+        }
+        Ok(self.dynamic_registry.list_all().len())
+    }
+
     /// Adds a dynamic upstream and registers it in the dynamic registry.
     ///
     /// # Errors
@@ -493,19 +575,19 @@ impl UpstreamManager {
         &self,
         request: CreateUpstreamRequest,
     ) -> Result<DynamicUpstreamConfig, UpstreamError> {
-        // Validate request
         validate_upstream_request(&request)?;
 
-        // Generate ID
-        let id = uuid::Uuid::new_v4().to_string();
+        let _changes = self.dynamic_changes.lock();
+        if self.is_name_in_use(&request.name) {
+            return Err(name_in_use(&request.name));
+        }
 
-        // Create dynamic upstream config
         let now = chrono::Utc::now().to_rfc3339();
         let dynamic_config = DynamicUpstreamConfig {
-            id: id.clone(),
-            name: request.name.clone(),
-            url: request.url.clone(),
-            ws_url: request.ws_url.clone(),
+            id: uuid::Uuid::new_v4().to_string(),
+            name: request.name,
+            url: request.url,
+            ws_url: request.ws_url,
             weight: request.weight,
             chain_id: request.chain_id,
             timeout_seconds: request.timeout_seconds,
@@ -514,32 +596,19 @@ impl UpstreamManager {
             updated_at: now,
         };
 
-        // Register in dynamic registry
         self.dynamic_registry
             .add(&dynamic_config)
             .map_err(UpstreamError::InvalidRequest)?;
+        self.add_upstream(dynamic_config.to_upstream_config());
 
-        // Create UpstreamConfig for load balancer
-        let upstream_config = UpstreamConfig {
-            name: Arc::from(request.name.as_str()),
-            url: request.url,
-            ws_url: request.ws_url,
-            weight: request.weight,
-            chain_id: request.chain_id,
-            timeout_seconds: request.timeout_seconds,
-            supports_websocket: false,           // TODO: detect from ws_url
-            circuit_breaker_threshold: 5,        // Default
-            circuit_breaker_timeout_seconds: 60, // Default
-        };
-
-        // Add to load balancer
-        self.add_upstream(upstream_config);
-
-        info!(id = %id, name = %dynamic_config.name, "added dynamic upstream");
+        info!(id = %dynamic_config.id, name = %dynamic_config.name, "added dynamic upstream");
         Ok(dynamic_config)
     }
 
     /// Updates a dynamic upstream.
+    ///
+    /// A disabled upstream gets no requests, but it can be enabled again. A new name or URL resets
+    /// the health and the circuit breaker, a new weight does not.
     ///
     /// # Errors
     ///
@@ -553,75 +622,47 @@ impl UpstreamManager {
         id: &str,
         updates: &UpdateUpstreamRequest,
     ) -> Result<DynamicUpstreamConfig, UpstreamError> {
-        // Get current config
+        validate_upstream_updates(updates)?;
+
+        let _changes = self.dynamic_changes.lock();
         let current = self.dynamic_registry.get(id).ok_or_else(|| {
             UpstreamError::InvalidRequest(format!("Dynamic upstream '{id}' not found"))
         })?;
 
-        // Validate updates
-        validate_upstream_updates(updates)?;
-
-        // Build update struct for registry
-        let mut registry_update = DynamicUpstreamUpdate::default();
-
-        if let Some(ref name) = updates.name {
-            registry_update.name = Some(name.clone());
-        }
-        if let Some(ref url) = updates.url {
-            registry_update.url = Some(url.clone());
-        }
-        if let Some(weight) = updates.weight {
-            registry_update.weight = Some(weight);
-        }
-        if let Some(enabled) = updates.enabled {
-            registry_update.enabled = Some(enabled);
+        if let Some(name) = updates.name.as_deref() {
+            if name != current.name && self.is_name_in_use(name) {
+                return Err(name_in_use(name));
+            }
         }
 
-        // Update in registry
+        let registry_update = DynamicUpstreamUpdate {
+            name: updates.name.clone(),
+            url: updates.url.clone(),
+            weight: updates.weight,
+            enabled: updates.enabled,
+            ..Default::default()
+        };
         self.dynamic_registry
             .update(id, registry_update)
             .map_err(UpstreamError::InvalidRequest)?;
-
-        // Get updated config
         let updated_config = self.dynamic_registry.get(id).ok_or_else(|| {
             UpstreamError::InvalidRequest("Failed to retrieve updated config".to_string())
         })?;
 
-        // If name changed, we need to remove old and add new
-        if updates.name.is_some() && updates.name.as_ref() != Some(&current.name) {
+        let is_same_server =
+            updated_config.name == current.name && updated_config.url == current.url;
+        if current.enabled && updated_config.enabled && is_same_server {
+            if let Some(upstream) = self.load_balancer.get_upstream_by_name(&current.name) {
+                upstream.set_weight(updated_config.weight);
+            }
+        } else if current.enabled && updated_config.enabled {
+            // Replaces it in one step, because it could be the only upstream
+            self.update_upstream(&current.name, updated_config.to_upstream_config());
+            self.remove_statistics(&current.name);
+        } else if updated_config.enabled {
+            self.add_upstream(updated_config.to_upstream_config());
+        } else if current.enabled {
             self.remove_upstream(&current.name);
-
-            let upstream_config = UpstreamConfig {
-                name: Arc::from(updated_config.name.as_str()),
-                url: updated_config.url.clone(),
-                ws_url: updated_config.ws_url.clone(),
-                weight: updated_config.weight,
-                chain_id: updated_config.chain_id,
-                timeout_seconds: updated_config.timeout_seconds,
-                supports_websocket: updated_config.ws_url.is_some(),
-                circuit_breaker_threshold: 5,
-                circuit_breaker_timeout_seconds: 60,
-            };
-
-            self.add_upstream(upstream_config);
-        } else {
-            // Update existing upstream
-            // For now, we recreate it
-            self.remove_upstream(&updated_config.name);
-
-            let upstream_config = UpstreamConfig {
-                name: Arc::from(updated_config.name.as_str()),
-                url: updated_config.url.clone(),
-                ws_url: updated_config.ws_url.clone(),
-                weight: updated_config.weight,
-                chain_id: updated_config.chain_id,
-                timeout_seconds: updated_config.timeout_seconds,
-                supports_websocket: updated_config.ws_url.is_some(),
-                circuit_breaker_threshold: 5,
-                circuit_breaker_timeout_seconds: 60,
-            };
-
-            self.add_upstream(upstream_config);
         }
 
         info!(id = %id, name = %updated_config.name, "updated dynamic upstream");
@@ -636,6 +677,8 @@ impl UpstreamManager {
     /// - The upstream is a config-based upstream (cannot remove)
     /// - The upstream ID doesn't exist
     pub fn remove_dynamic_upstream(&self, id: &str) -> Result<(), UpstreamError> {
+        let _changes = self.dynamic_changes.lock();
+
         // Get the config to check it exists and get the name
         let config = self.dynamic_registry.get(id).ok_or_else(|| {
             UpstreamError::InvalidRequest(format!("Dynamic upstream '{id}' not found"))
@@ -682,6 +725,10 @@ pub struct UpdateUpstreamRequest {
     pub url: Option<String>,
     pub weight: Option<u32>,
     pub enabled: Option<bool>,
+}
+
+fn name_in_use(name: &str) -> UpstreamError {
+    UpstreamError::InvalidRequest(format!("An upstream with the name '{name}' already exists"))
 }
 
 /// Validates a create upstream request.
@@ -762,8 +809,6 @@ mod tests {
     #[tokio::test]
     async fn test_upstream_manager_with_custom_config() {
         let config = UpstreamManagerConfig {
-            max_retries: 3,
-            retry_delay_ms: 500,
             circuit_breaker_threshold: 5,
             circuit_breaker_timeout_seconds: 120,
             unhealthy_behavior: UnhealthyBehaviorConfig::default(),
@@ -778,8 +823,8 @@ mod tests {
 
         let retrieved_config = manager.get_config().await;
 
-        assert_eq!(retrieved_config.max_retries, 3);
-        assert_eq!(retrieved_config.retry_delay_ms, 500);
+        assert_eq!(retrieved_config.circuit_breaker_threshold, 5);
+        assert_eq!(retrieved_config.circuit_breaker_timeout_seconds, 120);
     }
 
     #[tokio::test]
@@ -788,13 +833,13 @@ mod tests {
         let manager = UpstreamManagerBuilder::new().chain_state(chain_state).build().unwrap();
 
         let initial_config = manager.get_config().await;
-        assert_eq!(initial_config.max_retries, 1);
+        assert_eq!(initial_config.circuit_breaker_threshold, 2);
 
-        let new_config = UpstreamManagerConfig { max_retries: 5, ..initial_config };
+        let new_config = UpstreamManagerConfig { circuit_breaker_threshold: 5, ..initial_config };
 
         manager.update_config(new_config).await;
 
         let updated_config = manager.get_config().await;
-        assert_eq!(updated_config.max_retries, 5);
+        assert_eq!(updated_config.circuit_breaker_threshold, 5);
     }
 }

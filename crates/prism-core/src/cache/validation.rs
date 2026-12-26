@@ -10,30 +10,6 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 #[must_use]
-pub fn validate_block_response(block_json: &Value) -> bool {
-    let Some(hash_str) = block_json.get("hash").and_then(|v| v.as_str()) else {
-        warn!("block validation failed: missing hash field");
-        return false;
-    };
-
-    if parse_hex_array::<32>(hash_str).is_none() {
-        warn!(hash = hash_str, "block validation failed: invalid hash format");
-        return false;
-    }
-
-    // NOTE: Full block hash verification via RLP encoding + Keccak256 is not
-    // currently implemented. This is acceptable because:
-    // 1. We validate block hashes against ReorgManager's trusted history
-    // 2. Upstream responses are assumed trustworthy (configured by operator)
-    // 3. Full verification would add significant CPU overhead (RLP encoding)
-    //
-    // For defense-in-depth against malicious upstreams, consider implementing
-    // full verification for high-security deployments.
-
-    true
-}
-
-#[must_use]
 pub fn validate_logs_response(logs_array: &[Value], filter: &LogFilter) -> bool {
     for (idx, log) in logs_array.iter().enumerate() {
         let Some(block_number) = log
@@ -115,37 +91,6 @@ pub fn validate_receipt_response(receipt_json: &Value, expected_tx_hash: &[u8; 3
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn test_validate_block_response_valid() {
-        let block = json!({
-            "hash": "0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef",
-            "number": "0x1",
-            "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
-        });
-
-        assert!(validate_block_response(&block));
-    }
-
-    #[test]
-    fn test_validate_block_response_missing_hash() {
-        let block = json!({
-            "number": "0x1",
-            "parentHash": "0x0000000000000000000000000000000000000000000000000000000000000000"
-        });
-
-        assert!(!validate_block_response(&block));
-    }
-
-    #[test]
-    fn test_validate_block_response_invalid_hash() {
-        let block = json!({
-            "hash": "0xinvalid",
-            "number": "0x1"
-        });
-
-        assert!(!validate_block_response(&block));
-    }
 
     #[test]
     fn test_validate_logs_response_valid() {

@@ -156,38 +156,31 @@ async fn test_wait_for_shutdown_blocks_until_signal() {
         .build()
         .expect("Failed to build runtime");
 
-    let shutdown_tx = runtime.shutdown_receiver();
-    let completed = Arc::new(AtomicBool::new(false));
-    let completed_clone = completed.clone();
+    let handle = runtime.shutdown_handle();
+    let mut wait_task = tokio::spawn(runtime.wait_for_shutdown());
+    assert!(
+        timeout(Duration::from_millis(200), &mut wait_task).await.is_err(),
+        "wait_for_shutdown should block until signal"
+    );
 
-    // Spawn task that waits for shutdown
-    let wait_task = tokio::spawn(async move {
-        runtime.wait_for_shutdown().await;
-        completed_clone.store(true, Ordering::SeqCst);
-    });
+    handle.shutdown();
+    timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("wait_for_shutdown did not return")
+        .unwrap();
+}
 
-    // Give the wait_for_shutdown time to start waiting
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Should not have completed yet
-    assert!(!completed.load(Ordering::SeqCst), "wait_for_shutdown should block until signal");
-
-    // Send shutdown signal via a different receiver
-    drop(shutdown_tx);
-    let another_rx = PrismRuntimeBuilder::new()
+#[tokio::test]
+async fn test_shutdown_requested_before_waiting_for_it() {
+    let runtime = PrismRuntimeBuilder::new()
         .with_config(create_test_runtime_config())
         .build()
-        .expect("Failed to build runtime")
-        .shutdown_receiver();
+        .expect("Failed to build runtime");
 
-    // We need to trigger the shutdown externally since wait_for_shutdown consumed the runtime
-    // In real usage, an external signal would trigger this
-    // For this test, we'll just verify the wait_task is still waiting
-    tokio::time::sleep(Duration::from_millis(100)).await;
-
-    // Clean up
-    drop(another_rx);
-    let _ = tokio::time::timeout(Duration::from_secs(1), wait_task).await;
+    runtime.shutdown_handle().shutdown();
+    timeout(Duration::from_secs(2), runtime.wait_for_shutdown())
+        .await
+        .expect("wait_for_shutdown did not return");
 }
 
 #[tokio::test]

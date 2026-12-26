@@ -36,7 +36,7 @@ args = ["clippy", "--lib", "--bins", "--all-features", "--", "-W", "clippy::peda
 [tasks.clippy-tests]
 description = "Run clippy on tests"
 command = "cargo"
-args = ["clippy", "--lib", "--bins", "--tests", "--all-features", "--", "-W", "clippy::pedantic", "-D", "warnings"]
+args = ["clippy", "--lib", "--bins", "--tests", "--examples", "--all-features", "--", "-W", "clippy::pedantic", "-D", "warnings"]
 
 [tasks.clippy-all]
 description = "Run clippy on everything including benchmarks"
@@ -248,7 +248,7 @@ args = ["doc", "--all-features", "--no-deps", "--open"]
 [tasks.docs-check]
 description = "Check documentation links using lychee"
 script = '''
-if ! command -v lychee &> /dev/null; then
+if ! command -v lychee >/dev/null 2>&1; then
     echo "lychee is not installed. Install with:"
     echo "  cargo install lychee"
     echo ""
@@ -337,12 +337,6 @@ script = '''
 description = "Mine blocks on devnet (default: 1 block)"
 script = '''
 ./docker/devnet/devnet.sh mine ${@}
-'''
-
-[tasks.devnet-fork]
-description = "Start devnet with mainnet fork"
-script = '''
-./docker/devnet/devnet.sh start fork
 '''
 
 [tasks.run-server-devnet]
@@ -474,7 +468,7 @@ script = '''
 [tasks.k6-check]
 description = "Check if k6 is installed"
 script = '''
-if ! command -v k6 &> /dev/null; then
+if ! command -v k6 >/dev/null 2>&1; then
     echo "k6 is not installed. Install with:"
     echo "  brew install k6        # macOS"
     echo "  sudo apt install k6    # Linux (after adding repo)"
@@ -533,11 +527,11 @@ description = "Run k6 load tests (historical + tip-of-chain)"
 dependencies = ["k6-check"]
 script = '''
 echo "=== Running Historical Load Test ==="
-cd k6 && k6 run scenarios/historical-load.js
+(cd k6 && k6 run scenarios/historical-load.js)
 
 echo ""
 echo "=== Running Tip-of-Chain Test ==="
-cd k6 && k6 run scenarios/tip-of-chain.js
+(cd k6 && k6 run scenarios/tip-of-chain.js)
 '''
 
 [tasks.k6-all]
@@ -546,7 +540,11 @@ dependencies = ["k6-smoke", "k6-historical", "k6-tip", "k6-stress"]
 
 [tasks.k6-with-devnet]
 description = "Start devnet, server, and run k6 smoke test"
+dependencies = ["k6-check"]
 script = '''
+echo "Building Prism server..."
+cargo build --release --bin server
+
 echo "Starting devnet..."
 ./docker/devnet/devnet.sh start
 
@@ -559,10 +557,17 @@ PRISM_CONFIG=docker/devnet/config.test.toml cargo run --release --bin server &
 SERVER_PID=$!
 
 echo "Waiting for server to start..."
-sleep 5
+# It is healthy as soon as it has reached a node
+HEALTHY=false
+for _ in $(seq 1 30); do
+    if curl -sf -o /dev/null http://localhost:3030/health; then
+        HEALTHY=true
+        break
+    fi
+    sleep 1
+done
 
-# Check server is responding
-if curl -s -o /dev/null -w "%{http_code}" http://localhost:3030/healthz | grep -q "200"; then
+if [ "$HEALTHY" = true ]; then
     echo "Server is healthy"
 else
     echo "Server failed to start"
@@ -572,8 +577,8 @@ else
 fi
 
 echo "Running k6 smoke test..."
-cd k6 && k6 run scenarios/smoke.js
-K6_EXIT=$?
+K6_EXIT=0
+(cd k6 && k6 run scenarios/smoke.js) || K6_EXIT=$?
 
 echo "Stopping server..."
 kill $SERVER_PID 2>/dev/null
@@ -589,7 +594,7 @@ exit $K6_EXIT
 description = "Run k6 tests for CI (smoke only, fast)"
 dependencies = ["k6-check"]
 script = '''
-EXECUTOR=smoke cd k6 && k6 run scenarios/historical-load.js
+cd k6 && EXECUTOR=smoke k6 run scenarios/historical-load.js
 '''
 
 [tasks.k6-save-results]
@@ -619,10 +624,8 @@ script = '''
 docker run -it --rm \
   --name prism-dev \
   -p 3030:3030 \
-  -p 9090:9090 \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
   -v prism-db:/app/db \
-  -e RUST_LOG=info,prism_core=info,server=info \
   prism-rpc:local
 '''
 
@@ -723,7 +726,6 @@ echo "  devnet-health  - Check node health"
 echo "  devnet-reset   - Reset to clean state"
 echo "  devnet-logs    - Show devnet logs"
 echo "  devnet-mine    - Mine blocks"
-echo "  devnet-fork    - Start with mainnet fork"
 echo ""
 echo "Admin API (start server with: cargo make run-server-admin):"
 echo "  admin-swagger      - Open Swagger UI (http://localhost:3031)"

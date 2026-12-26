@@ -36,7 +36,7 @@ pub struct Handler {
 
 **Error Handling**:
 All handlers return `Result<JsonRpcResponse, ProxyError>` where `ProxyError` can be:
-- `InvalidRequest(String)` - Malformed parameters or invalid data
+- `InvalidParams(String)` - Malformed parameters or invalid data
 - `Upstream(Box<dyn Error>)` - Upstream RPC provider error
 - Other variants defined in `crates/prism-core/src/proxy/errors.rs:8-50`
 
@@ -79,7 +79,7 @@ Handles `eth_getBlockByNumber` JSON-RPC requests with intelligent caching for nu
 **Logic Flow**:
 1. **Special Tag Handling** (`blocks.rs:48-61`): Bypasses cache for special block tags (`latest`, `earliest`, `pending`, `safe`, `finalized`) and forwards directly to upstream since these values change over time.
 
-2. **Parameter Parsing** (`blocks.rs:63-68`): Parses hex-prefixed (`0x123`) or decimal block numbers. Returns `InvalidRequest` error for malformed numbers.
+2. **Parameter Parsing** (`blocks.rs:63-68`): Parses hex-prefixed (`0x123`) or decimal block numbers. Returns `InvalidParams` error for malformed numbers.
 
 3. **Cache Lookup** (`blocks.rs:70-83`): Checks `cache_manager.get_block_by_number()` for cached block header and body. On hit, converts to JSON via `block_header_and_body_to_json()` and returns immediately.
 
@@ -113,7 +113,7 @@ Handles `eth_getBlockByHash` JSON-RPC requests with caching based on block hash.
 ```
 
 **Logic Flow**:
-1. **Hash Validation** (`blocks.rs:108-126`): Extracts block hash from parameters, decodes hex string (stripping `0x` prefix), and validates it's exactly 32 bytes. Returns `InvalidRequest` for invalid hashes.
+1. **Hash Validation** (`blocks.rs:108-126`): Extracts block hash from parameters, decodes hex string (stripping `0x` prefix), and validates it's exactly 32 bytes. Returns `InvalidParams` for invalid hashes.
 
 2. **Cache Lookup** (`blocks.rs:127-140`): Uses `cache_manager.get_block_by_hash()` to check for cached block. Returns cached JSON on hit.
 
@@ -212,17 +212,15 @@ Main entry point for `eth_getLogs` requests with advanced partial-range cache su
 
 ---
 
-### LogsHandler::parse_log_filter_from_request (private)
-**Location**: `logs.rs:93-100` (`parse_log_filter_from_request`)
+### LogsHandler::log_filter_params, parse_log_filter (private)
 
-Validates and parses log filter parameters from request.
+`log_filter_params` returns `InvalidParams` if the request has no filter object. Filters that the cache does not support, such as those with block tags or a `blockHash`, are then forwarded unchanged. `parse_log_filter` turns all others into a `LogFilter`.
 
-**Parameters**:
-- `request: &JsonRpcRequest` - The request to parse
+---
 
-**Returns**: `Result<LogFilter, ProxyError>`
+### LogsHandler::merge_ranges (private)
 
-**Validation**: Returns `InvalidRequest` if params are missing or malformed
+Merges missing ranges with at most 4 cached blocks between them, and then the closest ones until at most 6 remain. Scattered gaps would otherwise cause an upstream request each. Cached logs in merged ranges are fetched again.
 
 ---
 
@@ -381,7 +379,8 @@ Caches logs received from upstream with batch processing.
 **Parameters**:
 - `logs_array: &[serde_json::Value]` - Array of log JSON objects
 - `filter: &LogFilter` - Filter used for the query
-- `current_tip: u64` - Chain tip from before the upstream request
+- `limits: FetchLimits` - The latest block of the provider that answered, and the newest block that may be marked as covered
+- `snapshot: CacheSnapshot` - State of the log cache from before the upstream request
 
 **Performance Optimization** (`logs.rs:388-405`):
 - For arrays > 1000 logs: Uses `spawn_blocking` with rayon parallel processing
@@ -395,7 +394,7 @@ Caches logs received from upstream with batch processing.
 5. **Conditional Stats Update**: Update statistics only if needed (rate-limited)
 6. **Mark Coverage**: Mark the blocks below the reorg safety window as fetched for this filter
 
-Steps 2, 4 and 6 are skipped if a log in the response could not be parsed.
+Steps 2, 4 and 6 are skipped if a log in the response could not be parsed. Nothing is cached if blocks were invalidated since the snapshot, or if it is unknown which blocks the provider has.
 
 **Note**: Defers stats updates to avoid performance penalty on every cache operation
 
@@ -474,7 +473,7 @@ Handles `eth_getTransactionReceipt` requests with receipt and log caching.
 
 **Logic Flow**:
 1. **Hash Extraction and Validation** (`transactions.rs:105-116`): Same as transaction handler
-2. **Cache Lookup** (`transactions.rs:118-131`): Calls `get_receipt_with_logs()` which returns both receipt and associated logs. Converts to JSON with logs embedded.
+2. **Cache Lookup** (`transactions.rs:118-131`): Calls `get_receipt()`. The receipt includes its logs.
 3. **Upstream Fetch** (`transactions.rs:133-142`): Forwards on miss, caches both receipt and logs
 
 **Caveat**: Receipt cache requires both the receipt record AND its logs. Partial data is not cached.
@@ -513,7 +512,7 @@ Caches transaction data from upstream response.
 **Logic**:
 1. Converts JSON to `TransactionRecord`
 2. Inserts into transaction cache
-3. Silently skips if conversion fails
+3. Skips missing and pending transactions, and those that cannot be converted
 
 ---
 
@@ -557,7 +556,8 @@ Standard upstream forwarding with cache status.
 - `cache_manager.get_block_by_number(u64)` → `Option<(BlockHeader, BlockBody)>`
 - `cache_manager.get_block_by_hash(&[u8; 32])` → `Option<(BlockHeader, BlockBody)>`
 - `cache_manager.get_transaction(&[u8; 32])` → `Option<TransactionRecord>`
-- `cache_manager.get_receipt_with_logs(&[u8; 32])` → `Option<(ReceiptRecord, Vec<LogRecord>)>`
+- `cache_manager.get_receipt(&[u8; 32])` → `Option<Arc<ReceiptRecord>>`, including its logs
+- `cache_manager.transaction_cache.get_transactions_of(&BlockBody)` → `Option<Vec<Arc<TransactionRecord>>>`, only if all are cached
 
 **Range-Based Lookup** (logs only):
 - `cache_manager.get_logs_with_ids(&LogFilter, current_tip)` → `(Vec<(LogId, LogRecord)>, Vec<(u64, u64)>)`
@@ -565,8 +565,7 @@ Standard upstream forwarding with cache status.
 ### Cache Insertion Patterns
 
 **Individual Inserts**:
-- `cache_manager.insert_header(BlockHeader)` - Blocks handler (`blocks.rs:162`)
-- `cache_manager.insert_body(BlockBody)` - Blocks handler (`blocks.rs:163`)
+- `cache_manager.insert_block(header, body, transactions, canonical)` - Blocks handler
 - `cache_manager.transaction_cache.insert_transaction(TransactionRecord)` - Transactions handler (`transactions.rs:163`)
 - `cache_manager.insert_receipt(ReceiptRecord)` - Transactions handler (`transactions.rs:205`)
 
@@ -591,7 +590,7 @@ This pattern (seen in `logs.rs:410-412` and `transactions.rs:189-192`) rate-limi
 
 **From `ProxyError` enum** (`crates/prism-core/src/proxy/errors.rs:8-50`):
 
-1. **InvalidRequest(String)** - Used when:
+1. **InvalidParams(String)** - Used when:
    - Missing parameters (`blocks.rs:48-50`, `logs.rs:94-96`, `transactions.rs:53-57`)
    - Invalid parameter format (`blocks.rs:52-56`, `transactions.rs:59-62`)
    - Invalid block number (`blocks.rs:63-68`)
@@ -611,7 +610,7 @@ This pattern (seen in `logs.rs:410-412` and `transactions.rs:189-192`) rate-limi
 All handlers use the `?` operator to propagate errors up to the `ProxyEngine`, which converts them to appropriate JSON-RPC error responses.
 
 **Example error flow**:
-1. Handler returns `Err(ProxyError::InvalidRequest(...))`
+1. Handler returns `Err(ProxyError::InvalidParams(...))`
 2. Engine catches error in `process_request()`
 3. Converts to `JsonRpcResponse` with error field populated
 4. Returns to HTTP server layer for response serialization

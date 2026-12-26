@@ -127,9 +127,8 @@ prism-core/src/
 │   ├── scoring.rs                  # ScoringEngine (multi-factor upstream ranking)
 │   ├── hedging.rs                  # HedgeExecutor (tail latency optimization)
 │   ├── router/
-│   │   ├── mod.rs                  # Router trait and implementations
-│   │   ├── smart.rs                # SmartRouter (consensus/hedging/scoring)
-│   │   └── simple.rs               # SimpleRouter (basic load balancing)
+│   │   ├── mod.rs                  # RoutingContext
+│   │   └── smart.rs                # SmartRouter (consensus/hedging/scoring, failover)
 │   ├── consensus/
 │   │   ├── mod.rs                  # Consensus module exports
 │   │   ├── engine.rs               # ConsensusEngine (multi-upstream validation)
@@ -160,7 +159,7 @@ prism-core/src/
                             │                          ▼                       │
                             │   ┌──────────────────────────────────────────┐  │
                             │   │              router/mod.rs               │  │
-                            │   │  handle_rpc() / handle_batched_rpc()     │  │
+                            │   │  handle_rpc()                            │  │
                             │   └─────────────────────┬────────────────────┘  │
                             │                         │                        │
                             └─────────────────────────┼────────────────────────┘
@@ -396,7 +395,7 @@ let proxy_engine = Arc::new(ProxyEngine::new(
 │    • safe_head(depth) - Get tip minus safety depth                          │
 │                                                                             │
 │  Write Operations (coordinated):                                            │
-│    • update_tip() - ReorgManager updates tip+hash                           │
+│    • advance_head() - ReorgManager updates tip+hash                         │
 │    • update_finalized() - ReorgManager updates finalized                    │
 │    • update_tip_simple() - ScoringEngine updates tip number only            │
 │                                                                             │
@@ -530,7 +529,7 @@ server/main.rs:27-163
 9. Add upstream providers (loop)
 10. HealthChecker::new() + start_with_shutdown()  # Health monitoring
 11. ProxyEngine::new()                    # Request processor
-12. subscribe_to_all_upstreams()          # WebSocket subscriptions
+12. start_head_subscriptions()            # WebSocket subscriptions
 13. create_app_with_security()            # Build Axum router
 14. Start HTTP server with graceful shutdown
 ```
@@ -546,6 +545,7 @@ server/main.rs:27-163
 │   │                                                                          │   │
 │   │   - Runs at configurable interval (default: 30s)                         │   │
 │   │   - Calls eth_blockNumber on each upstream                               │   │
+│   │   - Compares the latest block with the known ones to find reorgs         │   │
 │   │   - Updates health status and metrics                                    │   │
 │   │   - Respects shutdown signal                                             │   │
 │   │                                                                          │   │
@@ -556,8 +556,7 @@ server/main.rs:27-163
 │   │                                                                          │   │
 │   │   For each upstream with WebSocket support:                              │   │
 │   │   - Subscribe to eth_subscribe("newHeads")                               │   │
-│   │   - On new block: update cache_manager.update_tip()                      │   │
-│   │   - On potential reorg: notify reorg_manager                             │   │
+│   │   - On new block: reorg_manager.update_head(), then cache the block      │   │
 │   │   - Exponential backoff on connection failures                           │   │
 │   │   - Respects shutdown signal                                             │   │
 │   │                                                                          │   │
@@ -796,12 +795,12 @@ Location: `config/mod.rs`
 ### Environment Variables (Examples)
 
 ```bash
-PRISM_BIND_PORT=3030
-PRISM_MAX_CONCURRENT_REQUESTS=1000
-PRISM_AUTH_ENABLED=true
-PRISM_AUTH_DATABASE_URL=sqlite://./prism.db
-PRISM_CACHE_RETAIN_BLOCKS=1000
-PRISM_HEALTH_CHECK_INTERVAL_SECONDS=30
+PRISM__SERVER__BIND_PORT=3030
+PRISM__SERVER__MAX_CONCURRENT_REQUESTS=1000
+PRISM__AUTH__ENABLED=true
+PRISM__AUTH__DATABASE_URL=sqlite://./prism.db
+PRISM__CACHE__MANAGER_CONFIG__RETAIN_BLOCKS=1000
+PRISM__HEALTH_CHECK__INTERVAL_SECONDS=30
 ```
 
 ---
@@ -810,8 +809,7 @@ PRISM_HEALTH_CHECK_INTERVAL_SECONDS=30
 
 | Endpoint | Method | Handler | Description |
 |----------|--------|---------|-------------|
-| `/` | POST | `handle_rpc` | Single JSON-RPC request |
-| `/batch` | POST | `handle_batched_rpc` | Batch JSON-RPC requests |
+| `/` | POST | `handle_rpc` | JSON-RPC request, or several as a batch (JSON array) |
 | `/health` | GET | `handle_health` | Health check (upstream status, cache stats) |
 | `/metrics` | GET | `handle_metrics` | Prometheus metrics |
 

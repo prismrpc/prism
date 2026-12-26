@@ -37,7 +37,7 @@ UpstreamManager
 
 1. **LoadBalancer** (`Arc<LoadBalancer>`)
    - Maintains the pool of upstream endpoints
-   - Implements multiple selection strategies (round-robin, response-time-aware, weighted)
+   - Implements multiple selection strategies (round-robin, response time with weights)
    - Provides health-aware endpoint selection
    - Location: Line 19 (manager.rs)
 
@@ -64,8 +64,6 @@ UpstreamManager
 
 The `UpstreamManagerConfig` struct (lines 29-38 in manager.rs) provides the following settings:
 
-- **max_retries** (default: 1): Maximum number of retry attempts for failed requests
-- **retry_delay_ms** (default: 1000): Delay between retry attempts in milliseconds
 - **circuit_breaker_threshold** (default: 2): Number of failures before circuit breaker opens
 - **circuit_breaker_timeout_seconds** (default: 60): Time before attempting to close circuit breaker
 
@@ -131,8 +129,6 @@ let upstream_manager = UpstreamManagerBuilder::new()
     .chain_state(chain_state)
     .concurrency_limit(5000)
     .config(UpstreamManagerConfig {
-        max_retries: 3,
-        retry_delay_ms: 500,
         circuit_breaker_threshold: 5,
         circuit_breaker_timeout_seconds: 120,
     })
@@ -276,51 +272,6 @@ match manager.send_request_auto(&request).await {
 
 ---
 
-#### `send_request(&self, request: &JsonRpcRequest) -> Result<JsonRpcResponse, UpstreamError>`
-
-**Location**: Lines 144-183 (manager.rs)
-
-**Note**: This is the legacy round-robin request method. Consider using `send_request_auto()` instead for better performance with response-time-aware selection or hedging.
-
-Sends a JSON-RPC request using round-robin load balancing with automatic retry logic.
-
-**Parameters**:
-- `request`: JSON-RPC request to send
-
-**Returns**:
-- `Ok(JsonRpcResponse)`: Successful response from upstream
-- `Err(UpstreamError)`: All retry attempts failed or no healthy upstreams available
-
-**Error Handling**:
-- `UpstreamError::CircuitBreakerOpen`: Circuit breaker is open, stops retrying
-- `UpstreamError::NoHealthyUpstreams`: No healthy upstreams available, stops retrying
-- Other errors: Triggers retry with delay
-
-**Usage**:
-```rust
-// Legacy method - consider using send_request_auto() instead
-let request = JsonRpcRequest {
-    jsonrpc: "2.0".to_string(),
-    method: "eth_blockNumber".to_string(),
-    params: None,
-    id: serde_json::Value::Number(1.into()),
-};
-
-match manager.send_request(&request).await {
-    Ok(response) => println!("Block: {:?}", response.result),
-    Err(e) => eprintln!("Request failed: {}", e),
-}
-```
-
-**Implementation Notes**:
-- Uses simple round-robin load balancing via `try_send_request` (line 152 in manager.rs)
-- Reads config once at start to get retry settings (line 148 in manager.rs)
-- Attempts up to `max_retries + 1` times (line 151 in manager.rs)
-- Short-circuits on circuit breaker or no healthy upstream errors (lines 162-168 in manager.rs)
-- Applies `retry_delay_ms` between attempts (lines 173-176 in manager.rs)
-- Logs successful retries (line 155 in manager.rs)
-- Returns last error if all attempts fail (line 182 in manager.rs)
-
 ### Health and Statistics
 
 #### `get_all_upstreams(&self) -> Vec<Arc<UpstreamEndpoint>>`
@@ -463,8 +414,6 @@ Updates the manager's configuration at runtime.
 **Usage**:
 ```rust
 let new_config = UpstreamManagerConfig {
-    max_retries: 5,
-    retry_delay_ms: 2000,
     circuit_breaker_threshold: 10,
     circuit_breaker_timeout_seconds: 120,
 };
@@ -491,7 +440,7 @@ Retrieves the current configuration.
 **Usage**:
 ```rust
 let config = manager.get_config().await;
-println!("Max retries: {}", config.max_retries);
+println!("Threshold: {}", config.circuit_breaker_threshold);
 ```
 
 **Implementation Notes**:
@@ -709,33 +658,12 @@ All routing strategies are now implemented in the router (SmartRouter by default
 
 See [Upstream Router documentation](./upstream_router.md) for detailed flow diagrams and strategy descriptions.
 
-### Legacy Round-Robin Flow
-
-Used by `send_request()` - maintained for backward compatibility.
-
-1. **Request Initiation** (`send_request` - line 144 in manager.rs)
-   - Configuration is read once for retry settings (line 148 in manager.rs)
-   - Iterates up to `max_retries + 1` times (line 151 in manager.rs)
-
-2. **Upstream Selection** (`try_send_request` - lines 190-205 in manager.rs)
-   - Acquires next healthy upstream via round-robin (lines 194-195 in manager.rs)
-   - Returns `NoHealthyUpstreams` error if none available
-
-3. **Request Execution** (line 199 in manager.rs)
-   - Wraps request in 15-second timeout
-   - Delegates to `UpstreamEndpoint.send_request`
-
-4. **Retry Behavior** (lines 151-180 in manager.rs)
-   - Short-circuits on circuit breaker or no healthy upstream errors (lines 162-168 in manager.rs)
-   - Sleeps for `retry_delay_ms` before next attempt (lines 173-176 in manager.rs)
-   - Returns last error if all retries exhausted (line 182 in manager.rs)
-
 ### Timeout Strategy
 
 - **Lock Acquisition**: Configurable timeouts to prevent deadlocks (LoadBalancer)
 - **Health Checks**: 100ms normal, 50ms high load, 25ms fallback (LoadBalancer)
-- **Request Timeout**: 15 seconds hardcoded (lines 197, 271 in manager.rs)
-- **Retry Delay**: Configurable via `retry_delay_ms` (default 1000ms)
+- **Request Timeout**: Set per upstream and method, see [Upstream Endpoint](./upstream_endpoint_health.md#single-request)
+- **Failover**: No further upstream is tried after 45 seconds, see [Failover](./upstream_router.md#failover)
 - **Hedge Delay**: Calculated dynamically based on latency percentiles (P95/P99)
 
 ## Configuration
@@ -746,24 +674,12 @@ Default configuration (lines 36-44 in manager.rs):
 
 ```rust
 UpstreamManagerConfig {
-    max_retries: 1,                          // 2 total attempts
-    retry_delay_ms: 1000,                    // 1 second between retries
     circuit_breaker_threshold: 2,            // Open after 2 failures
     circuit_breaker_timeout_seconds: 60,     // Try recovery after 60 seconds
 }
 ```
 
 ### Configuration Guidelines
-
-**max_retries**:
-- Default: 1 (total 2 attempts)
-- Increase for flaky networks
-- Each retry adds latency, balance reliability vs. response time
-
-**retry_delay_ms**:
-- Default: 1000ms
-- Prevents thundering herd on upstream recovery
-- Consider upstream rate limits when setting
 
 **circuit_breaker_threshold**:
 - Default: 2 failures
@@ -890,7 +806,7 @@ All errors are represented by the `UpstreamError` enum (`crates/prism-core/src/u
 1. **Timeout**: Request exceeded timeout duration
 2. **ConnectionFailed(String)**: Network connection failed
 3. **HttpError(u16, String)**: HTTP status error with code and message
-4. **RpcError(i32, String)**: JSON-RPC error with code and message
+4. **RpcError(i32, String, Option<Value>)**: JSON-RPC error with code and message
 5. **Network(reqwest::Error)**: Underlying network error
 6. **InvalidResponse(String)**: Response parsing failed
 7. **NoHealthyUpstreams**: No healthy upstreams available
@@ -905,32 +821,11 @@ Errors flow through these layers:
 1. **HttpClient** → Network/HTTP errors
 2. **UpstreamEndpoint** → Adds circuit breaker and timeout logic
 3. **LoadBalancer** → Handles upstream selection failures
-4. **UpstreamManager** → Adds retry logic and error aggregation
+4. **SmartRouter** → Sends the request to the next upstream if one fails
 
 ### Retry Decision Logic
 
-```rust
-// From send_request (lines 105-111)
-if matches!(e,
-    UpstreamError::CircuitBreakerOpen |
-    UpstreamError::NoHealthyUpstreams
-) {
-    last_error = Some(e);
-    break;  // Don't retry these errors
-}
-```
-
-**Non-retryable Errors**:
-- `CircuitBreakerOpen`: System intentionally blocking requests
-- `NoHealthyUpstreams`: No upstreams available to try
-
-**Retryable Errors**:
-- `Timeout`: Might succeed with different upstream
-- `ConnectionFailed`: Transient network issues
-- `HttpError`: Upstream might be temporarily down
-- `RpcError`: Upstream might be overloaded
-- `Network`: Network conditions might improve
-- `InvalidResponse`: Might be specific to one upstream
+The router decides with `UpstreamError::should_try_next_upstream()` if another upstream gets the request. See [Failover](./upstream_router.md#failover) for the errors.
 
 ### Error Context
 
@@ -938,7 +833,7 @@ Errors include contextual information:
 
 ```rust
 // RPC error includes code and message
-UpstreamError::RpcError(-32000, "execution reverted")
+UpstreamError::RpcError(-32000, "execution reverted", None)
 
 // HTTP error includes status code
 UpstreamError::HttpError(503, "Service Unavailable")
@@ -965,10 +860,7 @@ match manager.send_request_auto(&request).await {
 
 3. **Monitor error patterns** via circuit breaker status and latency statistics
 
-4. **Configure retries** based on error frequency and upstream reliability
-
-5. **Use explicit methods** only when you need to bypass automatic strategy selection:
-   - `send_request()` - Legacy round-robin (avoid in new code, use `send_request_auto()` instead)
+4. **Configure several upstreams**, so that a failed request can be sent to another one
 
 ## Usage Examples
 
@@ -1059,7 +951,7 @@ let result = manager.send_request_auto(&request).await;
 // Uses response-time-aware selection or hedging based on config
 ```
 
-### Custom Retry Configuration
+### Custom Circuit Breaker Configuration
 
 ```rust
 use prism_core::{
@@ -1070,10 +962,8 @@ use std::sync::Arc;
 
 let chain_state = Arc::new(ChainState::new());
 
-// Create manager with custom retry settings using builder
+// Create manager with custom circuit breaker settings using builder
 let config = UpstreamManagerConfig {
-    max_retries: 3,              // Total of 4 attempts
-    retry_delay_ms: 500,         // 500ms between attempts
     circuit_breaker_threshold: 5,
     circuit_breaker_timeout_seconds: 120,
 };
@@ -1170,10 +1060,8 @@ let manager = Arc::new(
 
 // ... application runs ...
 
-// Upstreams become more reliable, reduce retries
+// Tolerate more failures
 let new_config = UpstreamManagerConfig {
-    max_retries: 1,
-    retry_delay_ms: 500,
     circuit_breaker_threshold: 10,  // More tolerant
     circuit_breaker_timeout_seconds: 30,
 };
@@ -1277,7 +1165,7 @@ let _ = health_handle.await;
 **File**: `crates/prism-core/src/upstream/load_balancer.rs`
 
 - Manages pool of UpstreamEndpoint instances
-- Implements selection strategies (round-robin, response-time, weighted)
+- Implements selection strategies (round-robin, response time with weights)
 - Provides timeout-protected lock acquisition
 - Maintains circuit breaker status for all upstreams
 
@@ -1349,8 +1237,7 @@ let _ = health_handle.await;
 
 - **Health check latency**: 100ms normal, 50ms high load
 - **Lock acquisition**: 500ms max wait, usually <1ms
-- **Retry delay**: Configurable, default 1000ms between attempts
-- **Timeout overhead**: 15 seconds max per request attempt
+- **Failover**: A request to a failing upstream takes as long as the failure plus the time of the next upstream
 
 ### Throughput Optimization
 
@@ -1443,10 +1330,6 @@ For high-concurrency testing, see:
    - Handles unhealthy upstream retry with exponential backoff
    - Used by all handlers in the codebase
 
-2. **`send_request()`** (lines 144-183) - Legacy round-robin method
-   - Maintained for backward compatibility
-   - Consider migrating to `send_request_auto()` for better performance
-
 ### Recent Changes
 
 - Refactored routing logic into router trait (`RequestRouter`)
@@ -1454,4 +1337,3 @@ For high-concurrency testing, see:
 - `send_request_auto()` now delegates to router instead of direct hedging/response-time logic
 - Routing strategies: consensus (priority 1), scoring (priority 2), hedging (priority 3), simple (priority 4)
 - Added unhealthy upstream retry with exponential backoff
-- Maintained backward compatibility with legacy `send_request()` method

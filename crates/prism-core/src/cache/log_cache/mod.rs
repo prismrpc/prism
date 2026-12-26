@@ -2,20 +2,25 @@
 
 mod bitmap_indexes;
 pub mod config;
+mod consistency;
 mod coverage;
 mod invalidation;
 mod query_engine;
 
 pub use config::{LogCacheConfig, LogCacheConfigError, MAX_CHUNK_SIZE};
+pub use consistency::CacheSnapshot;
 
 use crate::cache::types::{CacheStats, LogFilter, LogId, LogRecord};
 
 use ahash::RandomState;
+use consistency::{Invalidations, LookupCounters};
 use coverage::CoverageKey;
 use dashmap::{DashMap, DashSet};
 use moka::future::Cache;
+use parking_lot::Mutex;
 use roaring::RoaringBitmap;
 use std::{
+    collections::HashSet,
     sync::{atomic::AtomicBool, Arc},
     time::Instant,
 };
@@ -66,9 +71,9 @@ pub struct LogCache {
     /// Chunk ID -> packed log IDs bitmap. Arc-wrapped for O(1) cloning.
     pub(crate) chunk_index: DashMap<u64, Arc<RoaringBitmap>, RandomState>,
 
-    /// Reverse index: `block_number` -> `Vec<LogId>` for efficient invalidation.
+    /// Reverse index: `block_number` -> log IDs, for efficient invalidation.
     /// This enables O(1) lookup of logs to invalidate during reorgs instead of O(n) scan.
-    pub(crate) block_index: DashMap<u64, Vec<LogId>, RandomState>,
+    pub(crate) block_index: DashMap<u64, HashSet<LogId, RandomState>, RandomState>,
 
     /// Explicit coverage tracking: which blocks have been successfully fetched without a filter.
     ///
@@ -93,7 +98,14 @@ pub struct LogCache {
     pub(crate) filtered_coverage:
         moka::sync::Cache<(CoverageKey, u64), Arc<RoaringBitmap>, RandomState>,
 
-    pub(crate) exact_results: Cache<LogFilter, Vec<LogId>>,
+    /// Complete results per filter. An entry is only valid if nothing was invalidated since its
+    /// snapshot.
+    pub(crate) exact_results: Cache<LogFilter, (CacheSnapshot, Vec<LogId>)>,
+
+    /// Keeps outdated data from being stored after an invalidation.
+    pub(crate) invalidations: Mutex<Invalidations>,
+
+    pub(crate) lookups: LookupCounters,
 
     pub(crate) stats: Arc<RwLock<CacheStats>>,
 
@@ -167,6 +179,8 @@ impl LogCache {
                 .max_capacity(config.max_exact_results as u64)
                 .build_with_hasher(RandomState::new()),
             exact_results: Cache::builder().max_capacity(config.max_exact_results as u64).build(),
+            invalidations: Mutex::default(),
+            lookups: LookupCounters::default(),
             stats: Arc::new(RwLock::new(CacheStats::default())),
             last_stats_update: Arc::new(RwLock::new(Instant::now())),
             stats_dirty: AtomicBool::new(false),
@@ -225,6 +239,20 @@ mod tests {
             cache.insert_log(log_id, log_record).await;
             cache.mark_range_covered(block_num, block_num);
         }
+    }
+
+    #[tokio::test]
+    async fn test_repeated_inserts_do_not_grow_the_cache() {
+        let cache = LogCache::new(&LogCacheConfig::default()).unwrap();
+        let log_id = LogId::new(1000, 0);
+        let log = create_test_log_record([1u8; 20], None);
+        for _ in 0..100 {
+            cache.insert_logs_bulk_no_stats(vec![(log_id, log.clone())]).await;
+        }
+        assert_eq!(cache.block_index.get(&1000).unwrap().len(), 1);
+
+        cache.invalidate_block(1000);
+        assert!(cache.log_store.is_empty() && cache.block_index.is_empty());
     }
 
     #[tokio::test]
@@ -1826,6 +1854,44 @@ mod tests {
         cache.clear_cache().await;
         assert!(!cache.is_address_overflowed(&address));
         assert!(!cache.is_topic_overflowed(0, &topic));
+    }
+
+    #[tokio::test]
+    async fn test_overflow_is_logged_once_per_index_and_chunk() {
+        #[derive(Clone, Default)]
+        struct Output(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Output {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("not poisoned").write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Output::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let config =
+            LogCacheConfig { safety_depth: 0, max_bitmap_entries: 2, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        for first_block in [100, 1100] {
+            let blocks: Vec<u64> = (first_block..first_block + 10).collect();
+            insert_logs_for_blocks(&cache, &blocks, [1u8; 20], Some([7u8; 32])).await;
+        }
+
+        let output =
+            String::from_utf8(output.0.lock().expect("not poisoned").clone()).expect("valid UTF-8");
+        let address = format!("address=0x{} ", "01".repeat(20));
+        let topic = format!("topic=0x{} ", "07".repeat(32));
+        for expected in ["address index is full", "topic index is full", &address, &topic] {
+            assert_eq!(output.matches(expected).count(), 2, "{expected}:\n{output}");
+        }
     }
 
     #[tokio::test]

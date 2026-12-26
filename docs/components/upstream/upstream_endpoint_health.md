@@ -28,7 +28,7 @@ Defines the configuration for an RPC provider endpoint.
 | `ws_url` | `Option<String>` | WebSocket URL for subscriptions (optional) |
 | `name` | `String` | Unique identifier for the upstream provider |
 | `chain_id` | `u64` | Ethereum chain ID (e.g., 1 for mainnet, 11155111 for sepolia) |
-| `weight` | `u32` | Load balancing weight (higher = more requests) |
+| `weight` | `u32` | Load balancing weight at the start, see `UpstreamEndpoint::weight()` |
 | `timeout_seconds` | `u64` | Default timeout for requests in seconds |
 | `supports_websocket` | `bool` | Whether this endpoint supports WebSocket subscriptions |
 | `circuit_breaker_threshold` | `u32` | Number of failures before circuit breaker opens |
@@ -104,8 +104,19 @@ Sends a single JSON-RPC request to the upstream provider with circuit breaker pr
 
 **Circuit Breaker Behavior:**
 - Returns `UpstreamError::CircuitBreakerOpen` immediately if circuit is open
-- Records failure on error (HTTP error, invalid response, or RPC error)
+- Records a failure if the error is the upstream's fault, see [Failover](./upstream_router.md#failover)
 - Records success on valid response
+
+**Timeouts:**
+
+| Methods | Timeout |
+|---------|---------|
+| `eth_blockNumber`, `eth_chainId`, `eth_gasPrice` | 5 seconds |
+| `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt` | 10 seconds |
+| `eth_getLogs` | 30 seconds |
+| All others | `timeout_seconds` of the upstream |
+
+The timeout includes the retries after connection errors and HTTP 5xx answers.
 
 **Location:** Line 47-110 in `endpoint.rs`
 
@@ -214,6 +225,9 @@ Performs an active health check by sending an `eth_blockNumber` request.
 - Increments `error_count`
 - Sets `is_healthy = false` if `error_count >= 2` OR circuit breaker is open
 - Logs warning with error details
+- Keeps the previous health if the upstream reports a rate limit, or if Prism's own limit for concurrent requests is reached
+
+Simultaneous calls share one check. If the caller that runs the check is cancelled, the next one starts a new check.
 
 **Location:** Line 177-221 in `endpoint.rs`
 
@@ -280,6 +294,10 @@ Establishes WebSocket connection and subscribes to `newHeads` events.
 **Use Case:** Real-time cache invalidation when new blocks arrive
 
 **Location:** Line 227-233 in `endpoint.rs`
+
+#### `fn is_websocket_connected(&self) -> bool`
+
+Returns whether there is a connection with a confirmed subscription.
 
 #### `async fn should_attempt_websocket_subscription(&self) -> bool`
 
@@ -598,7 +616,8 @@ let reorg_manager = Arc::new(ReorgManager::new(
     cache_manager.clone()
 ));
 
-// Subscribe to new block headers
+// Subscribe to new block headers until the connection ends. `start_head_subscriptions` does
+// this for all endpoints and reconnects.
 if endpoint.config().supports_websocket {
     if endpoint.should_attempt_websocket_subscription().await {
         match endpoint.subscribe_to_new_heads(
@@ -606,7 +625,7 @@ if endpoint.config().supports_websocket {
             reorg_manager.clone()
         ).await {
             Ok(_) => {
-                println!("WebSocket subscription established");
+                println!("WebSocket connection ended");
                 endpoint.record_websocket_success().await;
             }
             Err(e) => {
@@ -698,7 +717,7 @@ Records health check results, response times, and circuit breaker state changes 
 Receives invalidation signals from WebSocket subscriptions when new blocks arrive, ensuring cache consistency.
 
 ### ReorgManager
-Detects chain reorganizations from WebSocket block updates and coordinates cache cleanup.
+Detects chain reorganizations and coordinates cache cleanup. Gets new heads from WebSocket subscriptions and from the health check, which asks the provider with the highest block for its latest block.
 
 ## Performance Considerations
 

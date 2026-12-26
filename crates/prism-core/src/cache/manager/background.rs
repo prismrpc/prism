@@ -3,7 +3,7 @@
 //! This module contains the core logic for background tasks that maintain the cache:
 //! - `FetchGuard` cleanup worker (processes drop requests via channel)
 //! - Stale inflight fetch cleanup (removes abandoned fetch entries)
-//! - Periodic cache cleanup (prunes old blocks based on finality)
+//! - Periodic cache cleanup (prunes the logs of old blocks)
 //!
 //! # Architecture
 //!
@@ -50,8 +50,8 @@ use tracing::{debug, info, trace, warn};
 /// * `shutdown_rx` - Broadcast receiver for shutdown signal
 pub(crate) async fn run_cleanup_worker(
     mut cleanup_rx: mpsc::UnboundedReceiver<CleanupRequest>,
-    inflight: DashMap<u64, InflightFetch>,
-    blocks_being_fetched: DashSet<u64>,
+    inflight: Arc<DashMap<u64, InflightFetch>>,
+    blocks_being_fetched: Arc<DashSet<u64>>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
     // Batch buffer to reduce lock acquisition frequency
@@ -103,7 +103,8 @@ pub(crate) async fn run_cleanup_worker(
 
 /// Processes a batch of cleanup requests efficiently.
 ///
-/// Batching reduces lock contention by acquiring `DashMap` shard locks fewer times.
+/// Batching reduces lock contention by acquiring `DashMap` shard locks fewer times. Entries that
+/// other tasks still use are kept, these tasks send their own request.
 #[inline]
 pub(crate) fn process_cleanup_batch(
     inflight: &DashMap<u64, InflightFetch>,
@@ -111,7 +112,7 @@ pub(crate) fn process_cleanup_batch(
     batch: &mut Vec<CleanupRequest>,
 ) {
     for req in batch.drain(..) {
-        inflight.remove(&req.block);
+        inflight.remove_if(&req.block, |_, fetch| !fetch.is_in_use());
         if req.release_fetch_lock {
             blocks_being_fetched.remove(&req.block);
         }
@@ -129,8 +130,8 @@ pub(crate) fn process_cleanup_batch(
 /// * `blocks_being_fetched` - Set of blocks currently being fetched
 /// * `shutdown_rx` - Broadcast receiver for shutdown signal
 pub async fn run_inflight_cleanup(
-    inflight: DashMap<u64, InflightFetch>,
-    blocks_being_fetched: DashSet<u64>,
+    inflight: Arc<DashMap<u64, InflightFetch>>,
+    blocks_being_fetched: Arc<DashSet<u64>>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
     let mut interval = tokio::time::interval(Duration::from_secs(60)); // 60s intervals
@@ -144,7 +145,7 @@ pub async fn run_inflight_cleanup(
                 let mut to_remove = Vec::new();
 
                 // Cleanup inflight fetches
-                for entry in &inflight {
+                for entry in inflight.iter() {
                     let elapsed = now.duration_since(entry.value().started_at);
                     if elapsed > stale_threshold {
                         to_remove.push(*entry.key());
@@ -185,7 +186,7 @@ pub async fn run_inflight_cleanup(
 
 /// Runs the periodic cache cleanup loop.
 ///
-/// Periodically prunes old cache entries based on finality and retention policy.
+/// Periodically prunes old cache entries based on the retention policy.
 ///
 /// # Arguments
 /// * `cache_manager` - Arc reference to the cache manager
@@ -221,12 +222,11 @@ pub async fn run_background_cleanup(
     }
 }
 
-/// Performs finality-aware cache cleanup.
+/// Performs the periodic cache cleanup.
 ///
-/// Prunes old cache entries while respecting finality boundaries:
-/// - Finalized blocks are retained indefinitely
-/// - Safe blocks (between finalized and safe head) use longer TTL
-/// - Unsafe blocks (above safe head) use standard retention window
+/// Prunes old chunks of the log cache according to `retain_blocks`.
+///
+/// The block and transaction caches need no pruning here, they evict on insert once they are full.
 pub async fn perform_cleanup(cache_manager: &CacheManager) {
     let current_tip = cache_manager.get_current_tip();
     if current_tip == 0 {
@@ -235,48 +235,8 @@ pub async fn perform_cleanup(cache_manager: &CacheManager) {
     }
 
     let retain_blocks = cache_manager.config.retain_blocks;
-    let safe_head = current_tip.saturating_sub(12);
-    let finalized_block = cache_manager.get_finalized_block();
-
-    debug!(
-        current_tip = current_tip,
-        retain_blocks = retain_blocks,
-        safe_head = safe_head,
-        finalized_block = finalized_block,
-        "performing finality-aware cache cleanup"
-    );
-
-    // Finality-aware cleanup strategy:
-    // - Finalized blocks (block <= finalized_block): Retain indefinitely or very long TTL
-    // - Safe blocks (finalized_block < block <= safe_head): Long TTL (beyond retain_blocks)
-    // - Unsafe blocks (block > safe_head): Short TTL (within retain_blocks)
-    //
-    // The cleanup cutoff is calculated to preserve finalized data while still
-    // pruning old unsafe/safe data according to retain_blocks policy.
-
-    // Calculate effective cutoff: prune only unsafe blocks beyond retain_blocks
-    // This ensures finalized blocks are never pruned by age
-    let cleanup_cutoff = if finalized_block > 0 {
-        // Keep all finalized blocks, prune unsafe blocks beyond retain window
-        current_tip.saturating_sub(retain_blocks).max(finalized_block)
-    } else {
-        // No finalized data, use standard cutoff
-        current_tip.saturating_sub(retain_blocks)
-    };
-
     cache_manager.log_cache.prune_old_chunks(current_tip, retain_blocks).await;
-    cache_manager
-        .block_cache
-        .prune_by_safe_head_with_finality(safe_head, finalized_block, retain_blocks)
-        .await;
-    // Transaction cache now prunes automatically on insert, no explicit prune needed
-
-    info!(
-        finalized_block = finalized_block,
-        cleanup_cutoff = cleanup_cutoff,
-        blocks_protected = current_tip.saturating_sub(cleanup_cutoff),
-        "finality-aware cache cleanup complete"
-    );
+    info!(current_tip, retain_blocks, "cache cleanup complete");
 }
 
 #[cfg(test)]

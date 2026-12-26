@@ -20,7 +20,7 @@ The fastest way to get Prism running:
 
 ```bash
 # Pull the Docker image
-docker pull ghcr.io/prismrpc/prism:0.1.0-alpha.4
+docker pull ghcr.io/prismrpc/prism:0.1.0
 
 # Create a config file, then replace the example provider URLs in it with yours
 curl -o config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config/docker.toml
@@ -29,10 +29,9 @@ curl -o config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config
 docker run -d \
   --name prism \
   -p 3030:3030 \
-  -p 9090:9090 \
   -v $(pwd)/config.toml:/app/config/config.toml:ro \
   -v prism-db:/app/db \
-  ghcr.io/prismrpc/prism:0.1.0-alpha.4
+  ghcr.io/prismrpc/prism:0.1.0
 
 # Create an API key. It is shown only once
 docker exec prism prism-cli auth create --name my-app
@@ -59,7 +58,7 @@ curl -X POST http://localhost:3030/ \
 
 ```bash
 # Pull the image
-docker pull ghcr.io/prismrpc/prism:0.1.0-alpha.4
+docker pull ghcr.io/prismrpc/prism:0.1.0
 
 # Create directories
 mkdir -p config db
@@ -73,11 +72,9 @@ docker run -d \
   --name prism \
   --restart unless-stopped \
   -p 3030:3030 \
-  -p 9090:9090 \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
   -v $(pwd)/db:/app/db \
-  -e RUST_LOG=info \
-  ghcr.io/prismrpc/prism:0.1.0-alpha.4
+  ghcr.io/prismrpc/prism:0.1.0
 ```
 
 ### Using Docker Compose
@@ -130,10 +127,10 @@ Download from [GitHub Releases](https://github.com/prismrpc/prism/releases):
 
 ```bash
 # Linux x86_64
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0-alpha.4/prism-linux-x86_64.tar.gz
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0/prism-linux-x86_64.tar.gz
 
 # Verify checksum
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0-alpha.4/prism-linux-x86_64.tar.gz.sha256
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0/prism-linux-x86_64.tar.gz.sha256
 sha256sum -c prism-linux-x86_64.tar.gz.sha256
 
 # Extract
@@ -183,7 +180,6 @@ User=prism
 Group=prism
 WorkingDirectory=/opt/prism
 Environment="PRISM_CONFIG=/opt/prism/config/config.toml"
-Environment="RUST_LOG=info,prism_core=info,server=info"
 ExecStart=/opt/prism/prism-server
 Restart=on-failure
 RestartSec=5s
@@ -226,7 +222,7 @@ sudo systemctl status prism
 | Variable | Description | Default |
 |----------|-------------|---------|
 | `PRISM_CONFIG` | Path to configuration file | `config/config.toml` |
-| `RUST_LOG` | Logging level | `info` |
+| `RUST_LOG` | Log filter, replaces `logging.level` | not set |
 | `RUST_BACKTRACE` | Enable backtraces | `0` |
 
 ### Key Configuration Options
@@ -242,7 +238,7 @@ name = "primary"
 chain_id = 1
 https_url = "https://eth-mainnet.your-provider.com/KEY"
 wss_url = "wss://eth-mainnet.your-provider.com/KEY"
-weight = 2  # Higher weight = more traffic
+weight = 2  # Preferred until it takes 2x as long as a provider with weight 1
 timeout_seconds = 30
 circuit_breaker_threshold = 3  # Failures before circuit opens
 
@@ -258,7 +254,6 @@ database_url = "sqlite:///app/db/auth.db"
 
 [metrics]
 enabled = true
-prometheus_port = 9090
 
 [logging]
 level = "info"
@@ -274,7 +269,7 @@ cargo run --bin cli -- config validate
 # Or with Docker
 docker run --rm --entrypoint prism-cli \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
-  ghcr.io/prismrpc/prism:0.1.0-alpha.4 \
+  ghcr.io/prismrpc/prism:0.1.0 \
   config validate
 ```
 
@@ -295,17 +290,26 @@ Key metrics to monitor:
 
 ```
 # Request metrics
-prism_requests_total{method,status}
-prism_request_duration_seconds{method,quantile}
+rpc_requests_total{method,upstream}
+rpc_requests_error_total{method,upstream}
+rpc_request_duration_seconds_bucket{method,upstream,le}
 
 # Cache metrics
-prism_cache_hits_total{cache_type}
-prism_cache_misses_total{cache_type}
+rpc_cache_hits_total{method}
+rpc_cache_misses_total{method}
 
 # Upstream metrics
-prism_upstream_requests_total{upstream,status}
-prism_upstream_response_time_seconds{upstream}
-prism_upstream_health{upstream}  # 1 = healthy, 0 = unhealthy
+rpc_upstream_health{upstream}         # 1 = healthy, 0 = unhealthy
+rpc_healthy_upstreams
+rpc_circuit_breaker_state{upstream}   # 0 = closed, 0.5 = half-open, 1 = open
+```
+
+Methods that Prism does not support are counted as `method="unsupported"`.
+
+For percentiles, add up the buckets first:
+
+```
+histogram_quantile(0.95, sum by (le) (rate(rpc_request_duration_seconds_bucket[5m])))
 ```
 
 ### Grafana Dashboard
@@ -362,6 +366,8 @@ prism-cli auth create \
   --daily-limit 100000
 ```
 
+Prism enforces these limits for every key. Requests over a limit get HTTP 429. If you run several Prism instances, each of them counts on its own.
+
 ### 3. Use a Reverse Proxy
 
 Deploy behind nginx or Caddy for:
@@ -388,7 +394,7 @@ server {
         proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_read_timeout 60s;
+        proxy_read_timeout 100s;  # longer than request_timeout_seconds
     }
 }
 ```
@@ -451,7 +457,7 @@ docker logs prism
 # Systemd
 journalctl -u prism -f
 
-# Enable debug logging
+# Enable debug logging (or set logging.level = "debug" in the configuration)
 RUST_LOG=debug ./prism-server
 ```
 

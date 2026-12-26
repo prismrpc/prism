@@ -20,7 +20,7 @@
 //!   │     - Topic counts      │
 //!   └─────────────────────────┘
 //!        │ ValidationError?
-//!        ├─> JSON-RPC -32600 (Invalid Request)
+//!        ├─> JSON-RPC -32600, -32601 or -32602
 //!        │
 //!        ▼
 //!   ┌─────────────────────────┐
@@ -28,19 +28,18 @@
 //!   │     - X-API-Key header  │  - Blind index lookup
 //!   │     - Argon2id verify   │  - Status checks
 //!   │     - Load permissions  │  - Method permissions
-//!   │     - Quota checks      │  - Quota validation
 //!   └─────────────────────────┘
 //!        │ AuthError?
 //!        ├─> JSON-RPC -32001 (Unauthorized)
 //!        │
 //!        ▼
 //!   ┌─────────────────────────┐
-//!   │  3. RATE LIMITING       │  RateLimiter::check_rate_limit()
-//!   │     - Token bucket      │  - Per-key bucket
-//!   │     - Token refill      │  - Configurable rates
-//!   │     - Cost calculation  │  - Method-based cost
+//!   │  3. LIMITS OF THE KEY   │  ApiKeyAuth::authorize()        
+//!   │     - Allowed methods   │  - Per-key bucket
+//!   │     - Rate limit        │  - Configurable rates
+//!   │     - Daily quotas      │  - Counted in memory
 //!   └─────────────────────────┘
-//!        │ RateLimitError?
+//!        │ AuthError?
 //!        ├─> JSON-RPC -32005 (Rate Limit Exceeded)
 //!        │
 //!        ▼
@@ -105,7 +104,7 @@
 //! 1. Extract key from header
 //! 2. Check in-memory cache (60-second TTL)
 //! 3. If not cached: blind index lookup + Argon2id verification
-//! 4. Validate key status (active, not expired, within quota)
+//! 4. Validate key status (active, not expired)
 //! 5. Load method permissions from database
 //! 6. Return `AuthenticatedKey` with permissions
 //!
@@ -115,7 +114,7 @@
 //!
 //! - **Cache hit**: No database query, instant authentication
 //! - **Cache miss**: Full authentication flow + database queries
-//! - **Invalidation**: TTL-based expiration (no manual invalidation)
+//! - **Invalidation**: after 60 seconds, or at once when the admin API changes the key
 //!
 //! This reduces database load from ~1000 QPS to ~17 QPS for steady traffic.
 //!
@@ -130,11 +129,7 @@
 //!
 //! ## Request Cost
 //!
-//! Each request consumes tokens based on its computational cost:
-//!
-//! - `eth_blockNumber`: 1 token (cheap, cached)
-//! - `eth_getLogs`: 5 tokens (expensive, query-heavy)
-//! - `eth_getBlockByNumber`: 2 tokens (medium, single block)
+//! Each request takes one token, also inside a batch.
 //!
 //! ## Refill Logic
 //!
@@ -154,12 +149,14 @@
 //!
 //! | Error Type              | JSON-RPC Code | Description                          |
 //! |-------------------------|---------------|--------------------------------------|
-//! | `ValidationError`       | -32600        | Invalid request format or parameters |
+//! | `ValidationError::InvalidVersion` | -32600 | Not a JSON-RPC 2.0 request       |
+//! | `ValidationError::MethodNotAllowed` | -32601 | Method not supported           |
+//! | Other `ValidationError`s | -32602       | Invalid parameters                   |
 //! | `AuthError::InvalidApiKey` | -32001     | API key not found or invalid         |
 //! | `AuthError::ExpiredApiKey` | -32001     | API key has expired                  |
-//! | `AuthError::MethodNotAllowed` | -32601  | Method not permitted for this key    |
+//! | `AuthError::MethodNotAllowed` | -32001  | Method not permitted for this key    |
 //! | `AuthError::QuotaExceeded` | -32005     | Daily quota limit reached            |
-//! | `RateLimitError`        | -32005        | Token bucket exhausted               |
+//! | `AuthError::RateLimitExceeded` | -32005 | Token bucket exhausted               |
 //!
 //! The `server` crate's middleware converts these to JSON-RPC error responses.
 //!
@@ -169,20 +166,12 @@
 //!
 //! ```rust,ignore
 //! // In crates/server/src/middleware/auth.rs
-//! pub async fn auth_middleware(
-//!     State(auth): State<Arc<ApiKeyAuth>>,  // From prism_core::middleware::auth
-//!     TypedHeader(api_key): TypedHeader<XApiKey>,
-//!     request: Request,
-//!     next: Next,
-//! ) -> Result<Response, JsonRpcError> {
-//!     // Call business logic
-//!     let authenticated = auth.authenticate(&api_key.0).await?;
+//! let key = auth.authenticate(api_key).await?;
+//! request.extensions_mut().insert(KeySession::new(auth, key));
+//! next.run(request).await
 //!
-//!     // Store in request extensions
-//!     request.extensions_mut().insert(authenticated);
-//!
-//!     Ok(next.run(request).await)
-//! }
+//! // In crates/server/src/router.rs, for each request of a batch
+//! session.authorize(&request.method)?;
 //! ```
 //!
 //! This separation enables:
@@ -195,7 +184,6 @@
 //! ```rust,no_run
 //! use prism_core::middleware::{
 //!     auth::ApiKeyAuth,
-//!     rate_limiting::RateLimiter,
 //!     ValidationError,
 //! };
 //! use prism_core::types::JsonRpcRequest;
@@ -206,7 +194,6 @@
 //! // Initialize middleware components
 //! let repo = Arc::new(SqliteRepository::new("sqlite:auth.db").await?);
 //! let auth = Arc::new(ApiKeyAuth::new(repo));
-//! let rate_limiter = Arc::new(RateLimiter::new());
 //!
 //! // Parse request
 //! let request = JsonRpcRequest::new(
@@ -222,8 +209,8 @@
 //! let api_key = "rpc_abc123...";
 //! let authenticated = auth.authenticate(api_key).await?;
 //!
-//! // Step 3: Rate Limiting
-//! rate_limiter.check_rate_limit(&authenticated, &request.method).await?;
+//! // Step 3: Methods, rate limit and quotas of the key
+//! auth.authorize(&authenticated, &request.method)?;
 //!
 //! // Step 4: Process request (not shown)
 //! // ...
@@ -245,6 +232,6 @@ pub mod auth;
 pub mod rate_limiting;
 pub mod validation;
 
-pub use auth::ApiKeyAuth;
+pub use auth::{ApiKeyAuth, KeySession};
 pub use rate_limiting::RateLimiter;
 pub use validation::ValidationError;

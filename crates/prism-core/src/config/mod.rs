@@ -42,6 +42,7 @@ use crate::{
     cache::CacheManagerConfig,
     types::UpstreamConfig,
     upstream::{ConsensusConfig, HedgeConfig, ScoringConfig},
+    utils::MASKED,
 };
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
@@ -100,8 +101,8 @@ pub struct UpstreamProvider {
     #[serde(default)]
     pub wss_url: Option<String>,
 
-    /// Load balancing weight for this provider. Higher weights receive more traffic. Defaults to
-    /// `1`.
+    /// Load balancing weight for this provider. The one with the lowest response time divided by
+    /// its weight gets the requests. Defaults to `1`.
     #[serde(default = "default_weight")]
     pub weight: u32,
 
@@ -167,24 +168,29 @@ pub struct AuthConfig {
     pub database_url: String,
 }
 
-/// Prometheus metrics collection and export configuration.
+/// Prometheus metrics export configuration.
 ///
-/// When enabled, metrics are exposed at `/metrics` on the configured port.
+/// When enabled, metrics are exposed at `/metrics` on the port of the RPC server.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MetricsConfig {
-    /// Whether metrics collection is enabled. Defaults to `true`.
+    /// Whether `/metrics` is available. Defaults to `true`.
     pub enabled: bool,
 
-    /// Port to expose Prometheus metrics endpoint. Defaults to `9090`.
+    /// Has no effect. Only read to warn about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub prometheus_port: Option<u16>,
 }
+
+/// Values that `logging.level` accepts.
+const LOG_LEVELS: [&str; 6] = ["trace", "debug", "info", "warn", "error", "off"];
 
 /// Application logging configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LoggingConfig {
-    /// Log level (e.g., "trace", "debug", "info", "warn", "error"). Defaults to `"info"`.
+    /// Log level of Prism: `"trace"`, `"debug"`, `"info"`, `"warn"`, `"error"` or `"off"`.
+    /// Defaults to `"info"`. The environment variable `RUST_LOG` has priority.
     pub level: String,
 
     /// Output format: `"json"` or `"pretty"`. Defaults to `"pretty"`.
@@ -220,21 +226,47 @@ pub struct AdminConfig {
     pub prometheus_url: Option<String>,
 
     /// Optional admin authentication token.
-    /// If `None`, the admin API does not require authentication (development mode).
-    /// If `Some(token)`, all admin API requests must include the `X-Admin-Token` header
-    /// with a matching token value.
+    /// If `Some(token)`, admin API requests must include the `X-Admin-Token` header with a
+    /// matching value, or an API key with admin scope if API keys are enabled.
+    /// If `None` and API keys are disabled too, the admin API does not require authentication
+    /// (development mode).
     #[serde(default)]
     pub admin_token: Option<String>,
 
     /// Maximum tokens per bucket for rate limiting (burst capacity).
-    /// If `None`, rate limiting is disabled. Defaults to `Some(100)`.
+    /// `0` disables rate limiting. Defaults to `100`.
     #[serde(default = "default_rate_limit_max_tokens")]
     pub rate_limit_max_tokens: Option<u32>,
 
     /// Tokens refilled per second for rate limiting (sustained rate).
-    /// Only used if `rate_limit_max_tokens` is set. Defaults to `Some(10)`.
+    /// Not used if rate limiting is disabled. Defaults to `10`.
     #[serde(default = "default_rate_limit_refill_rate")]
     pub rate_limit_refill_rate: Option<u32>,
+
+    /// File in which upstreams are stored that were added via the admin API. Defaults to
+    /// `db/dynamic_upstreams.json`. If it is empty, these upstreams are lost on restart.
+    #[serde(default = "default_dynamic_upstreams_file")]
+    pub dynamic_upstreams_file: String,
+
+    /// File in which alert rules are stored. Defaults to `db/alert_rules.json`. If it is empty,
+    /// the rules are lost on restart.
+    #[serde(default = "default_alert_rules_file")]
+    pub alert_rules_file: String,
+}
+
+/// Reads settings from variables with a single underscore after `PRISM`, such as
+/// `PRISM_ADMIN__ADMIN_TOKEN`. Other variables, such as `PRISM_CONFIG`, are not settings.
+fn single_underscore_variables(variables: impl Iterator<Item = (String, String)>) -> Environment {
+    let settings = variables
+        .filter(|(name, _)| {
+            name.strip_prefix("PRISM_")
+                .is_some_and(|key| !key.starts_with('_') && key.contains("__"))
+        })
+        .collect();
+    Environment::with_prefix("PRISM")
+        .prefix_separator("_")
+        .separator("__")
+        .source(Some(settings))
 }
 
 fn default_admin_bind_address() -> String {
@@ -254,6 +286,14 @@ fn default_rate_limit_max_tokens() -> Option<u32> {
     Some(100)
 }
 
+fn default_dynamic_upstreams_file() -> String {
+    "db/dynamic_upstreams.json".to_string()
+}
+
+fn default_alert_rules_file() -> String {
+    "db/alert_rules.json".to_string()
+}
+
 #[allow(clippy::unnecessary_wraps)]
 fn default_rate_limit_refill_rate() -> Option<u32> {
     Some(10)
@@ -261,16 +301,18 @@ fn default_rate_limit_refill_rate() -> Option<u32> {
 
 /// Caching system configuration.
 ///
-/// Includes basic TTL settings and advanced caching options via [`CacheManagerConfig`].
+/// Contains the main switch and advanced caching options via [`CacheManagerConfig`].
 /// Supports block caching, transaction caching, and partial-range fulfillment for `eth_getLogs`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CacheConfig {
-    /// Whether caching is enabled. Defaults to `true`.
+    /// Whether caching is enabled. Defaults to `true`. If not, every request is sent to a
+    /// provider.
     pub enabled: bool,
 
-    /// Default cache entry time-to-live in seconds. Must be greater than 0. Defaults to `300`.
-    pub cache_ttl_seconds: u64,
+    /// Has no effect. Only read to warn about it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_ttl_seconds: Option<u64>,
 
     /// Advanced cache manager settings for fine-grained control.
     #[serde(default)]
@@ -358,7 +400,7 @@ impl Default for ServerConfig {
             bind_address: "127.0.0.1".to_string(),
             bind_port: 3030,
             max_concurrent_requests: 100,
-            request_timeout_seconds: 30,
+            request_timeout_seconds: default_request_timeout_seconds(),
         }
     }
 }
@@ -411,7 +453,7 @@ impl Default for AuthConfig {
 
 impl Default for MetricsConfig {
     fn default() -> Self {
-        Self { enabled: true, prometheus_port: Some(9090) }
+        Self { enabled: true, prometheus_port: None }
     }
 }
 
@@ -432,6 +474,8 @@ impl Default for AdminConfig {
             admin_token: None,
             rate_limit_max_tokens: default_rate_limit_max_tokens(),
             rate_limit_refill_rate: default_rate_limit_refill_rate(),
+            dynamic_upstreams_file: default_dynamic_upstreams_file(),
+            alert_rules_file: default_alert_rules_file(),
         }
     }
 }
@@ -440,7 +484,7 @@ impl Default for CacheConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            cache_ttl_seconds: 300,
+            cache_ttl_seconds: None,
             manager_config: CacheManagerConfig::default(),
         }
     }
@@ -469,7 +513,8 @@ impl AppConfig {
     /// Loads configuration from a TOML file with environment variable overrides.
     ///
     /// Environment variables with the `PRISM__` prefix can override any configuration value.
-    /// Use `__` as a separator for nested fields (e.g., `PRISM__SERVER__BIND_PORT=8080`).
+    /// Use `__` as a separator for nested fields (e.g., `PRISM__SERVER__BIND_PORT=8080`). A single
+    /// underscore after `PRISM` works as well (e.g., `PRISM_SERVER__BIND_PORT=8080`).
     ///
     /// # Errors
     ///
@@ -480,16 +525,17 @@ impl AppConfig {
             .set_default("server.bind_address", "127.0.0.1")?
             .set_default("server.bind_port", 3030)?
             .set_default("server.max_concurrent_requests", 100)?
-            .set_default("server.request_timeout_seconds", 30)?
+            .set_default("server.request_timeout_seconds", default_request_timeout_seconds())?
             .set_default("health_check.interval_seconds", 60)?
             .set_default("cache.enabled", true)?
-            .set_default("cache.cache_ttl_seconds", 300)?
             .set_default("auth.enabled", false)?
             .set_default("metrics.enabled", true)?
-            .set_default("metrics.prometheus_port", 9090)?
             .set_default("logging.level", "info")?
             .set_default("logging.format", "pretty")?
             .add_source(File::with_name(&config_path.as_ref().to_string_lossy()).required(false))
+            .add_source(single_underscore_variables(std::env::vars_os().filter_map(
+                |(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)),
+            )))
             .add_source(Environment::with_prefix("PRISM").separator("__"))
             .build()?;
 
@@ -575,7 +621,7 @@ impl AppConfig {
     /// - At least one upstream provider is configured
     /// - All URLs are properly formatted
     /// - All numeric values are greater than zero where required
-    /// - Logging format is either `"json"` or `"pretty"`
+    /// - Logging level and format are known
     ///
     /// # Errors
     ///
@@ -591,22 +637,28 @@ impl AppConfig {
             }
             if !provider.https_url.starts_with("http") {
                 return Err(format!(
-                    "Invalid HTTPS URL for upstream {}: {}",
-                    provider.name, provider.https_url
+                    "Invalid HTTPS URL for upstream {}: must start with http:// or https://",
+                    provider.name
                 ));
             }
             if let Some(ref ws_url) = provider.wss_url {
                 if !ws_url.starts_with("ws") {
                     return Err(format!(
-                        "Invalid WebSocket URL for upstream {}: {}",
-                        provider.name, ws_url
+                        "Invalid WebSocket URL for upstream {}: must start with ws:// or wss://",
+                        provider.name
                     ));
                 }
             }
         }
 
-        if self.cache.cache_ttl_seconds == 0 {
-            return Err("Cache TTL must be greater than 0".to_string());
+        if self.cache.cache_ttl_seconds.is_some() {
+            warn!("cache.cache_ttl_seconds has no effect and can be removed");
+        }
+        if self.metrics.prometheus_port.is_some() {
+            warn!(
+                "metrics.prometheus_port has no effect and can be removed, because /metrics is \
+                 on the port of the RPC server"
+            );
         }
 
         if self.health_check.interval_seconds == 0 {
@@ -617,8 +669,38 @@ impl AppConfig {
             return Err("Max concurrent requests must be greater than 0".to_string());
         }
 
+        if self.server.request_timeout_seconds == 0 {
+            return Err("Request timeout must be greater than 0".to_string());
+        }
+        let slowest_provider = self.upstreams.providers.iter().map(|p| p.timeout_seconds).max();
+        if slowest_provider.is_some_and(|timeout| self.server.request_timeout_seconds <= timeout) {
+            warn!(
+                request_timeout_seconds = self.server.request_timeout_seconds,
+                "server.request_timeout_seconds is not longer than timeout_seconds of a provider, \
+                 so a request that times out there cannot be sent to another provider"
+            );
+        }
+
+        self.hedging.validate()?;
+        self.scoring.validate()?;
+        self.consensus.validate()?;
+        if self.hedging.enabled && self.scoring.enabled {
+            warn!("hedging is not used, because scoring is enabled and has priority");
+        }
+        if self.consensus.enabled && self.upstreams.providers.len() < self.consensus.min_count {
+            warn!(
+                providers = self.upstreams.providers.len(),
+                min_count = self.consensus.min_count,
+                "there are fewer providers than consensus.min_count, so there is never a consensus"
+            );
+        }
+
         if self.server.bind_port == 0 {
             return Err("Bind port must be greater than 0".to_string());
+        }
+
+        if !LOG_LEVELS.iter().any(|level| self.logging.level.eq_ignore_ascii_case(level)) {
+            return Err(format!("Logging level must be one of {}", LOG_LEVELS.join(", ")));
         }
 
         if !["json", "pretty"].contains(&self.logging.format.as_str()) {
@@ -628,6 +710,7 @@ impl AppConfig {
         // Security warning: Admin API enabled without authentication
         if self.admin.enabled &&
             self.admin.admin_token.is_none() &&
+            !self.auth.enabled &&
             self.environment != "development" &&
             self.environment != "test"
         {
@@ -641,6 +724,12 @@ impl AppConfig {
         if let Some(ref token) = self.admin.admin_token {
             if token.trim().is_empty() {
                 return Err("Admin token cannot be empty".to_string());
+            }
+            if token == MASKED {
+                return Err(
+                    "Admin token is masked, as in a configuration export. Set the real token"
+                        .to_string(),
+                );
             }
             if token.len() < 16 {
                 warn!(
@@ -659,12 +748,6 @@ impl AppConfig {
     #[must_use]
     pub fn upstreams(&self) -> Vec<UpstreamConfig> {
         self.to_legacy_upstreams()
-    }
-
-    /// Returns the cache TTL in seconds.
-    #[must_use]
-    pub fn cache_ttl_seconds(&self) -> u64 {
-        self.cache.cache_ttl_seconds
     }
 
     /// Returns the health check interval in seconds.
@@ -697,7 +780,7 @@ impl AppConfig {
         self.server.bind_port
     }
 
-    /// Returns whether advanced caching is enabled.
+    /// Returns whether caching is enabled.
     #[must_use]
     pub fn advanced_cache_enabled(&self) -> bool {
         self.cache.enabled
@@ -730,6 +813,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_single_underscore_variables() {
+        let variables = [
+            ("PRISM_ADMIN__ADMIN_TOKEN", "secret"),
+            ("PRISM_SERVER__BIND_PORT", "8080"),
+            // Not settings, or read by the other source
+            ("PRISM_CONFIG", "config/other.toml"),
+            ("PRISM_URL", "http://localhost"),
+            ("PRISM__SERVER__BIND_ADDRESS", "0.0.0.0"),
+            ("OTHER_SERVER__BIND_PORT", "1"),
+        ];
+        let config = Config::builder()
+            .add_source(single_underscore_variables(
+                variables.into_iter().map(|(name, value)| (name.to_string(), value.to_string())),
+            ))
+            .build()
+            .unwrap();
+
+        assert_eq!(config.get_string("admin.admin_token").unwrap(), "secret");
+        assert_eq!(config.get_int("server.bind_port").unwrap(), 8080);
+        assert!(config.get_string("config").is_err());
+        assert!(config.get_string("url").is_err());
+        assert!(config.get_string("server.bind_address").is_err());
+    }
+
+    #[test]
+    fn test_empty_admin_token_is_invalid() {
+        let mut config = AppConfig::default();
+        config.upstreams.providers.push(
+            serde_json::from_value(serde_json::json!({
+                "name": "a", "chain_id": 1, "https_url": "https://example.com"
+            }))
+            .unwrap(),
+        );
+        assert_eq!(config.validate(), Ok(()));
+
+        config.admin.admin_token = Some(MASKED.to_string());
+        assert!(config.validate().is_err(), "token of a masked export");
+
+        config.admin.admin_token = Some(" ".to_string());
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
     fn test_config_defaults() {
         let config = AppConfig::default();
         assert_eq!(config.environment, "development");
@@ -744,6 +870,10 @@ mod tests {
     fn test_config_validation() {
         let mut config = AppConfig::default();
         assert!(config.validate().is_ok());
+
+        config.server.request_timeout_seconds = 0;
+        assert!(config.validate().is_err());
+        config.server.request_timeout_seconds = 90;
 
         // Test empty providers
         config.upstreams.providers.clear();
@@ -792,7 +922,42 @@ cache_ttl_seconds = 600
         let config: AppConfig = toml::from_str(toml_content).unwrap();
         assert_eq!(config.server.bind_port, 8080);
         assert_eq!(config.upstreams.providers[0].name, "test");
-        assert_eq!(config.cache.cache_ttl_seconds, 600);
+        assert_eq!(config.cache.cache_ttl_seconds, Some(600));
+    }
+
+    #[test]
+    fn test_settings_without_effect_are_accepted() {
+        let provider = "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\n\
+                        https_url = \"https://a.example\"\n";
+        let config = load_toml(provider);
+        assert_eq!(config.cache.cache_ttl_seconds, None);
+        assert_eq!(config.metrics.prometheus_port, None);
+        assert!(config.validate().is_ok());
+
+        let config = load_toml(&format!(
+            "{provider}[cache]\ncache_ttl_seconds = 0\n[metrics]\nprometheus_port = 9090\n"
+        ));
+        assert!(config.cache.enabled && config.metrics.enabled);
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn test_logging_level_is_validated() {
+        let mut config = AppConfig::default();
+        config.upstreams.providers = load_toml(
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\n\
+             https_url = \"https://a.example\"\n",
+        )
+        .upstreams
+        .providers;
+        for level in ["trace", "DEBUG", "info", "off"] {
+            config.logging.level = level.to_string();
+            assert!(config.validate().is_ok(), "{level}");
+        }
+        for level in ["", "warning", "info,hyper=debug"] {
+            config.logging.level = level.to_string();
+            assert!(config.validate().unwrap_err().contains("Logging level"), "{level}");
+        }
     }
 
     /// Loads `toml` the way the server does, from a file.
@@ -801,6 +966,37 @@ cache_ttl_seconds = 600
         let path = dir.path().join("config.toml");
         std::fs::write(&path, toml).unwrap();
         AppConfig::from_file(&path).unwrap()
+    }
+
+    #[test]
+    fn test_routing_settings_are_only_checked_if_they_are_used() {
+        let invalid = [
+            ("hedging", "latency_quantile = 1.5"),
+            ("hedging", "min_delay_ms = 100\nmax_delay_ms = 50"),
+            ("hedging", "max_parallel = 0"),
+            ("scoring", "top_n = 0"),
+            ("scoring", "window_seconds = 0"),
+            ("scoring", "weights = { latency = -1.0 }"),
+            ("consensus", "min_count = 0"),
+            ("consensus", "min_count = 4"),
+            ("consensus", "timeout_seconds = 0"),
+            ("consensus", "max_concurrent_queries = 0"),
+            ("consensus", "disagreement_penalty = -1.0"),
+            ("consensus", "dispute_threshold = 0"),
+            ("consensus", "methods = [\"eth_getLog\"]"),
+        ];
+        let validate = |section: &str, enabled: bool, settings: &str| {
+            let toml = format!("[{section}]\nenabled = {enabled}\n{settings}");
+            let mut config = load_toml(&toml);
+            config.upstreams = AppConfig::default().upstreams;
+            config.validate()
+        };
+        for (section, settings) in invalid {
+            let error = validate(section, true, settings).expect_err(settings);
+            assert!(error.starts_with(section), "{error}");
+            assert_eq!(validate(section, false, settings), Ok(()), "{settings}");
+            assert_eq!(validate(section, true, ""), Ok(()), "{section}");
+        }
     }
 
     #[test]

@@ -1,8 +1,14 @@
+use serde_json::Value;
 use std::sync::Arc;
 use tracing::debug;
 
 use crate::{
-    cache::converter::block_header_and_body_to_json,
+    cache::{
+        converter::{
+            block_header_and_body_to_json, block_with_transactions_to_json, json_block_to_records,
+        },
+        types::{BlockBody, BlockHeader},
+    },
     proxy::engine::SharedContext,
     types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
     utils::{block_param::BlockTag, BlockParameter},
@@ -31,21 +37,21 @@ impl BlocksHandler {
     /// not found.
     ///
     /// # Errors
-    /// Returns [`ProxyError::InvalidRequest`] if parameters are malformed or missing.
+    /// Returns [`ProxyError::InvalidParams`] if parameters are malformed or missing.
     /// Returns [`ProxyError::Upstream`] if upstream request fails.
     pub async fn handle_block_by_number_request(
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
         let params = request.params.as_ref().ok_or_else(|| {
-            ProxyError::InvalidRequest("Missing parameters for eth_getBlockByNumber".into())
+            ProxyError::InvalidParams("Missing parameters for eth_getBlockByNumber".into())
         })?;
 
         let block_param = params
             .as_array()
             .and_then(|arr| arr.first())
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ProxyError::InvalidRequest("Invalid block parameter".into()))?;
+            .ok_or_else(|| ProxyError::InvalidParams("Invalid block parameter".into()))?;
 
         if BlockTag::is_tag(block_param) {
             debug!(block_tag = block_param, "forwarding special block tag to upstream");
@@ -53,13 +59,12 @@ impl BlocksHandler {
         }
 
         let block_number = BlockParameter::parse_number(block_param)
-            .ok_or_else(|| ProxyError::InvalidRequest("Invalid block number".into()))?;
+            .ok_or_else(|| ProxyError::InvalidParams("Invalid block number".into()))?;
 
-        if let Some((header, body)) = self.ctx.cache_manager.get_block_by_number(block_number) {
+        let cached = self.ctx.cache_manager.get_block_by_number(block_number);
+        if let Some(block_json) = cached.and_then(|block| self.block_from_cache(&block, params)) {
             debug!(block_number = block_number, "block cache hit");
             self.ctx.metrics_collector.record_cache_hit("eth_getBlockByNumber");
-
-            let block_json = block_header_and_body_to_json(&header, &body);
 
             return Ok(JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION_COW,
@@ -77,7 +82,7 @@ impl BlocksHandler {
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_block_from_response(result).await;
+            self.cache_block_from_response(result, |h| h.number == block_number, true).await;
         }
 
         Ok(response)
@@ -88,29 +93,28 @@ impl BlocksHandler {
     /// Validates the hash format and length before querying the cache or upstream.
     ///
     /// # Errors
-    /// Returns [`ProxyError::InvalidRequest`] if parameters are malformed or missing.
+    /// Returns [`ProxyError::InvalidParams`] if parameters are malformed or missing.
     /// Returns [`ProxyError::Upstream`] if upstream request fails.
     pub async fn handle_block_by_hash_request(
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
         let params = request.params.as_ref().ok_or_else(|| {
-            ProxyError::InvalidRequest("Missing parameters for eth_getBlockByHash".into())
+            ProxyError::InvalidParams("Missing parameters for eth_getBlockByHash".into())
         })?;
 
         let block_hash = params
             .as_array()
             .and_then(|arr| arr.first())
             .and_then(|v| v.as_str())
-            .ok_or_else(|| ProxyError::InvalidRequest("Invalid block hash parameter".into()))?;
+            .ok_or_else(|| ProxyError::InvalidParams("Invalid block hash parameter".into()))?;
 
         let block_hash_array = parse_hash(block_hash)?;
 
-        if let Some((header, body)) = self.ctx.cache_manager.get_block_by_hash(&block_hash_array) {
+        let cached = self.ctx.cache_manager.get_block_by_hash(&block_hash_array);
+        if let Some(block_json) = cached.and_then(|block| self.block_from_cache(&block, params)) {
             debug!(block_hash = block_hash, "block cache hit");
             self.ctx.metrics_collector.record_cache_hit("eth_getBlockByHash");
-
-            let block_json = block_header_and_body_to_json(&header, &body);
 
             return Ok(JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION_COW,
@@ -128,74 +132,60 @@ impl BlocksHandler {
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_block_from_response(result).await;
+            self.cache_block_from_response(result, |h| h.hash == block_hash_array, false)
+                .await;
         }
 
         Ok(response)
     }
 
-    /// Caches block data from an upstream response with validation.
+    /// Builds the answer from a cached block.
     ///
-    /// Validates block data integrity before caching to prevent cache poisoning.
-    /// Converts JSON block data to header and body records, validates integrity,
-    /// then stores them in cache only if validation passes.
-    ///
-    /// If the block contains full transaction objects (fullTransactions=true),
-    /// also extracts and caches individual transactions.
-    async fn cache_block_from_response(&self, block_json: &serde_json::Value) {
-        use crate::cache::{
-            converter::{
-                json_block_to_block_body, json_block_to_block_header,
-                json_transaction_to_transaction_record,
-            },
-            validation::validate_block_response,
-        };
+    /// The second parameter decides between hashes and full transactions. Returns `None` if the
+    /// cache does not have what was asked for, or if the parameter is not one Prism knows.
+    fn block_from_cache(
+        &self,
+        (header, body): &(Arc<BlockHeader>, Arc<BlockBody>),
+        params: &Value,
+    ) -> Option<Value> {
+        match params.get(1) {
+            None | Some(Value::Null | Value::Bool(false)) => {
+                Some(block_header_and_body_to_json(header, body))
+            }
+            Some(Value::Bool(true)) => self
+                .ctx
+                .cache_manager
+                .transaction_cache
+                .get_transactions_of(body)
+                .map(|transactions| block_with_transactions_to_json(header, &transactions)),
+            Some(_) => None,
+        }
+    }
 
-        if !validate_block_response(block_json) {
-            tracing::warn!("block validation failed, skipping cache");
+    /// Caches a block that a provider returned, along with its transactions if it has them.
+    ///
+    /// `is_requested` guards against a provider that answers with another block.
+    async fn cache_block_from_response(
+        &self,
+        block_json: &Value,
+        is_requested: impl Fn(&BlockHeader) -> bool,
+        canonical: bool,
+    ) {
+        if block_json.is_null() {
             return;
         }
-
-        if let Some(header) = json_block_to_block_header(block_json) {
-            let block_number = header.number;
-
-            if let Some(body) = json_block_to_block_body(block_json) {
-                self.ctx.cache_manager.insert_header(header).await;
-                self.ctx.cache_manager.insert_body(body).await;
-
-                // Extract and cache individual transactions if present as objects
-                if let Some(transactions) =
-                    block_json.get("transactions").and_then(|v| v.as_array())
-                {
-                    // Check if transactions are full objects (not just hashes)
-                    if let Some(first_tx) = transactions.first() {
-                        if first_tx.is_object() {
-                            // Full transaction objects - cache them individually
-                            let mut cached_count = 0;
-                            for tx_json in transactions {
-                                if let Some(tx) = json_transaction_to_transaction_record(tx_json) {
-                                    self.ctx
-                                        .cache_manager
-                                        .transaction_cache
-                                        .insert_transaction(tx)
-                                        .await;
-                                    cached_count += 1;
-                                }
-                            }
-                            if cached_count > 0 {
-                                tracing::debug!(
-                                    block_number = block_number,
-                                    transaction_count = cached_count,
-                                    "cached transactions from block"
-                                );
-                            }
-                        }
-                    }
-                }
-            } else {
-                tracing::warn!("failed to convert json block to block body, skipping body cache");
-            }
+        let Some((header, body, transactions)) = json_block_to_records(block_json) else {
+            tracing::warn!("failed to convert block, not caching it");
+            return;
+        };
+        if !is_requested(&header) {
+            tracing::warn!(
+                block_number = header.number,
+                "provider returned another block than requested, not caching it"
+            );
+            return;
         }
+        self.ctx.cache_manager.insert_block(header, body, transactions, canonical).await;
     }
 }
 

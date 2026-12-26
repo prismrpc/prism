@@ -15,26 +15,18 @@ The converter serves as the critical bridge in the caching pipeline:
 3. **Memory optimization** - Using fixed-size arrays and `Arc<Vec<u8>>` for efficient storage
 4. **Performance optimization** - Zero-allocation hex parsing using thread-local buffers
 
+## Complete Answers
+
+An answer from the cache has the same content as the provider's answer it was made from. Fields with a typed counterpart are stored in compact form. Everything else goes to the `extra` field of the record as JSON text (`ExtraFields`):
+
+- fields without a typed counterpart, such as `withdrawals`, `accessList` or fields of a certain network
+- values of blocks, transactions and receipts that the typed field would not reproduce exactly, such as a gas price beyond 64 bits or an explicit `null`
+
+Data that cannot be converted completely is not cached.
+
 ## Conversion Functions
 
 ### Log Conversions
-
-#### `json_log_to_log_id`
-```rust
-pub fn json_log_to_log_id(log: &Value) -> Option<LogId>
-```
-
-Extracts just the log identifier from a JSON-RPC log object.
-
-**Location**: Lines 72-78
-
-**Input**: JSON-RPC log object containing `blockNumber` and `logIndex`
-
-**Output**: `LogId` containing block number and log index
-
-**Use Case**: Extracting log references when processing receipts
-
-**Error Handling**: Returns `None` if required fields are missing or cannot be parsed
 
 #### `json_log_to_log_record`
 ```rust
@@ -62,10 +54,8 @@ Converts a complete JSON-RPC log object into internal cache format.
 
 **Optimizations**:
 - Uses `hex_to_array::<N>()` for zero-allocation fixed-size conversions
-- Topics array limited to first 4 topics (Ethereum standard)
-- Gracefully handles missing topics
 
-**Error Handling**: Returns `None` if any required field is missing or fails to parse
+**Error Handling**: Returns `None` if any required field or topic is missing or fails to parse, or if there are more than 4 topics
 
 #### `log_record_to_json_log`
 ```rust
@@ -130,13 +120,18 @@ Extracts transaction hashes from a JSON-RPC block object.
 
 **Location**: Lines 217-234
 
-**Input**: JSON-RPC block object with `transactions` array (hashes only, not full objects)
+**Input**: JSON-RPC block object with `transactions` array (hashes or full objects)
 
 **Output**: `BlockBody` containing block hash and transaction hash list
 
-**Note**: This expects transaction hashes as strings, not full transaction objects. Used when blocks are requested with `fullTx=false`.
+**Error Handling**: Returns `None` if any transaction hash is missing or invalid
 
-**Error Handling**: Skips invalid transaction hashes, returns partial results
+#### `json_block_to_records`
+```rust
+pub fn json_block_to_records(block: &Value) -> Option<(BlockHeader, BlockBody, Vec<TransactionRecord>)>
+```
+
+Converts a block to everything the cache holds for it. The list of transactions is empty if the block has only their hashes.
 
 #### `block_header_to_json_block`
 ```rust
@@ -164,11 +159,7 @@ Combines header and body into complete JSON-RPC block response.
 
 **Input**: `BlockHeader` and `BlockBody` from cache
 
-**Output**: Complete JSON-RPC block object with transactions as hash array
-
-**Additional Fields**:
-- `transactions`: Array of transaction hashes
-- `uncles`: Empty array (standard Ethereum response)
+**Output**: Complete JSON-RPC block object with transactions as hash array. `block_with_transactions_to_json` does the same with full transaction objects
 
 ### Transaction Conversions
 
@@ -249,14 +240,14 @@ Converts JSON-RPC receipt to internal cache format.
 - `cumulativeGasUsed` → `cumulative_gas_used` (u64)
 - `gasUsed` → `gas_used` (u64)
 - `contractAddress` → `contract_address` (Option<[u8; 20]>)
-- `logs` → `logs` (Vec<LogId>)
+- `logs` → `logs` (Vec<(LogId, Arc<LogRecord>)>)
 - `status` → `status` (u64)
 - `logsBloom` → `logs_bloom` (Vec<u8>)
 - `effectiveGasPrice` → `effective_gas_price` (Option<u64>) - EIP-1559
 - `type` → `tx_type` (Option<u8>) - 0x0=legacy, 0x1=access list, 0x2=EIP-1559, 0x3=EIP-4844
 - `blobGasPrice` → `blob_gas_price` (Option<u64>) - EIP-4844
 
-**Log Extraction**: Converts embedded log objects to `LogId` references (lines 380-387)
+**Logs**: Returns `None` if any of the logs cannot be converted
 
 **EIP Support**: Handles optional EIP-1559 and EIP-4844 fields gracefully (lines 399-407)
 
@@ -264,20 +255,16 @@ Converts JSON-RPC receipt to internal cache format.
 
 #### `receipt_record_to_json`
 ```rust
-pub fn receipt_record_to_json(receipt: &ReceiptRecord, logs: &[LogRecord]) -> Value
+pub fn receipt_record_to_json(receipt: &ReceiptRecord) -> Value
 ```
 
 Converts receipt record back to JSON-RPC format with logs.
 
 **Location**: Lines 587-663
 
-**Input**:
-- `ReceiptRecord` from cache
-- `logs` slice containing actual log data
+**Input**: `ReceiptRecord` from cache
 
 **Output**: JSON-RPC receipt object with embedded logs
-
-**Log Merging**: Reconstructs log objects from `LogId` references and provided `LogRecord` data (lines 632-640)
 
 **EIP Fields**: Includes EIP-1559/4844 fields only if present in the record (lines 643-660)
 
@@ -304,13 +291,13 @@ Converts JSON-RPC `eth_getLogs` parameters to internal filter format.
 
 **Builder Pattern**: Constructs filter incrementally using builder methods
 
-**Error Handling**: Returns `None` if required block range fields are missing
+**Error Handling**: Returns `None` if `fromBlock` or `toBlock` is missing or not a number
 
 **Ignored Conditions**: Conditions that `LogFilter` cannot hold, such as a list of addresses, are dropped. Check the parameters with `is_exact_log_filter()` before using the filter with the cache.
 
 ### is_exact_log_filter
 
-Checks whether `json_params_to_log_filter` keeps every condition of an `eth_getLogs` filter. Returns `false` for address lists, topic alternatives, trailing `null` topics, `topicsAnywhere` and `blockHash`.
+Checks whether `json_params_to_log_filter` can read an `eth_getLogs` filter and keeps every condition of it. Returns `false` for block tags, missing bounds, address lists, topic alternatives, trailing `null` topics, `topicsAnywhere` and `blockHash`.
 
 ## Helper Functions
 
@@ -381,6 +368,7 @@ The converter uses utilities from `utils::hex_buffer` module:
 
 - `format_hash32(&[u8; 32])`: Format 32-byte hash with "0x" prefix
 - `format_address(&[u8; 20])`: Format 20-byte address with "0x" prefix
+- `format_u256(&[u8; 32])`: Format a 256-bit quantity such as `value` or `gasPrice` without leading zeros
 - `format_hex_u64(u64)`: Format u64 as hex with "0x" prefix
 - `format_hex(&[u8])`: Format small byte slices
 - `format_hex_large(&[u8])`: Format large byte slices (optimized for >256 bytes)

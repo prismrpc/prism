@@ -5,7 +5,181 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
 ## [Released]
+
+## [Version 0.1.0](https://github.com/prismrpc/prism/releases/tag/v0.1.0)
+
+First release that is not a pre-release. Read the behavior changes before you update from an alpha version, because several settings that had no effect now apply.
+
+### Behavior changes
+* `admin_token` is enforced. The admin API used to accept every request, also with a wrong token or none
+* The limits of API keys are enforced: allowed methods, rate limit and daily limit. They were stored but never checked. Requests over a limit get HTTP 429 with the JSON-RPC error `-32005`, other methods get HTTP 403 with `-32001`
+* Keys created with `prism-cli auth create` without `--methods` were stored with six allowed methods: `eth_blockNumber`, `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt` and `eth_getLogs`. They are now limited to these. To allow more, change the key with the admin API (`PUT /admin/apikeys/{id}`) or create a new one. New keys without `--methods` may use all methods
+* Keys created with the admin API were stored with a limit of 10,000 requests per day, which now applies. To remove it, use `prism-cli auth update-limits --name <name> --daily-limit unlimited`. New keys have no daily limit unless the request sets `dailyRequestLimit`
+* API keys with the scope `admin` are rejected for RPC requests with HTTP 403
+* Prism checks the configuration at the start and stops if it is invalid, for example without providers or with an empty `admin_token`
+* JSON-RPC error responses contain the `id` of the request. It used to be `null`
+* A block that was requested by hash can belong to an abandoned fork. It is used to answer requests for its number only once a cached block above it names it as its parent
+* `prism-cli config show` hides API keys in provider URLs. Use `--show-sensitive` to print them
+* The limit of 10,000 blocks for `eth_getLogs` also applies to ranges such as `0x0` to `latest`, as soon as the chain tip is known
+* `eth_getLogs` requests for a range with many small gaps in the cache fetch neighboring gaps together. Such answers can have the cache status `MISS` instead of `PARTIAL`
+* A failed request is sent to up to two more providers, so it can take longer until a client gets an error
+* If a provider answers `null` for a block, a transaction or a receipt, one other provider is asked. Clients that wait for the receipt of a pending transaction therefore cause two requests to providers each time
+* `timeout_seconds` of a provider applies as configured, and requests for logs can take 30 seconds. Both used to end after 15 seconds. The timeout includes all retries for the same provider
+* The library no longer has `UpstreamManagerConfig::max_retries` and `retry_delay_ms`, which had no effect
+* The health check sends one more request to the provider with the highest block, or two if there were several new blocks since the last one
+* The chain tip only goes back if a known block was replaced, or if all providers are below it in two health checks. Lower block numbers of slower providers are ignored
+* The library no longer has `ReorgManagerConfig::coalesce_window_ms`, `ChainState::update_head_hash` and `ReorgInfo`
+* On shutdown, running requests are finished also if the admin API is enabled. After 30 seconds they are cut off. There used to be no limit without the admin API
+* If the RPC or the admin server fails, Prism stops with an error code
+* `wsConnected` in the admin API shows whether new blocks are received. It used to show whether a `wss_url` is configured
+* The library function `PrismRuntime::wait_for_shutdown` handles Ctrl+C and SIGTERM
+* `request_timeout_seconds` is enforced. It used to have no effect. A request that takes longer is answered with HTTP 504 and the JSON-RPC error `-32002`. The new default is 90 seconds. **If your configuration sets it to 30, raise it to more than `timeout_seconds` of your providers**, because otherwise a request that times out at one provider cannot be sent to another one
+* Prism does not start with `request_timeout_seconds = 0`
+* A client has 10 seconds to send the body of a request. After that it gets HTTP 408
+* JSON-RPC error codes tell what is wrong: `-32601` for methods that Prism does not support, `-32602` for invalid parameters, `-32600` for invalid requests and `-32700` for invalid JSON. Most of these errors used to have the code `-32603`
+* An empty batch is answered with the error `-32600` instead of an empty list
+* Responses have either `result` or `error`. They used to have both, one of them `null`
+* In the library, `ProxyError::InvalidRequest` is now `InvalidParams`, `UpstreamError::RpcError` has the `data` of the error as a third field, and `handle_rpc` of the server crate needs an `RpcState`
+* Durations and batch sizes in `/metrics` are histograms with buckets instead of summaries. Time series with the label `quantile` no longer exist. Use `histogram_quantile` with `rpc_request_duration_seconds_bucket` instead
+* Methods that Prism does not support are counted in `/metrics` as `method="unsupported"`
+* `timeRange` in the admin API is limited to one year
+* Prism does not start with `admin_token = "***"`, which is what a configuration export without secrets contains
+* Alert rules for error rate, latency and cache hit rate judge the requests since the last evaluation, normally the last 30 seconds, instead of all requests since the start. Existing thresholds can therefore fire more often. With fewer than 10 requests nothing changes
+* An alert rule has at most one open alert. A lasting problem used to create a new one after every cooldown
+* Alert rules for an upstream that does not exist, and rates that are not between 0 and 1, are rejected with HTTP 400
+* `rpc_upstream_errors_by_type_total` has the name of the provider in the label `upstream` and counts every failed attempt. The label used to be always `upstream`. It is `none` if no provider could be asked
+* In the library, `MetricsSummary` and `RpcMetrics` no longer count upstream errors. Use `UpstreamEndpoint::failed_requests`. `MetricsSummary::failed_requests` and `MetricsCollector::request_totals` are new
+* The weight of a provider counts. The one with the lowest response time divided by its weight gets the requests. `weight` used to have no effect, so **requests can go to other providers if your weights differ**
+* The admin API uses stable IDs for upstreams, a UUID for added ones and the name for configured ones. They used to be positions in the list, and changing or deleting needed another ID
+* Upstreams that are added via the admin API are stored in `db/dynamic_upstreams.json` and still exist after a restart. `admin.dynamic_upstreams_file` changes the file, and an empty value turns this off
+* `POST /admin/config/persist` always writes to this file. Requests with `path` are rejected, and the response no longer contains `backupCreated`
+* `fetch-endpoints` of the CLI writes `[[upstreams.providers]]` sections to `config/upstreams.toml`. It only sets a `wss_url` that Chainlist contains, and `--wss-only` selects endpoints that have one
+* `config test-upstreams` of the CLI exits with an error code if a provider does not work
+* In the library, `LoadBalancer::get_next_healthy_weighted`, `UpstreamSource` and `DynamicUpstreamRegistry::initialize_config_upstreams`, `is_config_upstream` and `get_source` no longer exist
+* `[consensus]`, `[scoring]` and `[hedging]` in the configuration apply. They used to have no effect. **If your configuration enables one of them, Prism now uses it**: consensus and hedging send more requests to your providers. All three are off by default
+* Prism does not start with invalid values in an enabled `[consensus]`, `[scoring]` or `[hedging]` section, for example a `min_count` above `max_count` or a method that Prism does not support
+* `cache.enabled = false` sends every request to a provider. It used to have no effect
+* `metrics.enabled = false` removes `/metrics`. It used to have no effect
+* `logging.level` applies if `RUST_LOG` is not set. It used to have no effect. The Docker image no longer sets `RUST_LOG`, so the level from your configuration applies there. Prism does not start with a level other than `trace`, `debug`, `info`, `warn`, `error` or `off`
+* `cache.cache_ttl_seconds` and `metrics.prometheus_port` are no longer in the example configurations. They never had an effect, and Prism logs a warning if they are set. `/metrics` is on the port of the RPC server, and the Docker files no longer publish port 9090
+* In the library, `cache_ttl_seconds` is an `Option`, and `AppConfig::cache_ttl_seconds()` no longer exists
+* `admin.rate_limit_max_tokens = 0` turns the rate limit of the admin API off, as documented. It used to be raised to 1
+* In the library, `quorum::find_consensus` needs a function that ranks the upstreams, and scores use the block lag from the time when an upstream reported its newest block
+
+### Added
+* Alert rules are stored in `db/alert_rules.json` and still exist after a restart. `admin.alert_rules_file` changes the file, and an empty value turns this off
+* `enabled` in the list of upstreams in the admin API, which also contains disabled ones
+* `PrismRuntime::shutdown_handle` stops the runtime from another task, and `start_head_subscriptions` keeps the WebSocket subscriptions of all providers running
+* `prism-cli auth create --scope` creates keys for the admin API. `auth list` shows scope and methods
+* `prism-cli auth stats` shows the usage of each key. It used to print only a heading
+* `prism-cli auth update-limits` can change the daily limit, and keeps the limits that are not given
+* The admin API can set the limits of a new API key and returns the limits of existing ones
+
+### Fixed
+* The example configurations no longer have a WebSocket address for mevblocker, which does not offer one. Prism logged a warning about it every few minutes
+* Clients got `null` for existing transactions, receipts and blocks if the provider that was asked did not have them, for example because it only has recent data
+* Changes of several upstreams via the admin API at the same time no longer damage the file in which they are stored
+* The Grafana panel for circuit breaker transitions shows data
+* Documentation: batches go to `POST /`, there is no `/batch`. The names of environment variables are correct, for example `PRISM__SERVER__BIND_PORT`. Lists such as the providers can only be set in the configuration file
+* Devnet: the transaction spammer deploys its contract and creates logs, and `devnet.sh` rejects unknown options. `devnet.sh start fork` never had an effect and no longer exists
+* Devnet: all nodes follow the chain after `devnet.sh reorg`, and `geth-rpc-1` answers the requests instead of the sealer
+* End-to-end tests: the failover and metrics tests check their results, and tests that change the devnet run alone
+* `scripts/run-e2e-suite.sh` and `cargo make k6-with-devnet` report failed tests with their exit code
+* k6: the scenarios use blocks that exist on the chain, and the spike profile of `tip-of-chain.js` starts
+* Consensus: a provider that does not answer no longer turns the agreement of the others into a timeout, and delays it by at most half a second
+* Consensus: `PreferBlockHeadLeader` and `PreferHighestScore` select the answer of that provider. The answer used to be random if providers disagreed, also for two against two, which counted as consensus
+* Consensus: providers are only penalized if they disagree with a quorum, not after a dispute that nobody won and not for the latest block. `disagreement_penalty = 0` turns the penalty off
+* Consensus: `prefer_non_empty` no longer overrules a quorum of empty answers, and `failure_behavior` works as documented
+* Consensus: if all providers reject a request, the client gets their error instead of "No healthy upstreams available"
+* Scoring: providers no longer get the score 0 on fast chains only because their last health check was a few blocks ago
+* Latencies below one millisecond count for scores and percentiles
+* `misbehavior_max_log_file_size_bytes` had no effect
+* `PRISM_ADMIN__ADMIN_TOKEN` and other documented variables with a single underscore after `PRISM` had no effect. Only `PRISM__ADMIN__ADMIN_TOKEN` did
+* Used requests, the time of last use and usage statistics of API keys are recorded
+* Revoking or changing an API key with the admin API applies immediately
+* `prism-cli auth revoke` and `auth update-limits` report an error if the key does not exist
+* A misspelled method name is rejected when a key is created or changed
+* If the key database cannot be read, requests get HTTP 503 instead of 401
+* Blocks, transactions, receipts and logs from the cache have every field that the provider sent. Fields such as `baseFeePerGas`, `withdrawals`, `size`, `chainId`, `accessList`, `yParity`, `blockTimestamp` and the fields of rollups used to be missing, and `uncles` was always empty
+* `value`, `gasPrice`, the fee fields, `r` and `s` of cached transactions have no leading zeros, as the JSON-RPC specification requires
+* `eth_getBlockByNumber` and `eth_getBlockByHash` return full transactions from the cache if requested. The cache used to return only hashes
+* A transaction that was requested while pending is no longer reported as pending forever
+* Cached receipts always include all of their logs. They could lose logs that the log cache had dropped
+* A block could be returned without its transactions for a moment while it was being cached, or with the transactions of another block at the same height
+* Receipts of blocks removed by a reorganization are dropped from the cache, also if their transactions were not cached
+* `max_headers` and `max_bodies` limit the memory of the block cache. It used to grow without limit
+* The log, and with it `/admin/logs`, contained the full provider URLs with their API keys, and the password of `prometheus_url`
+* `/admin/config/export` without `includeSecrets` contained the admin token and the password of `prometheus_url`
+* Keys in provider URLs were shown in the admin API if they were followed by a slash or another path segment, used as username or shorter than 21 characters
+* `prism-cli config test-upstreams` printed the API key when a request failed
+* `eth_getLogs` accepts `latest`, `pending`, `safe`, `finalized` and `earliest`, a missing `fromBlock` or `toBlock`, and `blockHash`. These requests used to fail
+* `eth_getLogs` could leave out logs permanently after a provider that lags behind had answered. Blocks that the provider has not reached are no longer cached as complete
+* `eth_getLogs` could return an empty or incomplete list if old blocks were removed from the cache at the same moment
+* `eth_getLogs` sent one provider request for each gap in the cache, up to thousands. It now sends at most 6
+* Requests for a certain block go to a provider that has reached it, if there is one
+* Hedged answers name the provider that sent them. They used to be credited to the first one
+* A request that failed at one provider was never sent to another one
+* A provider that stopped answering kept getting requests for minutes, because timeouts were not counted as failures
+* Ordinary errors such as "header not found", "missing trie node", reverts with data or HTTP 400 counted as failures of the provider. A single client could take all providers out of rotation with them
+* Clients get the JSON-RPC error of the provider if it was sent with HTTP 400 or 500, instead of "HTTP error: 400"
+* A provider that reported a rate limit remained the first choice. It is now avoided for 5 seconds if there are others
+* Reaching Prism's own limit for concurrent requests counted as a failure of the provider
+* A cancelled health check stopped all further health checks of that provider
+* Blocks that were replaced while the WebSocket connection was down, or without a `wss_url`, were served from the cache until they were evicted. The health check now also finds reorganizations
+* A new block with another parent than the known one was not recognized as a reorganization
+* A late notification from a slower provider lowered the chain tip and dropped valid blocks from the cache
+* Several reorganizations within 100 ms could leave replaced blocks in the cache
+* A new block could be cached although it had been replaced while it was fetched, or with the receipts of another block at the same height
+* An impossible block number from a provider could stop the handling of reorganizations until a restart
+* A WebSocket connection that stopped delivering blocks without being closed was never noticed. Prism now checks quiet connections and connects again
+* A rejected `eth_subscribe` was ignored, so no new blocks arrived until a restart
+* A provider that closes WebSocket connections right after opening them got about ten new ones per second
+* The cache was never cleaned up after `cleanup_every_n_blocks`, only by time
+* The `ws_url` of providers added with the admin API was rejected or not used
+* Enabling the admin API made a shutdown cut off running RPC requests
+* `PrismRuntime::wait_for_shutdown` never returned
+* The list of blocks that are being fetched was never cleaned up, and a request that gave up waiting for a block could cause it to be fetched twice
+* Current versions of ethers and web3.py rejected every answer, because successful answers contained `"error": null`
+* Clients that did not send the body of their request could block the RPC endpoint for all others, up to forever
+* The `data` of a provider's JSON-RPC error was removed. It can contain, for example, the block range that the provider suggests for `eth_getLogs`
+* Requests without parameters were sent to providers with `"params": null`, which JSON-RPC does not allow
+* A body that is not valid JSON is answered with a JSON-RPC error instead of plain text
+* With hedging, a slow request was cancelled and sent again to the same provider instead of only asking a second one, so it took longer than without hedging
+* With hedging, clients got "No healthy upstreams available" instead of the error of the provider, and a failed request was not sent to another provider if `max_parallel` was 1 or nothing was known about the latency
+* With hedging, the first provider in the configuration was always asked first, even if it was the slowest. Its failures were not counted if another provider answered
+* Every invented method name was kept in memory and in `/metrics` forever, so that clients could use up the memory
+* If nobody read `/metrics`, every request took up some more memory until a restart
+* Repeated `eth_getLogs` requests for the newest blocks took up more memory each time and became slower
+* The latency charts of the admin API and two Grafana panels were always empty with Prometheus
+* The charts for request volume and cache hit rate in the admin API mixed the values of all methods instead of adding them up
+* `rpc_circuit_breaker_transitions_total` went up with every health check instead of only when the state changed
+* Every query of the admin API was sent to Prometheus, because the cached result was never found
+* A very long `timeRange` made requests to the admin API fail
+* The rate limiter of the admin API never forgot clients
+* Alerts for error rate, latency and cache hit rate came much too late or did not end after a problem was over, and the one for the cache hit rate fired without any requests
+* Alerts are resolved when the problem is over, or when their rule is disabled or deleted
+* Alerts for upstreams that are down were missed most of the time with the default `circuit_breaker_timeout_seconds`
+* An alert rule with the upstream ID that the admin API returns was accepted but never fired
+* An alert rule from the admin API can be sent back to change it. This used to fail because of the field `cooldown_seconds`
+* The audit log contains alerts that were resolved or dismissed in bulk
+* Without Prometheus, the error distribution in the admin API did not show which provider failed
+* The Grafana panels for upstream errors and reorganizations, the statistics for hedging and the share of partial cache hits were always empty, because nothing was recorded
+* If Prometheus cannot be reached, the admin API says so for the hedging statistics instead of showing zeros
+* Changing or deleting an upstream via the admin API could remove a configured one with the same name until the next restart. Names have to be unique now
+* An upstream that was disabled via the admin API still got requests
+* Changing the weight of an upstream reset its health and circuit breaker
+* After resetting its circuit breaker, a recovered upstream got no requests until the next health check
+* `POST /admin/config/persist` could overwrite any file that Prism can write, and it failed without a body
+* The configuration export ignored the parameters `include_secrets` and `dynamic_only` from its documentation, and contained wrong circuit breaker settings for added upstreams
+* `fetch-endpoints` of the CLI replaced `config/config.toml` without asking, and the new file contained no endpoints. An existing file is only replaced with `--force`
+* `fetch-endpoints --wss-only` never found an endpoint
+* `config test-upstreams` of the CLI accepted error messages and web pages as working providers, and did not notice the wrong chain
+* `/admin/system/info` showed a wrong maximum batch size and WebSocket support that does not exist, and `/admin/system/settings` a `keepAliveTimeout` that does not exist
+* Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
+* When an address or a topic had more than `max_bitmap_entries` logs in 1,000 blocks, each further log wrote an error to the log, thousands within minutes for busy tokens. There is now one warning
 
 ## [Version 0.1.0-alpha.4](https://github.com/prismrpc/prism/releases/tag/v0.1.0-alpha.4)
 

@@ -3,6 +3,7 @@
 .log
 *.html
 *.db
+/db/dynamic_upstreams.*
 .vscode
 /codeql-db-rust
 /coverage

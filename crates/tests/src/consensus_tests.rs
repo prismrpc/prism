@@ -625,9 +625,9 @@ async fn test_consensus_partial_timeout() {
 
     match result {
         Ok(consensus_result) => {
-            assert!(consensus_result.agreement_count >= 2);
+            assert!(consensus_result.consensus_achieved);
+            assert_eq!(consensus_result.agreement_count, 2);
         }
-        Err(UpstreamError::Timeout) => {}
         Err(e) => panic!("Unexpected error: {e:?}"),
     }
 }
@@ -720,7 +720,7 @@ async fn test_consensus_all_upstreams_fail() {
 }
 
 #[tokio::test]
-async fn test_consensus_with_rpc_errors_treated_as_failures() {
+async fn test_consensus_returns_the_error_all_upstreams_agree_on() {
     let mut server1 = mockito::Server::new_async().await;
     let _mock1 = server1
         .mock("POST", "/")
@@ -779,10 +779,11 @@ async fn test_consensus_with_rpc_errors_treated_as_failures() {
     let request = Arc::new(create_test_request("eth_call"));
     let result = engine.execute_consensus(request, upstreams, &scoring_engine).await;
 
-    assert!(result.is_err());
-    match result.unwrap_err() {
-        UpstreamError::ConsensusFailure(_) | UpstreamError::NoHealthyUpstreams => {}
-        e => panic!("Expected ConsensusFailure or NoHealthyUpstreams, got {e:?}"),
+    match result {
+        Err(UpstreamError::RpcError(-32000, message, _)) => {
+            assert_eq!(message, "execution reverted");
+        }
+        other => panic!("Expected the error of the upstreams, got {other:?}"),
     }
 }
 

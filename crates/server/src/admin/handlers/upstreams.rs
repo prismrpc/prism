@@ -22,11 +22,15 @@ use crate::admin::{
     },
     AdminState,
 };
-use prism_core::upstream::{
-    CreateUpstreamRequest as CoreCreateUpstreamRequest,
-    UpdateUpstreamRequest as CoreUpdateUpstreamRequest,
+use prism_core::{
+    upstream::{
+        manager::UpstreamManager, CreateUpstreamRequest as CoreCreateUpstreamRequest,
+        DynamicUpstreamConfig, UpdateUpstreamRequest as CoreUpdateUpstreamRequest,
+        UpstreamEndpoint,
+    },
+    utils::mask_url,
 };
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 /// Default scoring weights used when scoring engine data is unavailable.
 mod defaults {
@@ -38,50 +42,29 @@ mod defaults {
     pub const BLOCK_LAG_WEIGHT: f64 = 2.0;
 }
 
+const HTTP_SCHEMES: [&str; 2] = ["http", "https"];
+const WS_SCHEMES: [&str; 2] = ["ws", "wss"];
+
 /// Minimum allowed upstream weight.
 const MIN_UPSTREAM_WEIGHT: u32 = 1;
 /// Maximum allowed upstream weight.
 const MAX_UPSTREAM_WEIGHT: u32 = 1000;
-/// Maximum allowed upstream name length.
-const MAX_UPSTREAM_NAME_LENGTH: usize = 128;
 
 /// Validates an upstream URL for security (SSRF protection).
 ///
-/// Only allows http and https schemes to prevent file://, ftp://, or other
+/// Only allows the given schemes to prevent file://, ftp://, or other
 /// potentially dangerous URL schemes.
-fn validate_url(url: &str) -> Result<(), String> {
+fn validate_url(url: &str, schemes: [&str; 2]) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
 
-    match parsed.scheme() {
-        "http" | "https" => Ok(()),
-        scheme => {
-            Err(format!("Invalid URL scheme '{scheme}'. Only 'http' and 'https' are allowed."))
-        }
+    if schemes.contains(&parsed.scheme()) {
+        return Ok(());
     }
-}
-
-/// Validates an upstream name.
-///
-/// Names must be non-empty, within length limits, and contain only safe characters.
-fn validate_name(name: &str) -> Result<(), String> {
-    if name.is_empty() {
-        return Err("Upstream name cannot be empty".to_string());
-    }
-
-    if name.len() > MAX_UPSTREAM_NAME_LENGTH {
-        return Err(format!(
-            "Upstream name too long. Maximum length is {MAX_UPSTREAM_NAME_LENGTH} characters."
-        ));
-    }
-
-    // Allow alphanumeric, dash, underscore, and dot
-    if !name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.') {
-        return Err(
-            "Upstream name contains invalid characters. Only alphanumeric, dash, underscore, and dot are allowed.".to_string()
-        );
-    }
-
-    Ok(())
+    let [first, second] = schemes;
+    Err(format!(
+        "Invalid URL scheme '{}'. Only '{first}' and '{second}' are allowed.",
+        parsed.scheme()
+    ))
 }
 
 /// Validates an upstream weight.
@@ -92,58 +75,6 @@ fn validate_weight(weight: u32) -> Result<(), String> {
         ));
     }
     Ok(())
-}
-
-/// Masks sensitive parts of URLs (API keys, etc.).
-fn mask_url(url: &str) -> String {
-    let Ok(mut parsed) = url::Url::parse(url) else {
-        // Parse failed - return masked placeholder for safety
-        return "[invalid-url]".to_string();
-    };
-
-    // Mask password if present
-    if parsed.password().is_some() {
-        let _ = parsed.set_password(Some("***"));
-    }
-
-    // Mask sensitive query parameters
-    let sensitive_keys = ["key", "apikey", "api_key", "token", "secret", "password", "auth"];
-    let query_pairs: Vec<(String, String)> = parsed
-        .query_pairs()
-        .map(|(key, value)| {
-            let key_lower = key.to_lowercase();
-            if sensitive_keys.iter().any(|s| key_lower.contains(s)) {
-                (key.to_string(), "***".to_string())
-            } else {
-                (key.to_string(), value.to_string())
-            }
-        })
-        .collect();
-
-    if !query_pairs.is_empty() {
-        let new_query: String = query_pairs
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join("&");
-        parsed.set_query(Some(&new_query));
-    }
-
-    // Mask long path segments (likely API keys) - existing logic
-    let path = parsed.path().to_string();
-    let parts: Vec<&str> = path.split('/').collect();
-    if let Some(last) = parts.last() {
-        if last.len() > 20 {
-            // Use safe slicing (already fixed by another agent)
-            if last.len() >= 8 {
-                let masked = format!("{}...{}", &last[..4], &last[last.len() - 4..]);
-                let new_path = format!("{}/{masked}", parts[..parts.len() - 1].join("/"));
-                parsed.set_path(&new_path);
-            }
-        }
-    }
-
-    parsed.to_string()
 }
 
 /// Converts internal circuit breaker state to API type.
@@ -208,9 +139,129 @@ fn extract_upstream_metrics(
     }
 }
 
+/// Returns the name of the upstream with an ID from the admin API.
+///
+/// The ID is a UUID for upstreams that were added via the admin API, and the name for configured
+/// ones. Names are accepted for all upstreams.
+pub(super) fn resolve_name(upstreams: &UpstreamManager, id: &str) -> Option<String> {
+    upstreams
+        .get_dynamic_upstream(id)
+        .map(|upstream| upstream.name)
+        .or_else(|| upstreams.is_name_in_use(id).then(|| id.to_string()))
+}
+
+/// Finds an upstream by its ID, see [`resolve_name`].
+fn find_upstream(
+    upstreams: &UpstreamManager,
+    id: &str,
+) -> Result<Arc<UpstreamEndpoint>, (StatusCode, String)> {
+    let name = resolve_name(upstreams, id).ok_or_else(upstream_not_found)?;
+    upstreams
+        .get_all_upstreams()
+        .iter()
+        .find(|upstream| *upstream.config().name == *name)
+        .cloned()
+        .ok_or_else(|| (StatusCode::CONFLICT, format!("Upstream '{name}' is disabled")))
+}
+
+fn upstream_not_found() -> (StatusCode, String) {
+    (StatusCode::NOT_FOUND, "Upstream not found".to_string())
+}
+
+/// Finds the ID of a dynamic upstream, which are the only ones that can be changed or deleted.
+fn find_dynamic_upstream(
+    upstreams: &UpstreamManager,
+    id: &str,
+) -> Result<String, (StatusCode, String)> {
+    let name = resolve_name(upstreams, id).ok_or_else(upstream_not_found)?;
+    upstreams
+        .get_dynamic_registry()
+        .get_by_name(&name)
+        .map(|upstream| upstream.id)
+        .ok_or_else(|| {
+            let reason = "Upstreams from the configuration file cannot be changed via the API";
+            (StatusCode::FORBIDDEN, reason.to_string())
+        })
+}
+
+fn reject_used_name(upstreams: &UpstreamManager, name: &str) -> Result<(), (StatusCode, String)> {
+    if upstreams.is_name_in_use(name) {
+        let reason = format!("An upstream with the name '{name}' already exists");
+        return Err((StatusCode::CONFLICT, reason));
+    }
+    Ok(())
+}
+
+/// Returns the ID of an active upstream, see [`resolve_name`].
+fn id_of(upstreams: &UpstreamManager, upstream: &UpstreamEndpoint) -> String {
+    let name = &*upstream.config().name;
+    upstreams
+        .get_dynamic_registry()
+        .get_by_name(name)
+        .map_or_else(|| name.to_string(), |upstream| upstream.id)
+}
+
+/// Describes an active upstream with its current metrics.
+async fn describe_upstream(state: &AdminState, upstream: &UpstreamEndpoint) -> Upstream {
+    let manager = state.proxy_engine.get_upstream_manager();
+    let scoring_engine = manager.get_scoring_engine();
+    let config = upstream.config();
+    let health = upstream.get_health().await;
+    let chain_tip = state.chain_state.current_tip();
+
+    #[allow(clippy::cast_possible_wrap)]
+    let block_lag = health.latest_block.map_or(0, |latest| chain_tip.saturating_sub(latest) as i64);
+
+    // Get scoring metrics if available
+    let score = scoring_engine.get_score(&config.name);
+    let metrics_data = scoring_engine.get_metrics(&config.name);
+    let extracted_metrics = extract_upstream_metrics(score.as_ref(), metrics_data, &health);
+
+    Upstream {
+        id: id_of(manager, upstream),
+        name: config.name.to_string(),
+        url: mask_url(&config.url),
+        enabled: true,
+        status: if health.is_healthy {
+            UpstreamStatus::Healthy
+        } else {
+            UpstreamStatus::Unhealthy
+        },
+        circuit_breaker_state: convert_cb_state(upstream.get_circuit_breaker_state().await),
+        composite_score: extracted_metrics.composite_score,
+        latency_p90: extracted_metrics.latency_p90,
+        error_rate: extracted_metrics.error_rate,
+        throttle_rate: extracted_metrics.throttle_rate,
+        block_lag,
+        requests_handled: extracted_metrics.requests_handled,
+        weight: upstream.weight(),
+        ws_connected: upstream.is_websocket_connected(),
+    }
+}
+
+/// Describes a dynamic upstream that is disabled, and therefore has no metrics.
+fn describe_disabled_upstream(upstream: DynamicUpstreamConfig) -> Upstream {
+    Upstream {
+        id: upstream.id,
+        name: upstream.name,
+        url: mask_url(&upstream.url),
+        enabled: false,
+        status: UpstreamStatus::Unhealthy,
+        circuit_breaker_state: CircuitBreakerState::Closed,
+        composite_score: 0.0,
+        latency_p90: 0,
+        error_rate: 0.0,
+        throttle_rate: 0.0,
+        block_lag: 0,
+        requests_handled: 0,
+        weight: upstream.weight,
+        ws_connected: false,
+    }
+}
+
 /// GET /admin/upstreams
 ///
-/// Lists all configured upstreams with current metrics.
+/// Lists all upstreams with current metrics. Disabled upstreams are at the end.
 #[utoipa::path(
     get,
     path = "/admin/upstreams",
@@ -220,49 +271,13 @@ fn extract_upstream_metrics(
     )
 )]
 pub async fn list_upstreams(State(state): State<AdminState>) -> impl IntoResponse {
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
-    let scoring_engine = state.proxy_engine.get_upstream_manager().get_scoring_engine();
-
-    let mut result: Vec<Upstream> = Vec::with_capacity(upstreams.len());
-
-    for (idx, u) in upstreams.iter().enumerate() {
-        let config = u.config();
-        let health = u.get_health().await;
-        let cb_state = u.get_circuit_breaker_state().await;
-        let chain_tip = state.chain_state.current_tip();
-
-        // Calculate block lag from latest_block
-        #[allow(clippy::cast_possible_wrap)]
-        let block_lag =
-            health.latest_block.map_or(0, |latest| chain_tip.saturating_sub(latest) as i64);
-
-        // Get scoring metrics if available
-        let upstream_name = config.name.as_ref();
-        let score = scoring_engine.get_score(upstream_name);
-        let metrics_data = scoring_engine.get_metrics(upstream_name);
-
-        let extracted_metrics = extract_upstream_metrics(score.as_ref(), metrics_data, &health);
-
-        result.push(Upstream {
-            id: idx.to_string(),
-            name: config.name.to_string(),
-            url: mask_url(&config.url),
-            status: if health.is_healthy {
-                UpstreamStatus::Healthy
-            } else {
-                UpstreamStatus::Unhealthy
-            },
-            circuit_breaker_state: convert_cb_state(cb_state),
-            composite_score: extracted_metrics.composite_score,
-            latency_p90: extracted_metrics.latency_p90,
-            error_rate: extracted_metrics.error_rate,
-            throttle_rate: extracted_metrics.throttle_rate,
-            block_lag,
-            requests_handled: extracted_metrics.requests_handled,
-            weight: config.weight,
-            ws_connected: config.supports_websocket && config.ws_url.is_some(),
-        });
+    let manager = state.proxy_engine.get_upstream_manager();
+    let mut result = Vec::new();
+    for upstream in manager.get_all_upstreams().iter() {
+        result.push(describe_upstream(&state, upstream).await);
     }
+    let disabled = manager.list_dynamic_upstreams().into_iter().filter(|u| !u.enabled);
+    result.extend(disabled.map(describe_disabled_upstream));
 
     Json(result)
 }
@@ -286,53 +301,16 @@ pub async fn get_upstream(
     State(state): State<AdminState>,
     Path(id): Path<String>,
 ) -> Result<Json<Upstream>, (StatusCode, String)> {
-    let idx: usize = id
-        .parse()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid upstream ID".to_string()))?;
+    let manager = state.proxy_engine.get_upstream_manager();
+    let disabled = resolve_name(manager, &id)
+        .and_then(|name| manager.get_dynamic_registry().get_by_name(&name))
+        .filter(|upstream| !upstream.enabled);
+    if let Some(upstream) = disabled {
+        return Ok(Json(describe_disabled_upstream(upstream)));
+    }
 
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
-    let scoring_engine = state.proxy_engine.get_upstream_manager().get_scoring_engine();
-
-    let u = upstreams
-        .get(idx)
-        .ok_or((StatusCode::NOT_FOUND, "Upstream not found".to_string()))?;
-
-    let config = u.config();
-    let health = u.get_health().await;
-    let cb_state = u.get_circuit_breaker_state().await;
-    let chain_tip = state.chain_state.current_tip();
-
-    #[allow(clippy::cast_possible_wrap)]
-    let block_lag = health.latest_block.map_or(0, |latest| chain_tip.saturating_sub(latest) as i64);
-
-    // Get scoring metrics if available
-    let upstream_name = config.name.as_ref();
-    let score = scoring_engine.get_score(upstream_name);
-    let metrics_data = scoring_engine.get_metrics(upstream_name);
-
-    let extracted_metrics = extract_upstream_metrics(score.as_ref(), metrics_data, &health);
-
-    let upstream = Upstream {
-        id: idx.to_string(),
-        name: config.name.to_string(),
-        url: mask_url(&config.url),
-        status: if health.is_healthy {
-            UpstreamStatus::Healthy
-        } else {
-            UpstreamStatus::Unhealthy
-        },
-        circuit_breaker_state: convert_cb_state(cb_state),
-        composite_score: extracted_metrics.composite_score,
-        latency_p90: extracted_metrics.latency_p90,
-        error_rate: extracted_metrics.error_rate,
-        throttle_rate: extracted_metrics.throttle_rate,
-        block_lag,
-        requests_handled: extracted_metrics.requests_handled,
-        weight: config.weight,
-        ws_connected: config.supports_websocket && config.ws_url.is_some(),
-    };
-
-    Ok(Json(upstream))
+    let upstream = find_upstream(manager, &id)?;
+    Ok(Json(describe_upstream(&state, &upstream).await))
 }
 
 /// GET /admin/upstreams/:id/metrics
@@ -349,60 +327,24 @@ pub async fn get_upstream(
     ),
     responses(
         (status = 200, description = "Detailed upstream metrics", body = UpstreamMetrics),
-        (status = 400, description = "Invalid upstream ID"),
-        (status = 404, description = "Upstream not found")
+        (status = 404, description = "Upstream not found"),
+        (status = 409, description = "Upstream is disabled")
     )
 )]
 pub async fn get_upstream_metrics(
     State(state): State<AdminState>,
     Path(id): Path<String>,
 ) -> Result<Json<UpstreamMetrics>, (StatusCode, String)> {
-    let idx: usize = id
-        .parse()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid upstream ID".to_string()))?;
-
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
     let scoring_engine = state.proxy_engine.get_upstream_manager().get_scoring_engine();
-
-    let u = upstreams
-        .get(idx)
-        .ok_or((StatusCode::NOT_FOUND, "Upstream not found".to_string()))?;
+    let u = find_upstream(state.proxy_engine.get_upstream_manager(), &id)?;
 
     let config = u.config();
     let health = u.get_health().await;
     let cb_state = u.get_circuit_breaker_state().await;
     let cb_failures = u.get_circuit_breaker_failure_count().await;
-    let chain_tip = state.chain_state.current_tip();
 
-    #[allow(clippy::cast_possible_wrap)]
-    let block_lag = health.latest_block.map_or(0, |latest| chain_tip.saturating_sub(latest) as i64);
-
-    // Get scoring metrics if available
-    let upstream_name = config.name.as_ref();
-    let score = scoring_engine.get_score(upstream_name);
-    let metrics_data = scoring_engine.get_metrics(upstream_name);
-
-    let extracted_metrics = extract_upstream_metrics(score.as_ref(), metrics_data, &health);
-
-    let upstream = Upstream {
-        id: idx.to_string(),
-        name: config.name.to_string(),
-        url: mask_url(&config.url),
-        status: if health.is_healthy {
-            UpstreamStatus::Healthy
-        } else {
-            UpstreamStatus::Unhealthy
-        },
-        circuit_breaker_state: convert_cb_state(cb_state),
-        composite_score: extracted_metrics.composite_score,
-        latency_p90: extracted_metrics.latency_p90,
-        error_rate: extracted_metrics.error_rate,
-        throttle_rate: extracted_metrics.throttle_rate,
-        block_lag,
-        requests_handled: extracted_metrics.requests_handled,
-        weight: config.weight,
-        ws_connected: config.supports_websocket && config.ws_url.is_some(),
-    };
+    let score = scoring_engine.get_score(&config.name);
+    let upstream = describe_upstream(&state, &u).await;
 
     // Scoring breakdown from actual scoring engine
     let scoring_breakdown = if let Some(score) = score {
@@ -456,13 +398,13 @@ pub async fn get_upstream_metrics(
                 factor: "Error Rate".to_string(),
                 weight: defaults::ERROR_RATE_WEIGHT,
                 score: 0.0,
-                value: format!("{:.2}% (insufficient data)", extracted_metrics.error_rate * 100.0),
+                value: format!("{:.2}% (insufficient data)", upstream.error_rate * 100.0),
             },
             UpstreamScoringFactor {
                 factor: "Block Lag".to_string(),
                 weight: defaults::BLOCK_LAG_WEIGHT,
                 score: 0.0,
-                value: format!("{block_lag} blocks (insufficient data)"),
+                value: format!("{} blocks (insufficient data)", upstream.block_lag),
             },
         ]
     };
@@ -481,11 +423,11 @@ pub async fn get_upstream_metrics(
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let request_distribution = vec![UpstreamRequestDistribution {
         method: "all".to_string(),
-        requests: extracted_metrics.requests_handled,
-        success: extracted_metrics.requests_handled.saturating_sub(
-            (extracted_metrics.requests_handled as f64 * extracted_metrics.error_rate) as u64,
-        ),
-        failed: (extracted_metrics.requests_handled as f64 * extracted_metrics.error_rate) as u64,
+        requests: upstream.requests_handled,
+        success: upstream
+            .requests_handled
+            .saturating_sub((upstream.requests_handled as f64 * upstream.error_rate) as u64),
+        failed: (upstream.requests_handled as f64 * upstream.error_rate) as u64,
     }];
 
     let metrics =
@@ -506,8 +448,8 @@ pub async fn get_upstream_metrics(
     ),
     responses(
         (status = 200, description = "Health check result", body = HealthCheckResult),
-        (status = 400, description = "Invalid upstream ID"),
-        (status = 404, description = "Upstream not found")
+        (status = 404, description = "Upstream not found"),
+        (status = 409, description = "Upstream is disabled")
     )
 )]
 pub async fn trigger_health_check(
@@ -517,15 +459,7 @@ pub async fn trigger_health_check(
 ) -> Result<Json<HealthCheckResult>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
-    let idx: usize = id
-        .parse()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid upstream ID".to_string()))?;
-
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
-
-    let u = upstreams
-        .get(idx)
-        .ok_or((StatusCode::NOT_FOUND, "Upstream not found".to_string()))?;
+    let u = find_upstream(state.proxy_engine.get_upstream_manager(), &id)?;
 
     let upstream_name = u.config().name.to_string();
 
@@ -575,7 +509,8 @@ pub async fn trigger_all_health_checks(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     let correlation_id = crate::admin::get_correlation_id(&headers);
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
+    let manager = state.proxy_engine.get_upstream_manager();
+    let upstreams = manager.get_all_upstreams();
 
     tracing::info!(
         correlation_id = ?correlation_id,
@@ -586,9 +521,9 @@ pub async fn trigger_all_health_checks(
     // Run all health checks in parallel using futures::future::join_all
     let health_check_futures: Vec<_> = upstreams
         .iter()
-        .enumerate()
-        .map(|(idx, u)| {
+        .map(|u| {
             let upstream = u.clone();
+            let id = id_of(manager, u);
             async move {
                 let start = std::time::Instant::now();
                 let is_healthy = upstream.health_check().await;
@@ -596,7 +531,7 @@ pub async fn trigger_all_health_checks(
                 let latency = start.elapsed().as_millis() as u64;
 
                 HealthCheckResult {
-                    upstream_id: idx.to_string(),
+                    upstream_id: id,
                     success: is_healthy,
                     latency: Some(latency),
                     error: if is_healthy {
@@ -619,6 +554,9 @@ pub async fn trigger_all_health_checks(
 /// PUT /admin/upstreams/:id/circuit-breaker/reset
 ///
 /// Resets the circuit breaker for an upstream, closing it and clearing failure count.
+///
+/// Also runs a health check, because an upstream that is marked as unhealthy would get no requests
+/// until the next one.
 #[utoipa::path(
     put,
     path = "/admin/upstreams/{id}/circuit-breaker/reset",
@@ -628,8 +566,8 @@ pub async fn trigger_all_health_checks(
     ),
     responses(
         (status = 200, description = "Circuit breaker reset successfully", body = SuccessResponse),
-        (status = 400, description = "Invalid upstream ID"),
-        (status = 404, description = "Upstream not found")
+        (status = 404, description = "Upstream not found"),
+        (status = 409, description = "Upstream is disabled")
     )
 )]
 pub async fn reset_circuit_breaker(
@@ -640,17 +578,10 @@ pub async fn reset_circuit_breaker(
 ) -> Result<Json<SuccessResponse>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
-    let idx: usize = id
-        .parse()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid upstream ID".to_string()))?;
-
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
-
-    let u = upstreams
-        .get(idx)
-        .ok_or((StatusCode::NOT_FOUND, "Upstream not found".to_string()))?;
+    let u = find_upstream(state.proxy_engine.get_upstream_manager(), &id)?;
 
     u.reset_circuit_breaker().await;
+    let is_healthy = u.health_check().await;
 
     let upstream_name = u.config().name.to_string();
 
@@ -661,6 +592,7 @@ pub async fn reset_circuit_breaker(
         correlation_id = ?correlation_id,
         upstream = %upstream_name,
         upstream_id = %id,
+        is_healthy,
         "reset circuit breaker"
     );
 
@@ -669,7 +601,10 @@ pub async fn reset_circuit_breaker(
 
 /// PUT /admin/upstreams/:id/weight
 ///
-/// Updates the load balancing weight for an upstream (dynamic weight adjustment).
+/// Updates the load balancing weight for an upstream. Its health and circuit breaker do not
+/// change.
+///
+/// For an upstream from the configuration file, this lasts until the next restart.
 #[utoipa::path(
     put,
     path = "/admin/upstreams/{id}/weight",
@@ -680,7 +615,7 @@ pub async fn reset_circuit_breaker(
     request_body = crate::admin::types::UpdateWeightRequest,
     responses(
         (status = 200, description = "Weight updated successfully", body = SuccessResponse),
-        (status = 400, description = "Invalid upstream ID or weight"),
+        (status = 400, description = "Invalid weight"),
         (status = 404, description = "Upstream not found")
     )
 )]
@@ -696,41 +631,11 @@ pub async fn update_weight(
     // Validate weight
     validate_weight(request.weight).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
-    let idx: usize = id
-        .parse()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid upstream ID".to_string()))?;
-
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
-
-    let u = upstreams
-        .get(idx)
-        .ok_or((StatusCode::NOT_FOUND, "Upstream not found".to_string()))?;
-
-    // Get the current config and create a new one with updated weight
-    let current_config = u.config();
-    let upstream_name = current_config.name.to_string();
-    let old_weight = current_config.weight;
-    let new_config = prism_core::types::UpstreamConfig {
-        weight: request.weight,
-        url: current_config.url.clone(),
-        ws_url: current_config.ws_url.clone(),
-        name: current_config.name.clone(),
-        chain_id: current_config.chain_id,
-        timeout_seconds: current_config.timeout_seconds,
-        supports_websocket: current_config.supports_websocket,
-        circuit_breaker_threshold: current_config.circuit_breaker_threshold,
-        circuit_breaker_timeout_seconds: current_config.circuit_breaker_timeout_seconds,
-    };
-
-    // Use atomic update to replace the upstream in place
-    let updated = state
-        .proxy_engine
-        .get_upstream_manager()
-        .update_upstream(&upstream_name, new_config);
-
-    if !updated {
-        return Err((StatusCode::NOT_FOUND, "Upstream not found".to_string()));
-    }
+    let manager = state.proxy_engine.get_upstream_manager();
+    let upstream_name = resolve_name(manager, &id).ok_or_else(upstream_not_found)?;
+    let old_weight = manager
+        .set_weight(&upstream_name, request.weight)
+        .ok_or_else(upstream_not_found)?;
 
     // Audit log with before/after weight
     let details = serde_json::json!({
@@ -772,15 +677,7 @@ pub async fn get_latency_distribution(
     Path(id): Path<String>,
     Query(query): Query<TimeRangeQuery>,
 ) -> Result<Json<Vec<LatencyDataPoint>>, (StatusCode, String)> {
-    let idx: usize = id
-        .parse()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid upstream ID".to_string()))?;
-
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
-
-    let upstream = upstreams
-        .get(idx)
-        .ok_or((StatusCode::NOT_FOUND, "Upstream not found".to_string()))?;
+    let upstream = find_upstream(state.proxy_engine.get_upstream_manager(), &id)?;
 
     let upstream_name = upstream.config().name.to_string();
 
@@ -836,15 +733,7 @@ pub async fn get_health_history(
     Path(id): Path<String>,
     Query(params): Query<HealthHistoryQuery>,
 ) -> Result<Json<Vec<HealthHistoryEntry>>, (StatusCode, String)> {
-    let idx: usize = id
-        .parse()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid upstream ID".to_string()))?;
-
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
-
-    let upstream = upstreams
-        .get(idx)
-        .ok_or((StatusCode::NOT_FOUND, "Upstream not found".to_string()))?;
+    let upstream = find_upstream(state.proxy_engine.get_upstream_manager(), &id)?;
 
     let limit = params.limit.unwrap_or(50);
 
@@ -899,15 +788,7 @@ pub async fn get_request_distribution(
     Path(id): Path<String>,
     Query(query): Query<TimeRangeQuery>,
 ) -> Result<Json<Vec<RequestMethodData>>, (StatusCode, String)> {
-    let idx: usize = id
-        .parse()
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid upstream ID".to_string()))?;
-
-    let upstreams = state.proxy_engine.get_upstream_manager().get_all_upstreams();
-
-    let upstream = upstreams
-        .get(idx)
-        .ok_or((StatusCode::NOT_FOUND, "Upstream not found".to_string()))?;
+    let upstream = find_upstream(state.proxy_engine.get_upstream_manager(), &id)?;
 
     let upstream_name = upstream.config().name.to_string();
 
@@ -965,16 +846,15 @@ pub async fn create_upstream(
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
     // Validate input
-    validate_name(&request.name).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    validate_url(&request.url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    validate_url(&request.url, HTTP_SCHEMES).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if let Some(ref ws_url) = request.ws_url {
-        validate_url(ws_url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        validate_url(ws_url, WS_SCHEMES).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
     validate_weight(request.weight).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     // Convert to core request
     let core_request = CoreCreateUpstreamRequest {
-        name: request.name.clone(),
+        name: request.name,
         url: request.url,
         ws_url: request.ws_url,
         weight: request.weight,
@@ -983,9 +863,9 @@ pub async fn create_upstream(
     };
 
     // Create dynamic upstream
-    let dynamic_config = state
-        .proxy_engine
-        .get_upstream_manager()
+    let manager = state.proxy_engine.get_upstream_manager();
+    reject_used_name(manager, &core_request.name)?;
+    let dynamic_config = manager
         .add_dynamic_upstream(core_request)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
 
@@ -1031,7 +911,8 @@ pub async fn create_upstream(
         (status = 200, description = "Upstream updated", body = UpstreamResponse),
         (status = 400, description = "Invalid request"),
         (status = 403, description = "Cannot modify config-based upstream"),
-        (status = 404, description = "Upstream not found")
+        (status = 404, description = "Upstream not found"),
+        (status = 409, description = "Upstream name conflicts")
     )
 )]
 pub async fn update_upstream(
@@ -1044,27 +925,20 @@ pub async fn update_upstream(
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
     // Validate optional fields if provided
-    if let Some(ref name) = request.name {
-        validate_name(name).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-    }
     if let Some(ref url) = request.url {
-        validate_url(url).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        validate_url(url, HTTP_SCHEMES).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
     if let Some(weight) = request.weight {
         validate_weight(weight).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
 
-    // Check if this is a config-based upstream
     let manager = state.proxy_engine.get_upstream_manager();
-    let registry = manager.get_dynamic_registry();
+    let id = find_dynamic_upstream(manager, &id)?;
 
-    // Verify it exists and is a dynamic upstream
-    if registry.get(&id).is_none() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            "Dynamic upstream not found. Config-based upstreams cannot be modified via API."
-                .to_string(),
-        ));
+    if let Some(name) = request.name.as_deref() {
+        if resolve_name(manager, &id).as_deref() != Some(name) {
+            reject_used_name(manager, name)?;
+        }
     }
 
     // Convert to core request
@@ -1134,18 +1008,8 @@ pub async fn delete_upstream(
     Path(id): Path<String>,
 ) -> Result<Json<SuccessResponse>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
-    // Check if this is a config-based upstream
     let manager = state.proxy_engine.get_upstream_manager();
-    let registry = manager.get_dynamic_registry();
-
-    // Verify it exists and is a dynamic upstream
-    if registry.get(&id).is_none() {
-        return Err((
-            StatusCode::NOT_FOUND,
-            "Dynamic upstream not found. Config-based upstreams cannot be deleted via API."
-                .to_string(),
-        ));
-    }
+    let id = find_dynamic_upstream(manager, &id)?;
 
     // Remove dynamic upstream
     manager.remove_dynamic_upstream(&id).map_err(|e| {

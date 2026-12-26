@@ -66,21 +66,20 @@ impl JsonRpcRequest {
     /// Validates `eth_getLogs` filter parameters.
     ///
     /// Enforces a maximum block range of 10,000 blocks and limits topics to 4 entries
-    /// to prevent resource exhaustion attacks.
+    /// to prevent resource exhaustion attacks. A range that depends on the chain tip is checked
+    /// by [`Self::validate_log_range_at`].
     fn validate_log_filter(filter: &serde_json::Value) -> Result<(), ValidationError> {
         if let Some(obj) = filter.as_object() {
-            if let (Some(from), Some(to)) = (obj.get("fromBlock"), obj.get("toBlock")) {
-                const MAX_BLOCK_RANGE: u64 = 10000;
+            let from_block = Self::parse_block_bound(filter, "fromBlock")?;
+            let to_block = Self::parse_block_bound(filter, "toBlock")?;
 
-                let from_block = Self::parse_block_number(from)?;
-                let to_block = Self::parse_block_number(to)?;
-
+            if let (Some(BlockRef::Number(from_block)), Some(BlockRef::Number(to_block))) =
+                (from_block, to_block)
+            {
                 let range = to_block
                     .checked_sub(from_block)
                     .ok_or(ValidationError::InvalidBlockRange { from_block, to_block })?;
-                if range > MAX_BLOCK_RANGE {
-                    return Err(ValidationError::BlockRangeTooLarge(range));
-                }
+                Self::check_block_range(range)?;
             }
 
             if let Some(topics) = obj.get("topics") {
@@ -90,6 +89,62 @@ impl JsonRpcRequest {
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Applies the block range limit to an `eth_getLogs` filter that uses block tags or leaves out
+    /// a bound, which means the latest block.
+    ///
+    /// Pass 0 for a block that is not known yet. A range that depends on it is not checked, and
+    /// neither is the order of the bounds, because the known blocks can be slightly outdated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ValidationError::BlockRangeTooLarge`] if the range exceeds the limit.
+    pub fn validate_log_range_at(
+        &self,
+        latest_block: u64,
+        finalized_block: u64,
+    ) -> Result<(), ValidationError> {
+        if self.method != "eth_getLogs" {
+            return Ok(());
+        }
+        let Some(filter) = self.params.as_ref().and_then(|params| params.get(0)) else {
+            return Ok(());
+        };
+        if !filter.is_object() || filter.get("blockHash").is_some_and(|hash| !hash.is_null()) {
+            return Ok(());
+        }
+
+        let resolve =
+            |bound: Option<BlockRef>| match bound.unwrap_or(BlockRef::Tag(BlockTag::Latest)) {
+                BlockRef::Number(number) => Some(number),
+                BlockRef::Tag(BlockTag::Earliest) => Some(0),
+                BlockRef::Tag(BlockTag::Latest | BlockTag::Pending) => {
+                    Some(latest_block).filter(|block| *block > 0)
+                }
+                // The safe block is at least as new as the finalized one.
+                BlockRef::Tag(BlockTag::Safe | BlockTag::Finalized) => {
+                    Some(finalized_block).filter(|block| *block > 0)
+                }
+            };
+
+        let from_block = resolve(Self::parse_block_bound(filter, "fromBlock")?);
+        let to_block = resolve(Self::parse_block_bound(filter, "toBlock")?);
+        match (from_block, to_block) {
+            (Some(from_block), Some(to_block)) => {
+                Self::check_block_range(to_block.saturating_sub(from_block))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn check_block_range(range: u64) -> Result<(), ValidationError> {
+        const MAX_BLOCK_RANGE: u64 = 10000;
+
+        if range > MAX_BLOCK_RANGE {
+            return Err(ValidationError::BlockRangeTooLarge(range));
         }
         Ok(())
     }
@@ -118,24 +173,23 @@ impl JsonRpcRequest {
         Ok(())
     }
 
-    /// Parses a block number from JSON-RPC parameter format.
+    /// Parses `fromBlock` or `toBlock` of a log filter, or returns `None` if it is not set.
     ///
     /// Supports hex strings (0x prefix), decimal strings, and block tags.
-    /// Block tags "latest", "pending", "safe", and "finalized" map to `u64::MAX`, "earliest" maps
-    /// to 0.
-    fn parse_block_number(value: &serde_json::Value) -> Result<u64, ValidationError> {
+    fn parse_block_bound(
+        filter: &serde_json::Value,
+        name: &str,
+    ) -> Result<Option<BlockRef>, ValidationError> {
+        let Some(value) = filter.get(name).filter(|value| !value.is_null()) else {
+            return Ok(None);
+        };
         let s = value
             .as_str()
-            .ok_or_else(|| ValidationError::InvalidBlockParameter(format!("{value:?}")))?;
+            .ok_or_else(|| ValidationError::InvalidBlockParameter(value.to_string()))?;
 
-        match BlockParameter::parse(s) {
-            Ok(BlockRef::Number(n)) => Ok(n),
-            Ok(BlockRef::Tag(
-                BlockTag::Latest | BlockTag::Pending | BlockTag::Safe | BlockTag::Finalized,
-            )) => Ok(u64::MAX),
-            Ok(BlockRef::Tag(BlockTag::Earliest)) => Ok(0),
-            Err(_) => Err(ValidationError::InvalidBlockParameter(s.to_string())),
-        }
+        BlockParameter::parse(s)
+            .map(Some)
+            .map_err(|_| ValidationError::InvalidBlockParameter(s.to_string()))
     }
 }
 
@@ -283,6 +337,39 @@ mod tests {
 
         let result = request.validate();
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_log_range_with_block_tags() {
+        let check = |filter: serde_json::Value, latest, finalized| {
+            let request = test_req("eth_getLogs", Some(serde_json::json!([filter])));
+            request
+                .validate()
+                .and_then(|()| request.validate_log_range_at(latest, finalized))
+        };
+        let from_100_to_latest = serde_json::json!({"fromBlock": "0x64", "toBlock": "latest"});
+
+        assert!(check(from_100_to_latest.clone(), 10_100, 0).is_ok());
+        assert!(matches!(
+            check(from_100_to_latest.clone(), 10_101, 0),
+            Err(ValidationError::BlockRangeTooLarge(10_001))
+        ));
+        assert!(check(from_100_to_latest.clone(), 0, 0).is_ok(), "the tip is not known yet");
+        assert!(check(from_100_to_latest, 90, 0).is_ok(), "the known tip can be outdated");
+
+        let since_finalized = serde_json::json!({"fromBlock": "finalized"});
+        assert!(check(since_finalized.clone(), 50_000, 49_936).is_ok());
+        assert!(check(since_finalized.clone(), 50_000, 0).is_ok());
+        assert!(check(since_finalized, 50_000, 10).is_err());
+
+        let by_hash = serde_json::json!({"blockHash": format!("0x{:064x}", 1)});
+        assert!(check(by_hash, 50_000, 0).is_ok());
+        for bound in [serde_json::json!("newest"), serde_json::json!(5)] {
+            assert!(matches!(
+                check(serde_json::json!({"toBlock": bound}), 50_000, 0),
+                Err(ValidationError::InvalidBlockParameter(_))
+            ));
+        }
     }
 
     #[tokio::test]

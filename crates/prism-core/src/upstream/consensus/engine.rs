@@ -5,20 +5,35 @@
 //! implemented in the [`super::quorum`] module.
 
 use super::{
-    config::{ConsensusConfig, LowParticipantsBehavior},
+    config::{ConsensusConfig, DisputeBehavior, FailureBehavior, LowParticipantsBehavior},
     quorum,
-    types::{ConsensusMetadata, ConsensusResult, ResponseGroup, ResponseType, SelectionMethod},
+    types::{ConsensusResult, SelectionMethod},
     validation,
 };
 use crate::{
     types::{JsonRpcRequest, JsonRpcResponse},
-    upstream::{endpoint::UpstreamEndpoint, errors::UpstreamError, scoring::ScoringEngine},
+    upstream::{
+        endpoint::UpstreamEndpoint,
+        errors::UpstreamError,
+        router::{asks_for_head, extract_block_number},
+        scoring::ScoringEngine,
+    },
 };
-use std::{sync::Arc, time::Instant};
-use tokio::sync::{RwLock, Semaphore};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::{
+    sync::{RwLock, Semaphore},
+    task::JoinSet,
+};
 use tracing::{debug, info, warn};
 
 use crate::upstream::misbehavior::MisbehaviorTracker;
+
+/// How long to wait for upstreams whose answer cannot change the result anymore. Their answer is
+/// still useful to find out if they disagree.
+const STRAGGLER_WAIT: Duration = Duration::from_millis(500);
 
 pub struct ConsensusEngine {
     config: Arc<RwLock<ConsensusConfig>>,
@@ -124,18 +139,16 @@ impl ConsensusEngine {
     /// Acquires a permit from the backpressure semaphore before executing.
     /// This prevents overwhelming upstreams during traffic spikes.
     ///
+    /// The outcome of every query is recorded in the scoring engine.
+    ///
     /// # Errors
     ///
     /// Returns `UpstreamError` variants:
-    /// - `Timeout`: Backpressure semaphore acquisition timed out (high load)
-    /// - `NoHealthyUpstreams`: All upstreams excluded (sitting out) or unhealthy
-    /// - `ConsensusFailure`: Quorum not reached after querying upstreams
-    /// - `RpcError`: Upstream returned JSON-RPC error (rare in consensus path)
-    ///
-    /// Error handling strategy:
-    /// - `Timeout`: Caller should retry with backoff or return error to client
-    /// - `NoHealthyUpstreams`: Fallback to non-consensus path if allowed
-    /// - `ConsensusFailure`: Log dispute, consider returning most common response
+    /// - `Timeout`: No permit was available, or no upstream answered in time
+    /// - `NoHealthyUpstreams`: All upstreams are sitting out, or all of them failed
+    /// - `ConsensusFailure`: Not enough upstreams, or no quorum, and the configuration asks for an
+    ///   error in this case
+    /// - `RpcError`: The upstreams rejected the request
     pub async fn execute_consensus(
         &self,
         request: Arc<JsonRpcRequest>,
@@ -147,11 +160,11 @@ impl ConsensusEngine {
         // This prevents blocking config updates during long-running consensus queries
         // (which include network calls that can take seconds under timeout).
         // The per-query allocation (~200 bytes) is acceptable vs lock contention.
-        let config = self.config.read().await.clone();
+        let mut config = self.config.read().await.clone();
 
         // Acquire backpressure permit with timeout to prevent unbounded queue growth
         let _permit = tokio::time::timeout(
-            std::time::Duration::from_secs(config.timeout_seconds),
+            Duration::from_secs(config.timeout_seconds),
             self.query_semaphore.acquire(),
         )
         .await
@@ -169,249 +182,204 @@ impl ConsensusEngine {
         })?;
 
         // Filter out upstreams currently in sit-out due to misbehavior
-        let available_upstreams = self.filter_available_upstreams(upstreams).await;
+        let mut upstreams = self.filter_available_upstreams(upstreams).await;
 
-        if available_upstreams.is_empty() {
+        if upstreams.is_empty() {
             return Err(UpstreamError::NoHealthyUpstreams);
         }
 
-        if available_upstreams.len() < config.min_count {
-            return self
-                .handle_low_participants(
-                    request,
-                    &available_upstreams,
-                    &config,
-                    scoring_engine,
-                    start,
-                )
-                .await;
+        let mut only_leader = false;
+        if upstreams.len() < config.min_count {
+            match config.low_participants_behavior {
+                LowParticipantsBehavior::ReturnError => {
+                    return Err(UpstreamError::ConsensusFailure(format!(
+                        "Insufficient upstreams: {} available, {} required",
+                        upstreams.len(),
+                        config.min_count
+                    )));
+                }
+                LowParticipantsBehavior::OnlyBlockHeadLeader => {
+                    upstreams = self
+                        .select_block_head_leader(&upstreams, scoring_engine)
+                        .into_iter()
+                        .collect();
+                    only_leader = true;
+                }
+                LowParticipantsBehavior::AcceptAvailable => {}
+            }
         }
-
-        let query_count = config.max_count.min(available_upstreams.len());
-        let selected_upstreams = &available_upstreams[..query_count];
+        upstreams.truncate(config.max_count);
 
         debug!(
             method = %request.method,
-            upstream_count = query_count,
+            upstream_count = upstreams.len(),
             "executing consensus query"
         );
 
-        let results =
-            self.query_upstreams(Arc::clone(&request), selected_upstreams, &config).await?;
-        let (successes, _failures) = Self::process_query_results(results, &config)?;
-        let consensus_result = self
-            .find_consensus_and_penalize(successes, scoring_engine, &config, &request.method)
-            .await?;
+        let results = Self::query_upstreams(&request, &upstreams, scoring_engine, &config).await;
+        let any_failed = results.iter().any(|result| !matches!(result, Some((_, Ok(_)))));
+        let (successes, _) = validation::process_query_results(results, &config)?;
 
-        let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        if any_failed &&
+            matches!(config.failure_behavior, FailureBehavior::UseHighestScore) &&
+            !matches!(config.dispute_behavior, DisputeBehavior::ReturnError)
+        {
+            config.dispute_behavior = DisputeBehavior::PreferHighestScore;
+        }
 
-        Ok(ConsensusResult {
-            metadata: ConsensusMetadata { duration_ms, ..consensus_result.metadata },
-            ..consensus_result
-        })
+        let mut result = if only_leader {
+            // There is nothing to compare, so this is not a dispute
+            let accept = ConsensusConfig {
+                dispute_behavior: DisputeBehavior::PreferBlockHeadLeader,
+                prefer_non_empty: false,
+                ..config
+            };
+            quorum::find_consensus(successes, &accept, &request.method, |_| 0.0)?
+        } else {
+            let result = quorum::find_consensus(successes, &config, &request.method, |name| {
+                Self::rank(name, config.dispute_behavior, scoring_engine)
+            })?;
+            self.penalize(&result, &request, scoring_engine, &config).await;
+            result
+        };
+
+        result.metadata.duration_ms =
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(result)
     }
 
-    /// Handles the case when there are insufficient upstreams for consensus.
+    /// Queries multiple upstreams in parallel.
     ///
-    /// Applies the configured `LowParticipantsBehavior` strategy to determine
-    /// whether to return an error, query only the block head leader, or proceed
-    /// with the available upstreams.
-    async fn handle_low_participants(
-        &self,
-        request: Arc<JsonRpcRequest>,
+    /// Waits for all answers, but not longer than the configured timeout, and only for
+    /// [`STRAGGLER_WAIT`] once the missing answers cannot change the result anymore. The result is
+    /// `None` for upstreams that did not answer by then, and has the order of the upstreams.
+    async fn query_upstreams(
+        request: &Arc<JsonRpcRequest>,
         upstreams: &[Arc<UpstreamEndpoint>],
-        config: &ConsensusConfig,
         scoring_engine: &Arc<ScoringEngine>,
-        start: Instant,
-    ) -> Result<ConsensusResult, UpstreamError> {
-        match config.low_participants_behavior {
-            LowParticipantsBehavior::ReturnError => Err(UpstreamError::ConsensusFailure(format!(
-                "Insufficient upstreams: {} available, {} required",
-                upstreams.len(),
-                config.min_count
-            ))),
-            LowParticipantsBehavior::OnlyBlockHeadLeader => {
-                let leader = self.select_block_head_leader(upstreams, scoring_engine);
-                let Some(upstream) = leader else {
-                    return Err(UpstreamError::NoHealthyUpstreams);
-                };
+        config: &ConsensusConfig,
+    ) -> Vec<Option<(Arc<str>, Result<JsonRpcResponse, UpstreamError>)>> {
+        let mut deadline =
+            tokio::time::Instant::now() + Duration::from_secs(config.timeout_seconds);
 
-                let response = upstream.send_request(&request).await?;
-                let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let response_type = ResponseType::from_response(&response);
+        let mut queries = JoinSet::new();
+        for (index, upstream) in upstreams.iter().enumerate() {
+            let request = Arc::clone(request);
+            let upstream = Arc::clone(upstream);
+            let scoring_engine = Arc::clone(scoring_engine);
+            queries.spawn(async move {
+                (index, Self::query_upstream(&upstream, &request, &scoring_engine).await)
+            });
+        }
 
-                Ok(ConsensusResult {
-                    response: response.clone(),
-                    agreement_count: 1,
-                    total_queried: 1,
-                    consensus_achieved: false,
-                    disagreeing_upstreams: vec![],
-                    metadata: ConsensusMetadata {
-                        selection_method: SelectionMethod::BlockHeadLeader,
-                        response_groups: vec![ResponseGroup {
-                            response_hash: Self::hash_response(&response),
-                            upstreams: vec![Arc::clone(&upstream.config().name)],
-                            count: 1,
-                            response_type,
-                            response_size: Self::calculate_response_size(&response),
-                            response,
-                        }],
-                        duration_ms,
-                    },
-                    response_type,
-                })
+        let mut results: Vec<_> = upstreams.iter().map(|_| None).collect();
+        let mut votes = quorum::Votes::new(config, &request.method);
+
+        while let Ok(Some(finished)) = tokio::time::timeout_at(deadline, queries.join_next()).await
+        {
+            let Ok((index, result)) = finished else { continue };
+            if let Ok(response) = &result {
+                votes.add(response);
             }
-            LowParticipantsBehavior::AcceptAvailable => {
-                // Continue with normal consensus logic using available upstreams
-                let query_count = config.max_count.min(upstreams.len());
-                let selected_upstreams = &upstreams[..query_count];
-                let results =
-                    self.query_upstreams(Arc::clone(&request), selected_upstreams, config).await?;
-                let (successes, _failures) = Self::process_query_results(results, config)?;
-                let consensus_result = self
-                    .find_consensus_and_penalize(successes, scoring_engine, config, &request.method)
-                    .await?;
+            results[index] = Some((Arc::clone(&upstreams[index].config().name), result));
 
-                let duration_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-                Ok(ConsensusResult {
-                    metadata: ConsensusMetadata { duration_ms, ..consensus_result.metadata },
-                    ..consensus_result
-                })
+            // With `ReturnError`, every missing answer can still turn the result into an error
+            if votes.is_decided(queries.len()) &&
+                !matches!(config.failure_behavior, FailureBehavior::ReturnError)
+            {
+                deadline = deadline.min(tokio::time::Instant::now() + STRAGGLER_WAIT);
             }
         }
-    }
 
-    /// Queries multiple upstreams in parallel with a timeout.
-    ///
-    /// Sends the request to each upstream and waits for all responses
-    /// or until the configured timeout is reached.
-    async fn query_upstreams(
-        &self,
-        request: Arc<JsonRpcRequest>,
-        upstreams: &[Arc<UpstreamEndpoint>],
-        config: &ConsensusConfig,
-    ) -> Result<Vec<Option<(Arc<str>, Result<JsonRpcResponse, UpstreamError>)>>, UpstreamError>
-    {
-        let futures: Vec<_> = upstreams
-            .iter()
-            .map(|upstream| {
-                let req = Arc::clone(&request);
-                let up = upstream.clone();
-                async move {
-                    let name = Arc::clone(&up.config().name);
-                    match up.send_request(&req).await {
-                        Ok(resp) => Some((name, Ok(resp))),
-                        Err(e) => Some((name, Err(e))),
-                    }
-                }
-            })
-            .collect();
-
-        let timeout = std::time::Duration::from_secs(config.timeout_seconds);
-        tokio::time::timeout(timeout, futures_util::future::join_all(futures))
-            .await
-            .map_err(|_| UpstreamError::Timeout)
-    }
-
-    /// Processes query results, separating successes from failures.
-    ///
-    /// Returns successful responses or an error based on the configured
-    /// `FailureBehavior` if all queries failed.
-    ///
-    /// The return type `(Vec<(Arc<str>, JsonRpcResponse)>, Vec<Arc<str>>)` represents
-    /// `(successes, failures)` where each success pairs an upstream name with its response.
-    /// A type alias would obscure this semantic meaning at call sites where tuple
-    /// destructuring makes the intent clear: `let (successes, failures) = ...`.
-    #[allow(clippy::type_complexity)]
-    fn process_query_results(
-        results: Vec<Option<(Arc<str>, Result<JsonRpcResponse, UpstreamError>)>>,
-        config: &ConsensusConfig,
-    ) -> Result<(Vec<(Arc<str>, JsonRpcResponse)>, Vec<Arc<str>>), UpstreamError> {
-        validation::process_query_results(results, config)
-    }
-
-    /// Finds consensus among responses and applies penalties to disagreeing upstreams.
-    ///
-    /// Analyzes response groups to determine consensus, records errors in the scoring
-    /// system, and tracks disputes in the misbehavior tracker (if enabled).
-    ///
-    /// # Penalty System (Intentional Multi-Layer Design)
-    ///
-    /// Disagreeing upstreams receive TWO complementary penalties:
-    ///
-    /// 1. **Scoring penalty** (`record_error`): Reduces the upstream's score, making it less likely
-    ///    to be selected for future requests. This is a "soft" penalty that affects selection
-    ///    probability but doesn't exclude the upstream.
-    ///
-    /// 2. **Misbehavior tracking** (`record_disputes`): Tracks dispute count toward a sit-out
-    ///    threshold. After exceeding the threshold, the upstream is temporarily excluded from
-    ///    consensus queries. This is a "hard" penalty for repeated offenses.
-    ///
-    /// This multi-layer approach provides defense-in-depth:
-    /// - Minor/occasional disagreements: Reduced selection probability (scoring)
-    /// - Repeated/persistent disagreements: Temporary exclusion (sit-out)
-    ///
-    /// The penalties are additive by design - scoring affects all requests while
-    /// misbehavior tracking only triggers after a threshold is exceeded.
-    async fn find_consensus_and_penalize(
-        &self,
-        successes: Vec<(Arc<str>, JsonRpcResponse)>,
-        scoring_engine: &Arc<ScoringEngine>,
-        config: &ConsensusConfig,
-        method: &str,
-    ) -> Result<ConsensusResult, UpstreamError> {
-        let consensus_result = self.find_consensus(successes, method).await?;
-
-        // Apply multi-layer penalties to disagreeing upstreams (see doc comment above)
-        for upstream_name in &consensus_result.disagreeing_upstreams {
-            // Layer 1: Soft penalty - reduce selection score
-            scoring_engine.record_error(upstream_name);
+        if !queries.is_empty() {
             debug!(
-                upstream = %upstream_name,
-                penalty = config.disagreement_penalty,
-                "penalizing disagreeing upstream (scoring)"
+                method = %request.method,
+                missing = queries.len(),
+                "not all upstreams answered the consensus query in time"
             );
         }
+        // The other queries end by their own timeout. Without this they would be cancelled, and
+        // nothing would notice that these upstreams do not answer.
+        queries.detach_all();
+        results
+    }
 
-        // Layer 2: Hard penalty tracking - toward sit-out threshold
-        if !consensus_result.disagreeing_upstreams.is_empty() {
-            self.record_disputes(&consensus_result.disagreeing_upstreams, method).await;
+    /// Queries one upstream and records the outcome for its score.
+    async fn query_upstream(
+        upstream: &Arc<UpstreamEndpoint>,
+        request: &JsonRpcRequest,
+        scoring_engine: &ScoringEngine,
+    ) -> Result<JsonRpcResponse, UpstreamError> {
+        let name = &upstream.config().name;
+        let start = Instant::now();
+        let result = upstream.send_request(request).await;
+        scoring_engine.record_result(name, start.elapsed(), &result);
+
+        match &result {
+            // The chain tip is only updated for the selected answer
+            Ok(response) => {
+                if let Some(block) = extract_block_number(request, response) {
+                    scoring_engine.observe_block(name, block, asks_for_head(request));
+                }
+            }
+            Err(e) if e.is_timeout() => {
+                let upstream = Arc::clone(upstream);
+                tokio::spawn(async move { upstream.health_check().await });
+            }
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Returns how much an upstream is trusted if there is no consensus.
+    #[allow(clippy::cast_precision_loss)]
+    fn rank(name: &str, dispute_behavior: DisputeBehavior, scoring_engine: &ScoringEngine) -> f64 {
+        match dispute_behavior {
+            DisputeBehavior::PreferBlockHeadLeader => {
+                scoring_engine.get_metrics(name).map_or(0.0, |(_, _, _, block, _)| block as f64)
+            }
+            DisputeBehavior::PreferHighestScore => {
+                scoring_engine.get_score(name).map_or(0.0, |score| score.composite_score)
+            }
+            DisputeBehavior::ReturnError | DisputeBehavior::AcceptAnyValid => 0.0,
+        }
+    }
+
+    /// Penalizes upstreams whose answer differs from the consensus.
+    ///
+    /// Disagreeing upstreams receive two complementary penalties:
+    ///
+    /// 1. **Scoring penalty** (`record_error`): Counts as a failed request and reduces the score,
+    ///    which makes it less likely that the upstream is selected. Off if `disagreement_penalty`
+    ///    is 0.
+    ///
+    /// 2. **Misbehavior tracking** (`record_disputes`): After `dispute_threshold` disputes, the
+    ///    upstream is temporarily excluded from consensus queries.
+    ///
+    /// Without a quorum nothing shows which upstream is wrong, so nobody is penalized. The same
+    /// applies to requests for the latest block: correct upstreams see new blocks at different
+    /// times.
+    async fn penalize(
+        &self,
+        result: &ConsensusResult,
+        request: &JsonRpcRequest,
+        scoring_engine: &ScoringEngine,
+        config: &ConsensusConfig,
+    ) {
+        if result.disagreeing_upstreams.is_empty() ||
+            !matches!(result.metadata.selection_method, SelectionMethod::Consensus) ||
+            asks_for_head(request)
+        {
+            return;
         }
 
-        Ok(consensus_result)
-    }
-
-    /// Finds consensus among successful responses.
-    ///
-    /// Delegates to [`quorum::find_consensus`] for the core algorithm.
-    /// The `method` parameter is used to look up per-method `ignore_fields` configuration
-    /// for filtering out chain-specific or timing-sensitive fields from response hashing.
-    pub(crate) async fn find_consensus(
-        &self,
-        responses: Vec<(Arc<str>, JsonRpcResponse)>,
-        method: &str,
-    ) -> Result<ConsensusResult, UpstreamError> {
-        let config = self.config.read().await.clone();
-        quorum::find_consensus(responses, &config, method)
-    }
-
-    /// Calculates the approximate size of a response in bytes.
-    ///
-    /// Delegates to [`quorum::calculate_response_size`].
-    fn calculate_response_size(response: &JsonRpcResponse) -> usize {
-        quorum::calculate_response_size(response)
-    }
-
-    /// Computes a hash of a JSON-RPC response for comparison.
-    pub(crate) fn hash_response(response: &JsonRpcResponse) -> u64 {
-        quorum::hash_response(response)
-    }
-
-    /// Checks if two responses match.
-    #[must_use]
-    pub(crate) fn responses_match(resp1: &JsonRpcResponse, resp2: &JsonRpcResponse) -> bool {
-        quorum::responses_match(resp1, resp2)
+        if config.disagreement_penalty > 0.0 {
+            for upstream_name in &result.disagreeing_upstreams {
+                scoring_engine.record_error(upstream_name);
+                debug!(upstream = %upstream_name, "penalizing disagreeing upstream (scoring)");
+            }
+        }
+        self.record_disputes(&result.disagreeing_upstreams, &request.method).await;
     }
 
     /// Selects the upstream with the highest block number.

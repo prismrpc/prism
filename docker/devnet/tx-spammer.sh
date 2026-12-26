@@ -19,8 +19,9 @@ R5="0x9965507D1a55bcC2695C58ba16FB37d819B0A4dc"
 MIN_TX_PER_BLOCK="${MIN_TX_PER_BLOCK:-1}"
 MAX_TX_PER_BLOCK="${MAX_TX_PER_BLOCK:-5}"
 
+# Writes to stderr, because the output of some functions is their result
 log() {
-    echo "[$(date '+%H:%M:%S')] $1"
+    echo "[$(date '+%H:%M:%S')] $1" >&2
 }
 
 # Random number generator
@@ -75,7 +76,7 @@ TOML
     cd /tmp/contracts
     
     rm -rf out cache
-    forge build --root . >/dev/null 2>&1
+    forge build --root . >/dev/null 2>&1 || log "WARNING: Failed to compile contract"
     
     log "Deploying contract..."
     DEPLOY_OUT=$(forge create --rpc-url "$RPC_URL" --private-key "$PRIVATE_KEY" --broadcast --root . TestToken.sol:TestToken --constructor-args "1000000000000000000000000000" 2>&1) || true
@@ -143,6 +144,7 @@ main() {
     TOTAL_ETH=0
     TOTAL_ERC20=0
     TOTAL_MINT=0
+    TOTAL_FAILED=0
     TOTAL_BLOCKS=0
     LAST_BLOCK=$(get_block_number)
     
@@ -181,19 +183,27 @@ main() {
             if [ $TX_TYPE -le 40 ]; then
                 if send_eth "$RECV"; then
                     TOTAL_ETH=$((TOTAL_ETH + 1))
+                else
+                    TOTAL_FAILED=$((TOTAL_FAILED + 1))
                 fi
             elif [ $TX_TYPE -le 90 ] && [ -n "$TOKEN" ]; then
                 if send_erc20 "$TOKEN" "$RECV"; then
                     TOTAL_ERC20=$((TOTAL_ERC20 + 1))
+                else
+                    TOTAL_FAILED=$((TOTAL_FAILED + 1))
                 fi
             elif [ -n "$TOKEN" ]; then
                 if send_mint "$TOKEN" "$RECV"; then
                     TOTAL_MINT=$((TOTAL_MINT + 1))
+                else
+                    TOTAL_FAILED=$((TOTAL_FAILED + 1))
                 fi
             else
                 # Fallback to ETH if token not available
                 if send_eth "$RECV"; then
                     TOTAL_ETH=$((TOTAL_ETH + 1))
+                else
+                    TOTAL_FAILED=$((TOTAL_FAILED + 1))
                 fi
             fi
             
@@ -205,7 +215,7 @@ main() {
         
         # Log statistics every 10 blocks
         if [ $((TOTAL_BLOCKS % 10)) -eq 0 ]; then
-            log "Stats after $TOTAL_BLOCKS blocks: ETH=$TOTAL_ETH ERC20=$TOTAL_ERC20 MINT=$TOTAL_MINT"
+            log "Stats after $TOTAL_BLOCKS blocks: ETH=$TOTAL_ETH ERC20=$TOTAL_ERC20 MINT=$TOTAL_MINT FAILED=$TOTAL_FAILED"
         fi
     done
 }

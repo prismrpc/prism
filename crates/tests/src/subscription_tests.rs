@@ -1,0 +1,269 @@
+//! Integration tests for the `newHeads` subscriptions of the runtime.
+//!
+//! A mock provider counts the WebSocket connections it gets, and misbehaves in the ways that
+//! real providers do: it closes connections at once, or rejects the subscription.
+
+use crate::mock_infrastructure::BlockResponseBuilder;
+use futures_util::{SinkExt, StreamExt};
+use prism_core::{
+    config::{AppConfig, CacheConfig, UpstreamProvider, UpstreamsConfig},
+    runtime::{PrismRuntime, PrismRuntimeBuilder},
+    types::{CacheStatus, JsonRpcRequest},
+    upstream::manager::CreateUpstreamRequest,
+};
+use serde_json::{json, Value};
+use std::{
+    future::Future,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::net::{TcpListener, TcpStream};
+use tokio_tungstenite::{tungstenite::Message, WebSocketStream};
+
+/// What a [`Provider`] does once a client has subscribed.
+#[derive(Clone, Copy)]
+enum Behavior {
+    /// Confirms the subscription, announces block 100 and keeps the connection open.
+    Announce,
+    /// Confirms the subscription, announces block 100 and closes the connection.
+    AnnounceAndClose,
+    /// Closes the connection without an answer.
+    Close,
+    /// Rejects the subscription, but keeps the connection open.
+    Reject,
+}
+
+/// A WebSocket provider.
+struct Provider {
+    url: String,
+    connections: Arc<AtomicUsize>,
+    open: Arc<AtomicUsize>,
+}
+
+impl Provider {
+    async fn start(behavior: Behavior) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}/", listener.local_addr().unwrap());
+        let (connections, open) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let counters = (Arc::clone(&connections), Arc::clone(&open));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counters.0.fetch_add(1, Ordering::SeqCst);
+                let open = Arc::clone(&counters.1);
+                tokio::spawn(async move {
+                    let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+                    open.fetch_add(1, Ordering::SeqCst);
+                    serve(&mut socket, behavior).await;
+                    open.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+        Self { url, connections, open }
+    }
+
+    fn connections(&self) -> usize {
+        self.connections.load(Ordering::SeqCst)
+    }
+
+    fn open(&self) -> usize {
+        self.open.load(Ordering::SeqCst)
+    }
+}
+
+async fn serve(socket: &mut WebSocketStream<TcpStream>, behavior: Behavior) {
+    let Some(Ok(Message::Text(request))) = socket.next().await else { return };
+    let request: Value = serde_json::from_str(&request).unwrap();
+    assert_eq!(request["method"], "eth_subscribe");
+
+    let hash = format!("0x{}", "11".repeat(32));
+    let head = json!({"jsonrpc": "2.0", "method": "eth_subscription", "params": {
+        "subscription": "0x1",
+        "result": {"number": "0x64", "hash": hash, "parentHash": hash}
+    }});
+    let confirmation = json!({"jsonrpc": "2.0", "id": request["id"], "result": "0x1"});
+    let rejection = json!({"jsonrpc": "2.0", "id": request["id"], "error": {
+        "code": -32601, "message": "notifications not supported"
+    }});
+    let (messages, close) = match behavior {
+        Behavior::Announce => (vec![confirmation, head], false),
+        Behavior::AnnounceAndClose => (vec![confirmation, head], true),
+        Behavior::Close => (vec![], true),
+        Behavior::Reject => (vec![rejection], false),
+    };
+    for message in messages {
+        let _ = socket.send(Message::Text(message.to_string().into())).await;
+    }
+    if close {
+        let _ = socket.close(None).await;
+        return;
+    }
+    while let Some(Ok(_)) = socket.next().await {}
+}
+
+/// Starts a runtime with one provider. No HTTP requests are answered.
+fn start_runtime(ws_url: Option<&str>) -> PrismRuntime {
+    start_runtime_with("http://127.0.0.1:9/", ws_url, true)
+}
+
+fn start_runtime_with(https_url: &str, ws_url: Option<&str>, cache_enabled: bool) -> PrismRuntime {
+    PrismRuntimeBuilder::new()
+        .with_config(AppConfig {
+            upstreams: UpstreamsConfig {
+                providers: vec![UpstreamProvider {
+                    name: "provider".to_string(),
+                    chain_id: 1,
+                    https_url: https_url.to_string(),
+                    wss_url: ws_url.map(String::from),
+                    weight: 1,
+                    timeout_seconds: 1,
+                    circuit_breaker_threshold: 2,
+                    circuit_breaker_timeout_seconds: 1,
+                }],
+            },
+            cache: CacheConfig { enabled: cache_enabled, ..Default::default() },
+            ..Default::default()
+        })
+        .enable_websocket_subscriptions()
+        .build()
+        .unwrap()
+}
+
+/// Waits up to 5 seconds until the condition is met.
+async fn eventually(what: &str, condition: impl Fn() -> bool) {
+    let met = tokio::time::timeout(Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    assert!(met.await.is_ok(), "timed out: {what}");
+}
+
+async fn within<T>(seconds: u64, what: &str, future: impl Future<Output = T>) -> T {
+    tokio::time::timeout(Duration::from_secs(seconds), future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out: {what}"))
+}
+
+#[tokio::test]
+async fn test_connections_that_close_at_once_are_retried_with_a_growing_delay() {
+    let provider = Provider::start(Behavior::Close).await;
+    let runtime = start_runtime(Some(&provider.url));
+
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    // The first connection, and others after one and three seconds
+    let connections = provider.connections();
+    assert!((2..=3).contains(&connections), "{connections} connections in 3.5 seconds");
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_connection_that_delivered_blocks_is_replaced_soon() {
+    let provider = Provider::start(Behavior::AnnounceAndClose).await;
+    let runtime = start_runtime(Some(&provider.url));
+
+    tokio::time::sleep(Duration::from_millis(3500)).await;
+    // The delay stays at one second, as each connection worked
+    let connections = provider.connections();
+    assert!((3..=4).contains(&connections), "{connections} connections in 3.5 seconds");
+    assert_eq!(runtime.cache_manager().get_current_tip(), 100);
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_rejected_subscription_is_a_failure() {
+    let provider = Provider::start(Behavior::Reject).await;
+    let runtime = start_runtime(Some(&provider.url));
+
+    eventually("no second attempt", || provider.connections() >= 2).await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_provider_added_at_runtime_is_subscribed_to_until_it_is_removed() {
+    let provider = Provider::start(Behavior::Announce).await;
+    let runtime = start_runtime(None);
+    let manager = Arc::clone(runtime.upstream_manager());
+
+    let added = manager
+        .add_dynamic_upstream(CreateUpstreamRequest {
+            name: "added".to_string(),
+            url: "http://127.0.0.1:9/".to_string(),
+            ws_url: Some(provider.url.clone()),
+            weight: 1,
+            chain_id: 1,
+            timeout_seconds: 1,
+        })
+        .unwrap();
+    eventually("no block from the new provider", || {
+        runtime.cache_manager().get_current_tip() == 100
+    })
+    .await;
+    assert_eq!((provider.connections(), provider.open()), (1, 1));
+
+    manager.remove_dynamic_upstream(&added.id).unwrap();
+    eventually("the connection is still open", || provider.open() == 0).await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_shutdown_closes_connections() {
+    let provider = Provider::start(Behavior::Announce).await;
+    let runtime = start_runtime(Some(&provider.url));
+    eventually("no connection", || provider.open() == 1).await;
+
+    within(2, "shutdown", runtime.shutdown()).await;
+    eventually("the connection is still open", || provider.open() == 0).await;
+    assert_eq!(provider.connections(), 1);
+}
+
+#[tokio::test]
+async fn test_cache_can_be_disabled() {
+    let hash = format!("0x{}", "11".repeat(32));
+    let block = BlockResponseBuilder::new(100).with_hash(&hash).with_parent_hash(&hash).build();
+    for enabled in [true, false] {
+        let requests = Arc::new(AtomicUsize::new(0));
+        let mut http = mockito::Server::new_async().await;
+        let body = json!({"jsonrpc": "2.0", "id": 1, "result": block}).to_string();
+        let counter = Arc::clone(&requests);
+        http.mock("POST", "/")
+            .match_body(mockito::Matcher::Regex("eth_getBlockByNumber".into()))
+            .with_body_from_request(move |_| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                body.clone().into()
+            })
+            .create_async()
+            .await;
+        let provider = Provider::start(Behavior::Announce).await;
+        let runtime = start_runtime_with(&http.url(), Some(&provider.url), enabled);
+
+        // An announced block is only fetched in advance to be cached
+        eventually("no block", || runtime.cache_manager().get_current_tip() == 100).await;
+        if enabled {
+            eventually("the block is not cached", || {
+                runtime.cache_manager().get_header_by_number(100).is_some()
+            })
+            .await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), usize::from(enabled));
+
+        for _ in 0..2 {
+            let request =
+                JsonRpcRequest::new("eth_getBlockByNumber", Some(json!(["0x64", false])), json!(1));
+            let response = runtime.proxy_engine().process_request(request).await.unwrap();
+            assert_eq!(response.result.unwrap()["hash"], json!(hash));
+            let expected = if enabled {
+                CacheStatus::Full
+            } else {
+                CacheStatus::Miss
+            };
+            assert_eq!(response.cache_status, Some(expected));
+        }
+        assert_eq!(requests.load(Ordering::SeqCst), if enabled { 1 } else { 2 });
+        runtime.shutdown().await;
+    }
+}

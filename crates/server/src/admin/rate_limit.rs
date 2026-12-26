@@ -13,6 +13,7 @@ use axum::{
     response::Response,
 };
 use dashmap::DashMap;
+use parking_lot::Mutex;
 use std::{
     net::SocketAddr,
     sync::Arc,
@@ -48,6 +49,8 @@ pub struct RateLimiter {
     max_tokens: u32,
     /// Tokens refilled per second (sustained rate)
     refill_rate: u32,
+    /// When idle clients were last removed
+    last_cleanup: Mutex<Instant>,
 }
 
 /// Internal token bucket state for a single client.
@@ -74,7 +77,12 @@ impl RateLimiter {
     /// ```
     #[must_use]
     pub fn new(max_tokens: u32, refill_rate: u32) -> Self {
-        Self { buckets: DashMap::new(), max_tokens, refill_rate }
+        Self {
+            buckets: DashMap::new(),
+            max_tokens,
+            refill_rate,
+            last_cleanup: Mutex::new(Instant::now()),
+        }
     }
 
     /// Checks if a request from the given key should be allowed.
@@ -92,6 +100,7 @@ impl RateLimiter {
     #[must_use]
     pub fn check(&self, key: &str) -> bool {
         let now = Instant::now();
+        self.cleanup_if_due(now);
 
         let mut bucket = self.buckets.entry(key.to_string()).or_insert_with(|| TokenBucket {
             tokens: f64::from(self.max_tokens),
@@ -115,26 +124,27 @@ impl RateLimiter {
 
     /// Removes idle entries from the rate limiter cache.
     ///
-    /// Should be called periodically from a background task to prevent
-    /// unbounded memory growth. Removes entries that haven't been accessed
-    /// in 5 minutes.
-    ///
-    /// # Example
-    ///
-    /// ```rust,ignore
-    /// // Run cleanup every minute
-    /// tokio::spawn(async move {
-    ///     loop {
-    ///         tokio::time::sleep(Duration::from_secs(60)).await;
-    ///         limiter.cleanup();
-    ///     }
-    /// });
-    /// ```
+    /// Removes entries that haven't been accessed in 5 minutes. [`Self::check`] calls this at most
+    /// once in that time.
     pub fn cleanup(&self) {
-        let cutoff = Instant::now()
-            .checked_sub(Duration::from_secs(RATE_LIMITER_IDLE_TIMEOUT_SECS))
-            .unwrap_or_else(Instant::now);
-        self.buckets.retain(|_, bucket| bucket.last_refill > cutoff);
+        self.remove_idle(Instant::now());
+    }
+
+    fn cleanup_if_due(&self, now: Instant) {
+        {
+            let mut last_cleanup = self.last_cleanup.lock();
+            if now.duration_since(*last_cleanup).as_secs() < RATE_LIMITER_IDLE_TIMEOUT_SECS {
+                return;
+            }
+            *last_cleanup = now;
+        }
+        self.remove_idle(now);
+    }
+
+    fn remove_idle(&self, now: Instant) {
+        let idle_timeout = Duration::from_secs(RATE_LIMITER_IDLE_TIMEOUT_SECS);
+        self.buckets
+            .retain(|_, bucket| now.saturating_duration_since(bucket.last_refill) < idle_timeout);
     }
 
     /// Returns the current number of tracked IP addresses.
@@ -187,6 +197,19 @@ pub async fn rate_limit_middleware(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_idle_clients_are_removed() {
+        let limiter = RateLimiter::new(10, 1);
+        assert!(limiter.check("192.168.1.1"));
+        assert!(limiter.check("192.168.1.2"));
+
+        let start = Instant::now();
+        limiter.cleanup_if_due(start + Duration::from_secs(60));
+        assert_eq!(limiter.tracked_ips_count(), 2);
+        limiter.cleanup_if_due(start + Duration::from_secs(RATE_LIMITER_IDLE_TIMEOUT_SECS + 1));
+        assert_eq!(limiter.tracked_ips_count(), 0);
+    }
 
     #[test]
     fn test_rate_limiter_allows_within_burst() {

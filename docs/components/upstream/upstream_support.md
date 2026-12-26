@@ -299,13 +299,14 @@ HttpError(u16, String)
 - `504`: Gateway timeout
 
 **Handling**:
-- 429: Implement backoff, don't count as circuit breaker failure
-- 5xx: Count as failure, may indicate provider issues
+- 429: Avoid the provider for a moment, don't count as circuit breaker failure
+- 400, 413, 422: Caused by the request, don't count as failure
+- All others: Count as failure
 
 #### RPC Error
 ```rust
 #[error("RPC error: {0}")]
-RpcError(i32, String)
+RpcError(i32, String, Option<Value>)
 ```
 **Location**: Lines 11-12
 
@@ -328,6 +329,7 @@ RpcError(i32, String)
 - Parse errors (-32700): May indicate serialization issues
 - Invalid request (-32600, -32601, -32602): Client error, don't fail circuit
 - Internal errors (-32603): Provider issue, count as failure
+- Reverts, missing data, ranges that are too large and unknown errors: Don't count as failure
 
 #### Network Error
 ```rust
@@ -481,21 +483,11 @@ match upstream_call().await {
         Ok(response)
     }
     Err(e) => {
-        match e {
-            UpstreamError::CircuitBreakerOpen => {
-                // Already rejected, don't call on_failure
-                Err(e)
-            }
-            UpstreamError::InvalidRequest(_) => {
-                // Client error, don't penalize circuit breaker
-                Err(e)
-            }
-            _ => {
-                // Real failure, record it
-                circuit_breaker.on_failure().await;
-                Err(e)
-            }
+        // Client errors, rate limits and rejected requests are not failures
+        if e.should_penalize_upstream() {
+            circuit_breaker.on_failure().await;
         }
+        Err(e)
     }
 }
 ```
@@ -527,7 +519,7 @@ fn is_client_error(error: &UpstreamError) -> bool {
     matches!(
         error,
         UpstreamError::InvalidRequest(_)
-        | UpstreamError::RpcError(-32600..=-32602, _)
+        | UpstreamError::RpcError(-32600..=-32602, ..)
     )
 }
 ```
@@ -791,8 +783,8 @@ fn categorize_error(err: &UpstreamError) -> &'static str {
         UpstreamError::ConnectionFailed(_) => "connection_failed",
         UpstreamError::HttpError(status, _) if *status >= 400 && *status < 500 => "client_error",
         UpstreamError::HttpError(status, _) if *status >= 500 => "server_error",
-        UpstreamError::RpcError(code, _) if *code >= -32699 && *code <= -32600 => "rpc_client_error",
-        UpstreamError::RpcError(_, _) => "rpc_server_error",
+        UpstreamError::RpcError(code, ..) if *code >= -32699 && *code <= -32600 => "rpc_client_error",
+        UpstreamError::RpcError(..) => "rpc_server_error",
         UpstreamError::Network(_) => "network_error",
         UpstreamError::InvalidResponse(_) => "invalid_response",
         UpstreamError::NoHealthyUpstreams => "no_upstreams",
@@ -834,7 +826,7 @@ Each `CircuitBreaker` instance consumes minimal memory:
 `UpstreamError` variants containing `String` allocate heap memory:
 - `ConnectionFailed(String)`
 - `HttpError(u16, String)`
-- `RpcError(i32, String)`
+- `RpcError(i32, String, Option<Value>)`
 - `InvalidResponse(String)`
 - `InvalidRequest(String)`
 - `ConcurrencyLimit(String)`

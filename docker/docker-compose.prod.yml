@@ -16,7 +16,7 @@ services:
   # Prism RPC Aggregator Server
   # ---------------------------------------------------------------------------
   prism:
-    image: ghcr.io/prismrpc/prism:${PRISM_VERSION:-0.1.0-alpha.4}
+    image: ghcr.io/prismrpc/prism:${PRISM_VERSION:-0.1.0}
     build:
       context: ..
       dockerfile: Dockerfile
@@ -25,8 +25,7 @@ services:
 
     # Port mappings
     ports:
-      - "3030:3030"  # RPC endpoint
-      - "9090:9090"  # Prometheus metrics
+      - "3030:3030"  # RPC endpoint, also serves /health and /metrics
 
     # Volume mounts
     volumes:
@@ -40,7 +39,7 @@ services:
     # Environment variables
     environment:
       - PRISM_CONFIG=/app/config/config.toml
-      - RUST_LOG=${RUST_LOG:-info,prism_core=info,server=info}
+      - RUST_LOG=${RUST_LOG:-}  # replaces logging.level if set
       - RUST_BACKTRACE=${RUST_BACKTRACE:-0}
 
     # Resource limits

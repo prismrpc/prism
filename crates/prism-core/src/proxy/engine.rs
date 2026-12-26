@@ -3,7 +3,7 @@ use std::sync::Arc;
 use crate::{
     alerts::AlertManager,
     cache::CacheManager,
-    metrics::MetricsCollector,
+    metrics::{record_upstream_error, MetricsCollector},
     types::{is_method_allowed, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
     upstream::{manager::UpstreamManager, LoadBalancerStats},
 };
@@ -53,23 +53,27 @@ impl SharedContext {
                 response.cache_status = Some(CacheStatus::Miss);
                 Ok(response)
             }
-            Err(UpstreamError::RpcError(code, message)) => {
-                self.metrics_collector.record_upstream_error_typed(
-                    "upstream",
-                    &UpstreamError::RpcError(code, message.clone()),
-                );
+            Err(e) => {
+                // An upstream that was asked has counted its errors already
+                if matches!(
+                    e,
+                    UpstreamError::NoHealthyUpstreams |
+                        UpstreamError::CircuitBreakerOpen |
+                        UpstreamError::ConsensusFailure(_)
+                ) {
+                    record_upstream_error("none", &e);
+                }
+                let UpstreamError::RpcError(code, message, data) = e else {
+                    return Err(e.into());
+                };
                 Ok(JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION_COW,
                     result: None,
-                    error: Some(JsonRpcError { code, message, data: None }),
+                    error: Some(JsonRpcError { code, message, data }),
                     id: Arc::clone(&request.id),
                     cache_status: Some(CacheStatus::Miss),
                     serving_upstream: None,
                 })
-            }
-            Err(e) => {
-                self.metrics_collector.record_upstream_error_typed("upstream", &e);
-                Err(e.into())
             }
         }
     }
@@ -146,14 +150,18 @@ impl ProxyEngine {
         // Clone method early to avoid borrow issues
         let method = request.method.clone();
 
-        if let Err(validation_error) = request.validate() {
+        let chain_state = &self.ctx.cache_manager.chain_state;
+        let validated = request.validate().and_then(|()| {
+            request.validate_log_range_at(chain_state.current_tip(), chain_state.finalized_block())
+        });
+        if let Err(validation_error) = validated {
             self.ctx.metrics_collector.record_validation_error(&method, &validation_error);
             return Err(ProxyError::Validation(validation_error));
         }
 
         if !is_method_allowed(&method) {
-            let error = ProxyError::MethodNotSupported(method);
-            self.ctx.metrics_collector.record_proxy_error(&error.to_string(), &error);
+            let error = ProxyError::MethodNotSupported(method.clone());
+            self.ctx.metrics_collector.record_proxy_error(&method, &error);
             return Err(error);
         }
 
@@ -167,7 +175,7 @@ impl ProxyEngine {
         // Determine upstream name from response metadata
         let upstream = if let Ok(ref response) = result {
             match response.cache_status {
-                Some(crate::types::CacheStatus::Full) => "cache",
+                Some(crate::types::CacheStatus::Full | crate::types::CacheStatus::Empty) => "cache",
                 Some(crate::types::CacheStatus::Partial) => "cache_partial",
                 _ => {
                     // Use actual upstream name if available, otherwise default to "upstream"
@@ -191,8 +199,12 @@ impl ProxyEngine {
     ///
     /// Methods with caching support (`eth_getLogs`, `eth_getBlockByNumber`, etc.)
     /// are routed to specialized handlers. All other methods are forwarded directly
-    /// to upstream providers without caching.
+    /// to upstream providers without caching, and so is everything if the cache is disabled.
     async fn handle_request(&self, request: JsonRpcRequest) -> Result<JsonRpcResponse, ProxyError> {
+        if !self.ctx.cache_manager.is_enabled() {
+            return self.ctx.forward_to_upstream(&request).await;
+        }
+
         match request.method.as_str() {
             "eth_getLogs" => self.logs_handler.handle_advanced_logs_request(request).await,
             "eth_getBlockByNumber" => {

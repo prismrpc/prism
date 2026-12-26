@@ -10,7 +10,7 @@ use super::{
     router::{RoutingContext, SmartRouter},
     scoring::{ScoringConfig, ScoringEngine},
 };
-use crate::chain::ChainState;
+use crate::{chain::ChainState, config::AppConfig};
 use std::{path::PathBuf, sync::Arc};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -131,6 +131,14 @@ impl UpstreamManagerBuilder {
         self
     }
 
+    /// Uses the hedging, scoring and consensus settings of the application.
+    #[must_use]
+    pub fn routing_config(self, config: &AppConfig) -> Self {
+        self.hedge_config(config.hedging.clone())
+            .scoring_config(config.scoring.clone())
+            .consensus_config(config.consensus.clone())
+    }
+
     /// Sets custom `SmartRouter` instance (default: creates new `SmartRouter`).
     #[must_use]
     pub fn router(mut self, router: Arc<SmartRouter>) -> Self {
@@ -140,7 +148,8 @@ impl UpstreamManagerBuilder {
 
     /// Sets the storage path for dynamic upstreams persistence.
     ///
-    /// If set, dynamic upstreams will be persisted to this file and loaded on restart.
+    /// If set, dynamic upstreams are stored in this file after every change.
+    /// `UpstreamManager::restore_dynamic_upstreams` loads them after a restart.
     #[must_use]
     pub fn dynamic_storage_path(mut self, path: PathBuf) -> Self {
         self.dynamic_storage_path = Some(path);

@@ -2,9 +2,11 @@
 //!
 //! Automatically sends duplicate requests to different upstreams when the primary request
 //! exceeds expected latency thresholds based on historical percentiles (P90/P95/P99).
-//! Returns the first successful response and cancels slower requests.
+//! Returns the first successful response. Slower requests finish in the background, so that the
+//! failures and the latency of a slow upstream are still recorded.
 
 use crate::{
+    metrics::{record_hedge_delay, record_hedge_skip, record_hedge_winner, record_hedged_request},
     types::{JsonRpcRequest, JsonRpcResponse},
     upstream::{
         endpoint::UpstreamEndpoint, errors::UpstreamError, latency_tracker::LatencyTracker,
@@ -12,12 +14,30 @@ use crate::{
 };
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use futures_util::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
 use tracing::{debug, info, warn};
+
+/// How many upstreams are tried for one request, if `max_parallel` does not allow more.
+const MAX_ATTEMPTS: usize = 3;
+
+/// After this time no further upstream is tried. Attempts that are running can still finish.
+const FAILOVER_WINDOW: Duration = Duration::from_secs(45);
+
+type Trackers = Arc<DashMap<String, LatencyTracker>>;
+type Attempt = BoxFuture<'static, Result<JsonRpcResponse, UpstreamError>>;
+
+/// Waits for the delay, or forever if there is none.
+async fn sleep_or_never(delay: Option<Duration>) {
+    match delay {
+        Some(delay) => tokio::time::sleep(delay).await,
+        None => std::future::pending().await,
+    }
+}
 
 /// Configuration for hedged request execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -71,10 +91,33 @@ impl Default for HedgeConfig {
     }
 }
 
+impl HedgeConfig {
+    /// Checks the values. Without hedging they do not matter.
+    ///
+    /// # Errors
+    /// Returns a message that names the invalid setting.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if !(0.0..=1.0).contains(&self.latency_quantile) {
+            return Err("hedging.latency_quantile must be between 0 and 1".to_string());
+        }
+        if self.min_delay_ms > self.max_delay_ms {
+            return Err("hedging.min_delay_ms must not exceed hedging.max_delay_ms".to_string());
+        }
+        if self.max_parallel == 0 {
+            return Err("hedging.max_parallel must be greater than 0".to_string());
+        }
+        Ok(())
+    }
+}
+
 /// Executes hedged requests with latency-based triggering.
 ///
 /// Sends primary request, waits for hedge delay based on latency percentiles,
 /// then sends hedged requests if needed. Returns first successful response.
+/// A request that fails because of the upstream is sent to the next one without waiting.
 ///
 /// # Lock-Free Config Access
 ///
@@ -82,14 +125,14 @@ impl Default for HedgeConfig {
 /// Config updates are rare (admin operations) while reads happen on every request.
 pub struct HedgeExecutor {
     config: ArcSwap<HedgeConfig>,
-    latency_trackers: DashMap<String, LatencyTracker>,
+    latency_trackers: Trackers,
 }
 
 impl HedgeExecutor {
     /// Creates a new hedge executor with the given configuration.
     #[must_use]
     pub fn new(config: HedgeConfig) -> Self {
-        Self { config: ArcSwap::from_pointee(config), latency_trackers: DashMap::new() }
+        Self { config: ArcSwap::from_pointee(config), latency_trackers: Arc::default() }
     }
 
     /// Updates the configuration at runtime.
@@ -110,29 +153,19 @@ impl HedgeExecutor {
 
     /// Records a latency measurement for an upstream.
     pub fn record_latency(&self, upstream_name: &str, latency_ms: u64) {
-        if let Some(tracker) = self.latency_trackers.get_mut(upstream_name) {
+        Self::record(&self.latency_trackers, upstream_name, latency_ms);
+    }
+
+    fn record(trackers: &Trackers, upstream_name: &str, latency_ms: u64) {
+        if let Some(tracker) = trackers.get(upstream_name) {
             tracker.record(latency_ms);
         } else {
-            self.latency_trackers
+            trackers
                 .entry(upstream_name.to_string())
                 .or_insert_with(|| LatencyTracker::new(1000))
                 .record(latency_ms);
         }
-
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            if let Some(tracker) = self.latency_trackers.get(upstream_name) {
-                if let Some(p95) = tracker.percentile(0.95) {
-                    debug!(
-                        upstream = %upstream_name,
-                        latency_ms = latency_ms,
-                        p95 = p95,
-                        avg = tracker.average().unwrap_or(0),
-                        samples = tracker.sample_count(),
-                        "recorded upstream latency"
-                    );
-                }
-            }
-        }
+        debug!(upstream = %upstream_name, latency_ms = latency_ms, "recorded upstream latency");
     }
 
     /// Calculates the hedge delay for a specific upstream based on latency percentiles.
@@ -150,228 +183,132 @@ impl HedgeExecutor {
 
     /// Executes a request with hedging across multiple upstreams.
     ///
+    /// The upstreams are used in the given order. The answer names the one that sent it.
+    ///
     /// # Errors
-    /// Returns `UpstreamError` if all requests fail or no upstreams are available.
+    /// Returns the last error if all requests fail, and an error caused by the request itself
+    /// immediately, because it is the same everywhere. Returns
+    /// [`UpstreamError::NoHealthyUpstreams`] if there are no upstreams.
     pub async fn execute_hedged(
         &self,
         request: Arc<JsonRpcRequest>,
         upstreams: Vec<Arc<UpstreamEndpoint>>,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        if upstreams.is_empty() {
+        let Some(primary) = upstreams.first() else {
             return Err(UpstreamError::NoHealthyUpstreams);
-        }
-
-        let config = self.config.load();
-
-        if !config.enabled || upstreams.len() == 1 {
-            return self.execute_simple(request, &upstreams[0]).await;
-        }
-
-        let max_upstreams = config.max_parallel.min(upstreams.len());
-        let primary_upstream = upstreams[0].clone();
-        let primary_name = Arc::clone(&primary_upstream.config().name);
-
-        let Some(delay) = self.calculate_hedge_delay(&primary_name) else {
-            debug!(
-                upstream = %primary_name,
-                "insufficient latency data for hedging, using simple execution"
-            );
-            return self.execute_simple(request, &primary_upstream).await;
         };
 
+        let config = self.config.load();
+        if !config.enabled || upstreams.len() == 1 {
+            if config.enabled {
+                record_hedge_skip("single_upstream");
+            }
+            return self.start(primary, &request).await;
+        }
+
+        let max_parallel = config.max_parallel.max(1);
+        let delay = self.calculate_hedge_delay(&primary.config().name).filter(|_| max_parallel > 1);
+        match delay {
+            Some(delay) => record_hedge_delay(&primary.config().name, delay),
+            None if max_parallel > 1 => record_hedge_skip("insufficient_data"),
+            None => record_hedge_skip("max_parallel"),
+        }
         debug!(
-            primary = %primary_name,
-            hedge_delay_ms = delay.as_millis(),
-            max_parallel = max_upstreams,
+            primary = %primary.config().name,
+            hedge_delay_ms = ?delay.map(|delay| delay.as_millis()),
+            max_parallel = max_parallel,
             "executing hedged request"
         );
-
-        self.execute_with_hedging(request, upstreams, max_upstreams, delay).await
+        self.execute_with_hedging(&request, &upstreams, max_parallel, delay).await
     }
 
-    /// Executes a simple non-hedged request to a single upstream.
-    async fn execute_simple(
-        &self,
-        request: Arc<JsonRpcRequest>,
-        upstream: &Arc<UpstreamEndpoint>,
-    ) -> Result<JsonRpcResponse, UpstreamError> {
-        let start = Instant::now();
-        let upstream_name = Arc::clone(&upstream.config().name);
+    /// Prepares a request to this upstream. The result is recorded even if nobody waits for it.
+    fn start(&self, upstream: &Arc<UpstreamEndpoint>, request: &Arc<JsonRpcRequest>) -> Attempt {
+        let upstream = Arc::clone(upstream);
+        let request = Arc::clone(request);
+        let trackers = Arc::clone(&self.latency_trackers);
 
-        match upstream.send_request(&request).await {
-            Ok(response) => {
-                if let Ok(latency_ms) = u64::try_from(start.elapsed().as_millis()) {
-                    self.record_latency(&upstream_name, latency_ms);
+        async move {
+            let name = &upstream.config().name;
+            let start = Instant::now();
+            let mut result = upstream.send_request(&request).await;
+            match &mut result {
+                Ok(response) => {
+                    let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    Self::record(&trackers, name, latency_ms);
+                    response.serving_upstream = Some(Arc::clone(name));
                 }
-                Ok(response)
+                Err(e) => {
+                    warn!(upstream = %name, error = %e, "request failed");
+                    if e.is_timeout() {
+                        let upstream = Arc::clone(&upstream);
+                        tokio::spawn(async move { upstream.health_check().await });
+                    }
+                }
             }
-            Err(e) => {
-                warn!(upstream = %upstream_name, error = %e, "request failed");
-                Err(e)
-            }
+            result
         }
+        .boxed()
     }
 
     async fn execute_with_hedging(
         &self,
-        request: Arc<JsonRpcRequest>,
-        upstreams: Vec<Arc<UpstreamEndpoint>>,
-        max_parallel: usize,
-        hedge_delay: Duration,
-    ) -> Result<JsonRpcResponse, UpstreamError> {
-        let primary = upstreams[0].clone();
-        let primary_name = Arc::clone(&primary.config().name);
-        let start = Instant::now();
-
-        let primary_future = {
-            let req = Arc::clone(&request);
-            let upstream = primary.clone();
-            async move { upstream.send_request(&req).await }
-        };
-
-        tokio::select! {
-            result = primary_future => {
-                let latency_ms = u64::try_from(start.elapsed().as_millis()).ok();
-                match result {
-                    Ok(response) => {
-                        if let Some(ms) = latency_ms {
-                            self.record_latency(&primary_name, ms);
-                            debug!(
-                                upstream = %primary_name,
-                                latency_ms = ms,
-                                "primary request succeeded before hedge"
-                            );
-                        }
-                        Ok(response)
-                    }
-                    Err(e) => {
-                        warn!(
-                            upstream = %primary_name,
-                            error = %e,
-                            "primary request failed, attempting hedge"
-                        );
-                        self.execute_hedged_fallback(request, &upstreams[1..], max_parallel - 1).await
-                    }
-                }
-            }
-            () = tokio::time::sleep(hedge_delay) => {
-                debug!(
-                    upstream = %primary_name,
-                    delay_ms = hedge_delay.as_millis(),
-                    "hedge delay elapsed, issuing hedged requests"
-                );
-                self.execute_parallel_hedged(request, upstreams, max_parallel, start).await
-            }
-        }
-    }
-
-    async fn execute_parallel_hedged(
-        &self,
-        request: Arc<JsonRpcRequest>,
-        upstreams: Vec<Arc<UpstreamEndpoint>>,
-        max_parallel: usize,
-        start_time: Instant,
-    ) -> Result<JsonRpcResponse, UpstreamError> {
-        let mut tasks = Vec::new();
-
-        for upstream in upstreams.iter().take(max_parallel) {
-            let req = Arc::clone(&request);
-            let up = upstream.clone();
-            let name = Arc::clone(&upstream.config().name);
-
-            let task = async move {
-                match up.send_request(&req).await {
-                    Ok(resp) => Some((name, Ok(resp))),
-                    Err(e) => Some((name, Err(e))),
-                }
-            };
-
-            tasks.push(task);
-        }
-
-        let mut futures: Vec<_> = tasks.into_iter().map(Box::pin).collect();
-
-        loop {
-            if futures.is_empty() {
-                break;
-            }
-
-            let (result, _index, remaining) = futures_util::future::select_all(futures).await;
-            futures = remaining;
-
-            if let Some((upstream_name, outcome)) = result {
-                let latency_ms = u64::try_from(start_time.elapsed().as_millis()).ok();
-
-                match outcome {
-                    Ok(response) => {
-                        if let Some(ms) = latency_ms {
-                            self.record_latency(&upstream_name, ms);
-                            info!(
-                                upstream = %upstream_name,
-                                latency_ms = ms,
-                                hedged = true,
-                                "hedged request succeeded"
-                            );
-                        }
-                        return Ok(response);
-                    }
-                    Err(e) => {
-                        warn!(upstream = %upstream_name, error = %e, "hedged request failed");
-                    }
-                }
-            }
-        }
-
-        Err(UpstreamError::NoHealthyUpstreams)
-    }
-
-    async fn execute_hedged_fallback(
-        &self,
-        request: Arc<JsonRpcRequest>,
+        request: &Arc<JsonRpcRequest>,
         upstreams: &[Arc<UpstreamEndpoint>],
         max_parallel: usize,
+        hedge_delay: Option<Duration>,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        if upstreams.is_empty() {
-            return Err(UpstreamError::NoHealthyUpstreams);
-        }
-
         let start = Instant::now();
-        let mut tasks = Vec::new();
-
-        for upstream in upstreams.iter().take(max_parallel) {
-            let req = Arc::clone(&request);
-            let up = upstream.clone();
-            let name = Arc::clone(&upstream.config().name);
-
-            let task = async move {
-                match up.send_request(&req).await {
-                    Ok(resp) => Some((name, Ok(resp))),
-                    Err(e) => Some((name, Err(e))),
-                }
-            };
-
-            tasks.push(task);
-        }
-
-        let mut futures: Vec<_> = tasks.into_iter().map(Box::pin).collect();
+        let mut next = upstreams.iter().take(MAX_ATTEMPTS.max(max_parallel));
+        let mut running: FuturesUnordered<Attempt> =
+            next.by_ref().take(1).map(|upstream| self.start(upstream, request)).collect();
+        let mut hedge_delay = std::pin::pin!(sleep_or_never(hedge_delay));
+        let mut waiting_for_hedge = true;
+        let mut is_hedged = false;
+        let primary = upstreams.first().map(|upstream| &upstream.config().name);
+        let mut last_error = UpstreamError::NoHealthyUpstreams;
 
         loop {
-            if futures.is_empty() {
-                break;
-            }
-
-            let (result, _index, remaining) = futures_util::future::select_all(futures).await;
-            futures = remaining;
-
-            if let Some((upstream_name, Ok(response))) = result {
-                if let Ok(latency_ms) = u64::try_from(start.elapsed().as_millis()) {
-                    self.record_latency(&upstream_name, latency_ms);
+            tokio::select! {
+                biased;
+                result = running.next() => match result {
+                    Some(Err(e)) if e.should_try_next_upstream() => {
+                        // Nothing was sent in this case, so earlier errors say more
+                        if !matches!(e, UpstreamError::CircuitBreakerOpen) ||
+                            matches!(last_error, UpstreamError::NoHealthyUpstreams)
+                        {
+                            last_error = e;
+                        }
+                        if start.elapsed() < FAILOVER_WINDOW {
+                            running.extend(next.next().map(|next| self.start(next, request)));
+                        }
+                    }
+                    Some(result) => {
+                        if let (true, Ok(response), Some(primary)) = (is_hedged, &result, primary) {
+                            let winner = response.serving_upstream.as_ref().unwrap_or(primary);
+                            record_hedge_winner(winner, winner == primary);
+                        }
+                        if !running.is_empty() {
+                            tokio::spawn(running.for_each(|_| std::future::ready(())));
+                        }
+                        return result;
+                    }
+                    None => return Err(last_error),
+                },
+                () = hedge_delay.as_mut(), if waiting_for_hedge => {
+                    waiting_for_hedge = false;
+                    let hedges = max_parallel.saturating_sub(running.len());
+                    debug!(hedges = hedges, "hedge delay elapsed, issuing hedged requests");
+                    for upstream in next.by_ref().take(hedges) {
+                        is_hedged = true;
+                        if let Some(primary) = primary {
+                            record_hedged_request(primary, &upstream.config().name);
+                        }
+                        running.push(self.start(upstream, request));
+                    }
                 }
-                return Ok(response);
             }
         }
-
-        Err(UpstreamError::NoHealthyUpstreams)
     }
 
     /// Returns latency statistics (P50, P95, P99, average) for an upstream in milliseconds.

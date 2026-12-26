@@ -19,15 +19,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_config(config)
         .enable_health_checker()
         .enable_websocket_subscriptions()
-        .build()
-        .await?;
+        .build()?;
 
     // Access components for HTTP server
     let proxy = runtime.proxy_engine();
 
     // ... set up HTTP routes ...
 
-    // Wait for shutdown signal and cleanup
+    // Wait for Ctrl+C or SIGTERM and clean up
     runtime.wait_for_shutdown().await;
     Ok(())
 }
@@ -45,8 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Minimal runtime without health checker or websockets
     let runtime = PrismRuntime::builder()
         .with_config(config)
-        .build()
-        .await?;
+        .build()?;
 
     // Direct access to components for custom logic
     let cache = runtime.cache_manager();
@@ -131,7 +129,8 @@ Main runtime container managing component lifecycles and background tasks.
 - `cache_manager()` - Convenience accessor for cache manager
 - `shutdown_receiver()` - Get shutdown signal receiver
 - `shutdown()` - Initiate graceful shutdown
-- `wait_for_shutdown()` - Wait indefinitely for shutdown signal
+- `shutdown_handle()` - Get a handle to shut down the runtime from another task
+- `wait_for_shutdown()` - Wait for Ctrl+C, SIGTERM or a shutdown handle, then shut down
 
 **Location:** `crates/prism-core/src/runtime/lifecycle.rs`
 
@@ -183,8 +182,7 @@ let runtime = PrismRuntime::builder()
     .with_config(config)
     .enable_health_checker()
     .enable_websocket_subscriptions()
-    .build()
-    .await?;
+    .build()?;
 
 // Server runs...
 runtime.wait_for_shutdown().await;
@@ -198,8 +196,7 @@ let runtime = PrismRuntime::builder()
     .with_config(config)
     .disable_health_checker()
     .disable_websocket_subscriptions()
-    .build()
-    .await?;
+    .build()?;
 
 // Custom logic...
 runtime.shutdown().await;
@@ -213,8 +210,7 @@ let runtime = PrismRuntime::builder()
     .with_config(test_config)
     .disable_health_checker()
     .disable_websocket_subscriptions()
-    .build()
-    .await?;
+    .build()?;
 
 // Test logic...
 runtime.shutdown().await;

@@ -628,7 +628,7 @@ checksum = "b94f61472cee1439c0b966b47e3aca9ae07e45d070759512cd390ea2bebc6675"
 
 [[package]]
 name = "cli"
-version = "0.1.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
@@ -638,6 +638,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "toml",
  "url",
@@ -2464,7 +2465,7 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "0.1.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "ahash",
  "anyhow",
@@ -3229,7 +3230,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.1.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3246,6 +3247,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
+ "tempfile",
  "thiserror 2.0.16",
  "tokio",
  "toml",
@@ -3663,7 +3665,7 @@ dependencies = [
 
 [[package]]
 name = "tests"
-version = "0.1.0-alpha.4"
+version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",

@@ -174,12 +174,13 @@ impl PrismRuntimeBuilder {
         let mut cache_config = config.cache.manager_config.clone();
         if !self.options.enable_cache_cleanup {
             cache_config.enable_auto_cleanup = false;
+            cache_config.cleanup_every_n_blocks = 0;
         }
         let cache_manager = Arc::new(
             CacheManager::new(&cache_config, chain_state.clone())
-                .map_err(|e| RuntimeError::Initialization(format!("Cache manager: {e}")))?,
+                .map_err(|e| RuntimeError::Initialization(format!("Cache manager: {e}")))?
+                .with_enabled(config.cache.enabled),
         );
-        debug!("Cache manager initialized");
         cache_manager.start_all_background_tasks(&shutdown_tx);
         debug!(
             cleanup_enabled = cache_config.enable_auto_cleanup,
@@ -193,11 +194,11 @@ impl PrismRuntimeBuilder {
         ));
         debug!("Reorg manager initialized");
 
-        let max_concurrent = config.server.max_concurrent_requests;
         let upstream_manager = Arc::new(
             crate::upstream::UpstreamManagerBuilder::new()
                 .chain_state(chain_state.clone())
-                .concurrency_limit(max_concurrent)
+                .concurrency_limit(config.server.max_concurrent_requests)
+                .routing_config(&config)
                 .build()
                 .map_err(|e| RuntimeError::Initialization(e.to_string()))?,
         );
@@ -206,15 +207,18 @@ impl PrismRuntimeBuilder {
         }
         info!(
             endpoints_count = config.upstreams.providers.len(),
-            max_concurrent = max_concurrent,
+            max_concurrent = config.server.max_concurrent_requests,
             "Upstream manager initialized"
         );
         let health_checker = if self.options.enable_health_checker {
-            let checker = Arc::new(HealthChecker::new(
-                upstream_manager.clone(),
-                metrics_collector.clone(),
-                config.health_check_interval(),
-            ));
+            let checker = Arc::new(
+                HealthChecker::new(
+                    upstream_manager.clone(),
+                    metrics_collector.clone(),
+                    config.health_check_interval(),
+                )
+                .with_reorg_manager(reorg_manager.clone()),
+            );
             debug!("Health checker initialized");
             Some(checker)
         } else {

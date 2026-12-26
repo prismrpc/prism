@@ -281,7 +281,8 @@ Executes a request with hedging across multiple upstreams.
 
 **Returns:**
 - `Ok(JsonRpcResponse)`: First successful response
-- `Err(UpstreamError::NoHealthyUpstreams)`: No upstreams provided or all failed
+- `Err(UpstreamError::NoHealthyUpstreams)`: No upstreams provided
+- The last error if all requests failed, or an error caused by the request itself
 
 **Behavior:**
 1. If hedging disabled or only one upstream: uses simple execution
@@ -312,67 +313,6 @@ Calculates the optimal hedge delay for a specific upstream based on historical l
 1. Get configured latency percentile (e.g., P95)
 2. Clamp between `min_delay_ms` and `max_delay_ms`
 3. Return as `Duration`
-
----
-
-### `execute_simple(&self, request: &JsonRpcRequest, upstream: &Arc<UpstreamEndpoint>) -> Result<JsonRpcResponse, UpstreamError>`
-
-**Location**: Lines 346-367
-
-Executes a simple non-hedged request to a single upstream.
-
-**Parameters:**
-- `request`: The JSON-RPC request
-- `upstream`: Single upstream to use
-
-**Returns:** Response or error from the upstream
-
-**Side Effects:** Records latency for successful responses
-
----
-
-### `execute_with_hedging(&self, request: &JsonRpcRequest, upstreams: Vec<Arc<UpstreamEndpoint>>, max_parallel: usize, hedge_delay: Duration) -> Result<JsonRpcResponse, UpstreamError>`
-
-**Location**: Lines 369-427
-
-Core hedging logic using `tokio::select!` to race primary and hedged requests.
-
-**Parameters:**
-- `request`: The JSON-RPC request
-- `upstreams`: All available upstreams
-- `max_parallel`: Maximum number of parallel requests
-- `hedge_delay`: Duration to wait before sending hedges
-
-**Behavior:**
-1. Starts primary request immediately
-2. Uses `tokio::select!` to race:
-   - Primary response completion
-   - Hedge delay timer expiration
-3. If primary wins: returns response
-4. If timer expires: issues parallel hedge requests
-
----
-
-### `execute_parallel_hedged(&self, request: &JsonRpcRequest, upstreams: Vec<Arc<UpstreamEndpoint>>, max_parallel: usize, start_time: Instant) -> Result<JsonRpcResponse, UpstreamError>`
-
-**Location**: Lines 429-490
-
-Executes multiple hedged requests in parallel using `futures_util::select_all`.
-
-**Parameters:**
-- `request`: The JSON-RPC request
-- `upstreams`: All upstreams to try
-- `max_parallel`: Maximum number of parallel requests
-- `start_time`: When the overall request started (for latency tracking)
-
-**Returns:** First successful response, or error if all fail
-
-**Behavior:**
-1. Creates futures for up to `max_parallel` upstreams
-2. Uses `futures_util::select_all` to race all requests
-3. Returns immediately on first success
-4. If a request fails, continues waiting for others
-5. Records latency for successful responses
 
 ---
 
@@ -454,7 +394,7 @@ let response = manager.send_request_auto(&request).await?;
 | Scenario | Impact |
 |----------|--------|
 | Primary wins before hedge delay | Zero overhead |
-| Hedge triggered, primary wins | One additional request (cancelled on completion) |
+| Hedge triggered, primary wins | One additional request (finishes in the background) |
 | Hedge triggered, hedge wins | Improved tail latency |
 | All requests fail | No improvement |
 

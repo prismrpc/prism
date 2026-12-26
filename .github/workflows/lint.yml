@@ -45,7 +45,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Run clippy
-        run: cargo clippy --lib --bins --tests --all-features -- -W clippy::pedantic -D warnings
+        run: cargo clippy --lib --bins --tests --examples --all-features -- -W clippy::pedantic -D warnings
 
       - name: Show sccache stats
         if: always()

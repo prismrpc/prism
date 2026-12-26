@@ -42,7 +42,6 @@ import {
   getRandomTxHash,
   hasBlockHashes,
   hasTxHashes,
-  updateBlockMax,
   seedCaches,
   getPoolSizes,
 } from '../lib/cache.js';
@@ -84,15 +83,15 @@ export function setup() {
   console.log('');
 
   // Seed caches with some blocks to avoid cold start issues
-  seedCaches(params, 20);
+  const blocks = seedCaches(params, 20);
 
-  return { startTime: Date.now() };
+  return { startTime: Date.now(), blocks };
 }
 
 // Traffic Pattern Implementations
 
-function randomHistoricalBlocks() {
-  const blockNum = getRandomBlock();
+function randomHistoricalBlocks(blocks) {
+  const blockNum = getRandomBlock(blocks);
   const payload = JSON.stringify(ethGetBlockByNumber(blockNum, true));
 
   const res = http.post(PRISM_URL, payload, params);
@@ -103,15 +102,14 @@ function randomHistoricalBlocks() {
     if (block) {
       addBlockHash(block.hash);
       addTxHashes(block.transactions);
-      updateBlockMax(block.number);
     }
   }
 
   return { res, method: 'eth_getBlockByNumber' };
 }
 
-function randomLogRanges() {
-  const { fromBlock, toBlock } = getRandomBlockRange();
+function randomLogRanges(blocks) {
+  const { fromBlock, toBlock } = getRandomBlockRange(blocks);
   const payload = JSON.stringify(ethGetLogs(fromBlock, toBlock));
 
   const res = http.post(PRISM_URL, payload, params);
@@ -128,13 +126,13 @@ function randomLogRanges() {
   return { res, method: 'eth_getLogs' };
 }
 
-function randomHistoricalReceipts() {
+function randomHistoricalReceipts(blocks) {
   // Try to use cached tx hash first (avoids extra call)
   let txHash = getRandomTxHash();
 
   if (!txHash) {
     // Fallback: fetch a block first to get tx hashes
-    const { res: blockRes } = randomHistoricalBlocks();
+    const { res: blockRes } = randomHistoricalBlocks(blocks);
     if (blockRes.status !== 200) {
       return { res: blockRes, method: 'eth_getBlockByNumber' };
     }
@@ -151,11 +149,11 @@ function randomHistoricalReceipts() {
   return { res, method: 'eth_getTransactionReceipt' };
 }
 
-function randomBlockByHash() {
+function randomBlockByHash(blocks) {
   // Need cached block hashes
   if (!hasBlockHashes()) {
     // Populate cache first
-    return randomHistoricalBlocks();
+    return randomHistoricalBlocks(blocks);
   }
 
   const hash = getRandomBlockHash();
@@ -165,13 +163,13 @@ function randomBlockByHash() {
   return { res, method: 'eth_getBlockByHash' };
 }
 
-function randomTransactionByHash() {
+function randomTransactionByHash(blocks) {
   // Try to use cached tx hash first
   let txHash = getRandomTxHash();
 
   if (!txHash) {
     // Fallback: fetch a block first to get tx hashes
-    const { res: blockRes } = randomHistoricalBlocks();
+    const { res: blockRes } = randomHistoricalBlocks(blocks);
     if (blockRes.status !== 200) {
       return { res: blockRes, method: 'eth_getBlockByNumber' };
     }
@@ -190,7 +188,7 @@ function randomTransactionByHash() {
 
 // Main Test Function
 
-export default function () {
+export default function ({ blocks }) {
   // Weighted random pattern selection (like erpc)
   const rand = Math.random() * 100;
   let cumulativeWeight = 0;
@@ -203,19 +201,19 @@ export default function () {
       pattern = p;
       switch (p) {
         case 'RANDOM_HISTORICAL_BLOCKS':
-          result = randomHistoricalBlocks();
+          result = randomHistoricalBlocks(blocks);
           break;
         case 'RANDOM_LOG_RANGES':
-          result = randomLogRanges();
+          result = randomLogRanges(blocks);
           break;
         case 'RANDOM_HISTORICAL_RECEIPTS':
-          result = randomHistoricalReceipts();
+          result = randomHistoricalReceipts(blocks);
           break;
         case 'RANDOM_BLOCK_BY_HASH':
-          result = randomBlockByHash();
+          result = randomBlockByHash(blocks);
           break;
         case 'RANDOM_TRANSACTION_BY_HASH':
-          result = randomTransactionByHash();
+          result = randomTransactionByHash(blocks);
           break;
       }
       break;

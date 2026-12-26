@@ -8,6 +8,7 @@ use crate::mock_infrastructure::{
     create_log_filter, create_log_filter_with_address, create_test_log, create_test_logs,
     BlockResponseBuilder, RpcMockBuilder,
 };
+use mockito::Matcher;
 use prism_core::{
     cache::CacheManagerConfig,
     chain::ChainState,
@@ -19,6 +20,20 @@ use prism_core::{
 use serde_json::json;
 use serial_test::serial;
 use std::sync::Arc;
+
+fn upstream_config(name: &str, url: &str) -> prism_core::types::UpstreamConfig {
+    prism_core::types::UpstreamConfig {
+        name: Arc::from(name),
+        url: url.to_string(),
+        ws_url: None,
+        chain_id: 1,
+        weight: 1,
+        timeout_seconds: 10,
+        supports_websocket: false,
+        circuit_breaker_threshold: 5,
+        circuit_breaker_timeout_seconds: 60,
+    }
+}
 
 /// Creates a test `ProxyEngine` instance connected to a mock upstream server.
 fn create_test_proxy_engine(upstream_url: &str) -> ProxyEngine {
@@ -47,18 +62,7 @@ fn create_test_proxy_engine_with_chain_state(
     );
 
     // Add mock upstream
-    let upstream_config = prism_core::types::UpstreamConfig {
-        name: Arc::from("mock-upstream"),
-        url: upstream_url.to_string(),
-        ws_url: None,
-        chain_id: 1,
-        weight: 1,
-        timeout_seconds: 10,
-        supports_websocket: false,
-        circuit_breaker_threshold: 5,
-        circuit_breaker_timeout_seconds: 60,
-    };
-    upstream_manager.add_upstream(upstream_config);
+    upstream_manager.add_upstream(upstream_config("mock-upstream", upstream_url));
 
     // Create metrics collector
     let metrics_collector =
@@ -68,6 +72,31 @@ fn create_test_proxy_engine_with_chain_state(
     let alert_manager = Arc::new(prism_core::alerts::AlertManager::new());
 
     ProxyEngine::new(cache_manager, upstream_manager, metrics_collector, alert_manager)
+}
+
+/// Moves the chain tip, and lets the health check of every upstream report that block.
+async fn set_tip(
+    mock: &mut RpcMockBuilder,
+    chain_state: &ChainState,
+    engine: &ProxyEngine,
+    block_number: u64,
+) {
+    let _ = chain_state.update_tip_simple(block_number).await;
+    mock.mock_block_number(block_number);
+    for upstream in engine.get_upstream_manager().get_all_upstreams().iter() {
+        assert!(upstream.health_check().await, "the mock should answer the health check");
+    }
+}
+
+/// Creates an engine with one upstream that has reached the chain tip.
+async fn create_engine_at_tip(
+    mock: &mut RpcMockBuilder,
+    block_number: u64,
+) -> (ProxyEngine, Arc<ChainState>) {
+    let chain_state = Arc::new(ChainState::new());
+    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), Arc::clone(&chain_state));
+    set_tip(mock, &chain_state, &engine, block_number).await;
+    (engine, chain_state)
 }
 
 #[tokio::test]
@@ -89,6 +118,19 @@ async fn test_invalid_jsonrpc_version_rejected() {
         }
         e => panic!("Expected ValidationError, got: {e:?}"),
     }
+}
+
+#[tokio::test]
+async fn test_method_names_from_clients_are_not_kept() {
+    let engine = create_test_proxy_engine("http://127.0.0.1:1");
+    for method in ["eth_madeUpName1", "eth_made-up-name-2"] {
+        let request = JsonRpcRequest::new(method, Some(json!([])), json!(1));
+        assert!(engine.process_request(request).await.is_err());
+    }
+
+    let metrics = engine.get_metrics_collector().get_prometheus_metrics();
+    assert!(!metrics.contains("eth_madeUpName1") && !metrics.contains("eth_made-up-name-2"));
+    assert!(metrics.contains(r#"rpc_validation_errors_by_type_total{method="unsupported""#));
 }
 
 #[tokio::test]
@@ -180,6 +222,90 @@ async fn test_eth_get_block_by_number_routes_to_handler() {
     assert!(result.is_ok(), "eth_getBlockByNumber should be handled successfully");
     let response = result.unwrap();
     assert!(response.result.is_some(), "Response should contain result");
+}
+
+/// Sends the same request twice and returns the provider's and the cached answer.
+async fn ask_twice(
+    engine: &ProxyEngine,
+    method: &str,
+    params: serde_json::Value,
+) -> [(Option<CacheStatus>, Option<serde_json::Value>); 2] {
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let request = JsonRpcRequest::new(method, Some(params.clone()), json!(1));
+        let response = engine.process_request(request).await.expect("answer");
+        answers.push((response.cache_status, response.result));
+    }
+    answers.try_into().expect("two answers")
+}
+
+/// A provider with one block, which it returns with hashes or full transactions as requested.
+async fn mock_provider_with_block() -> (mockito::ServerGuard, serde_json::Value, serde_json::Value)
+{
+    let hash = |byte: &str| format!("0x{}", byte.repeat(32));
+    let address = format!("0x{}", "22".repeat(20));
+    let tx = json!({
+        "type": "0x2", "hash": hash("a1"), "blockHash": hash("b1"), "blockNumber": "0x64",
+        "transactionIndex": "0x0", "from": address, "to": address, "value": "0xde0b6b3a7640000",
+        "gas": "0x5208", "gasPrice": "0x7", "maxFeePerGas": "0x9", "maxPriorityFeePerGas": "0x0",
+        "nonce": "0x0", "input": "0x", "v": "0x1", "r": "0x1", "s": "0x2", "yParity": "0x1",
+        "chainId": "0x1", "accessList": []
+    });
+    let mut block = json!({
+        "number": "0x64", "hash": hash("b1"), "parentHash": hash("b0"), "timestamp": "0x1",
+        "nonce": "0x0000000000000000", "sha3Uncles": hash("1d"), "difficulty": "0x0",
+        "gasLimit": "0x1c9c380", "gasUsed": "0x5208", "miner": address, "extraData": "0x",
+        "logsBloom": "0x00", "transactionsRoot": hash("c1"), "stateRoot": hash("c2"),
+        "receiptsRoot": hash("c3"), "baseFeePerGas": "0x7", "size": "0x4d2", "uncles": [],
+        "withdrawals": [{"index": "0x1", "amount": "0x3"}], "transactions": [tx["hash"]]
+    });
+    let mut server = mockito::Server::new_async().await;
+    let with_hashes = block.clone();
+    block["transactions"] = json!([tx]);
+    for (full, block) in [(false, &with_hashes), (true, &block)] {
+        server
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(format!(r"eth_getBlockBy.*{full}\]")))
+            .with_header("content-type", "application/json")
+            .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": block}).to_string())
+            .create();
+    }
+    (server, with_hashes, block)
+}
+
+#[tokio::test]
+#[serial]
+async fn test_cached_block_equals_the_provider_answer() {
+    let (server, with_hashes, full) = mock_provider_with_block().await;
+    let engine = create_test_proxy_engine(&server.url());
+    let (miss, hit) = (Some(CacheStatus::Miss), Some(CacheStatus::Full));
+    let method = "eth_getBlockByNumber";
+
+    let answers = ask_twice(&engine, method, json!(["0x64", false])).await;
+    assert_eq!(
+        answers,
+        [(miss.clone(), Some(with_hashes.clone())), (hit.clone(), Some(with_hashes))]
+    );
+
+    // The cache has only the hashes of the transactions, so the provider is asked again
+    let answers = ask_twice(&engine, method, json!(["0x64", true])).await;
+    assert_eq!(answers, [(miss, Some(full.clone())), (hit, Some(full))]);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_block_fetched_by_hash_is_not_used_for_its_number() {
+    let (server, with_hashes, _) = mock_provider_with_block().await;
+    let engine = create_test_proxy_engine(&server.url());
+
+    let answers =
+        ask_twice(&engine, "eth_getBlockByHash", json!([with_hashes["hash"], false])).await;
+    assert_eq!(answers[1], (Some(CacheStatus::Full), Some(with_hashes)));
+
+    // It could be a block of an abandoned fork
+    let answers = ask_twice(&engine, "eth_getBlockByNumber", json!(["0x64", false])).await;
+    assert_eq!(answers[0].0, Some(CacheStatus::Miss));
+    assert_eq!(answers[1].0, Some(CacheStatus::Full));
 }
 
 #[tokio::test]
@@ -579,9 +705,7 @@ async fn create_engine_with_cached_logs(
 ) -> ProxyEngine {
     mock.mock_get_logs_for_range(from_block, to_block, &create_test_logs(from_block, to_block, 1));
 
-    let chain_state = Arc::new(ChainState::new());
-    let _ = chain_state.update_tip_simple(1000).await;
-    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), chain_state);
+    let (engine, _) = create_engine_at_tip(mock, 1000).await;
     engine
         .process_request(logs_request(from_block, to_block))
         .await
@@ -660,6 +784,13 @@ async fn test_partial_logs_hit_passes_through_upstream_rpc_error() {
     let error = response.error.expect("Upstream error should reach the client");
     assert_eq!(error.code, -32602);
     assert_eq!(error.message, "query returned more than 10000 results");
+    assert_eq!(error.data, Some(json!({"method": "eth_getLogs"})));
+
+    mock.mock_rpc_error("eth_getCode", -32602, "missing trie node");
+    let request = JsonRpcRequest::new("eth_getCode", Some(json!(["0x0", "0x1"])), json!(1));
+    let response = engine.process_request(request).await.expect("the error is passed through");
+    let error = response.error.expect("the error is passed through");
+    assert_eq!(error.data, Some(json!({"method": "eth_getCode"})));
 }
 
 #[tokio::test]
@@ -683,9 +814,7 @@ async fn test_partial_logs_hit_near_tip_returns_each_log_once() {
     let mut mock = RpcMockBuilder::new().await;
     mock.mock_get_logs_for_range(980, 1000, &create_test_logs(980, 1000, 1));
 
-    let chain_state = Arc::new(ChainState::new());
-    let _ = chain_state.update_tip_simple(1000).await;
-    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), Arc::clone(&chain_state));
+    let (engine, chain_state) = create_engine_at_tip(&mut mock, 1000).await;
     engine
         .process_request(logs_request(980, 1000))
         .await
@@ -693,7 +822,7 @@ async fn test_partial_logs_hit_near_tip_returns_each_log_once() {
 
     // Blocks from 989 on were in the reorg safety window and get fetched again, although the logs
     // of 989-1000 are already cached.
-    let _ = chain_state.update_tip_simple(1001).await;
+    set_tip(&mut mock, &chain_state, &engine, 1001).await;
     mock.mock_get_logs_for_range(989, 1001, &create_test_logs(989, 1001, 1));
 
     let response = engine
@@ -703,6 +832,11 @@ async fn test_partial_logs_hit_near_tip_returns_each_log_once() {
 
     assert_eq!(response.cache_status, Some(CacheStatus::Partial));
     assert_eq!(log_block_numbers(response.result.as_ref()), (980..=1001).collect::<Vec<_>>());
+    let metrics = engine.get_metrics_collector().get_prometheus_metrics();
+    assert!(
+        metrics.contains(r#"rpc_partial_cache_fulfillments_total{method="eth_getLogs"} "#),
+        "{metrics}"
+    );
 }
 
 const ADDRESS_A: &str = "0x00000000000000000000000000000000000000aa";
@@ -736,9 +870,7 @@ async fn get_logs(engine: &ProxyEngine, filter: serde_json::Value) -> (CacheStat
 #[serial]
 async fn test_logs_of_one_address_do_not_cover_another_address() {
     let mut mock = RpcMockBuilder::new().await;
-    let chain_state = Arc::new(ChainState::new());
-    let _ = chain_state.update_tip_simple(1000).await;
-    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), chain_state);
+    let (engine, _) = create_engine_at_tip(&mut mock, 1000).await;
 
     mock.mock_get_logs_for_range(100, 109, &create_logs_of(ADDRESS_A, 100, 109, 0));
     let filter_a = create_log_filter_with_address(100, 109, ADDRESS_A);
@@ -759,9 +891,7 @@ async fn test_logs_of_one_address_do_not_cover_another_address() {
 #[serial]
 async fn test_receipt_does_not_cover_its_whole_block() {
     let mut mock = RpcMockBuilder::new().await;
-    let chain_state = Arc::new(ChainState::new());
-    let _ = chain_state.update_tip_simple(1000).await;
-    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), chain_state);
+    let (engine, _) = create_engine_at_tip(&mut mock, 1000).await;
 
     // Block 100 has two logs. The receipt contains only the first one.
     let logs = create_test_logs(100, 100, 2);
@@ -799,9 +929,7 @@ async fn test_receipt_does_not_cover_its_whole_block() {
 /// A filter that `LogFilter` cannot hold must neither be answered from the cache nor fill it.
 async fn assert_filter_bypasses_cache(condition: &str, value: serde_json::Value) {
     let mut mock = RpcMockBuilder::new().await;
-    let chain_state = Arc::new(ChainState::new());
-    let _ = chain_state.update_tip_simple(1000).await;
-    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), chain_state);
+    let (engine, _) = create_engine_at_tip(&mut mock, 1000).await;
 
     let mut filter = create_log_filter(100, 109);
     filter[condition] = value;
@@ -849,15 +977,13 @@ async fn test_topics_anywhere_filter_bypasses_cache() {
 #[serial]
 async fn test_blocks_after_the_tip_are_not_cached_as_empty() {
     let mut mock = RpcMockBuilder::new().await;
-    let chain_state = Arc::new(ChainState::new());
-    let _ = chain_state.update_tip_simple(1000).await;
-    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), Arc::clone(&chain_state));
+    let (engine, chain_state) = create_engine_at_tip(&mut mock, 1000).await;
 
     // The range ends after the tip, so the upstream can only return what exists so far.
     mock.mock_get_logs_for_range(980, 1020, &create_test_logs(980, 1000, 1));
     let _ = get_logs(&engine, create_log_filter(980, 1020)).await;
 
-    let _ = chain_state.update_tip_simple(1100).await;
+    set_tip(&mut mock, &chain_state, &engine, 1100).await;
     mock.mock_get_logs_for_range(989, 1020, &create_test_logs(989, 1020, 1));
 
     let (status, blocks) = get_logs(&engine, create_log_filter(980, 1020)).await;
@@ -869,9 +995,7 @@ async fn test_blocks_after_the_tip_are_not_cached_as_empty() {
 #[serial]
 async fn test_logs_of_a_replaced_block_are_removed() {
     let mut mock = RpcMockBuilder::new().await;
-    let chain_state = Arc::new(ChainState::new());
-    let _ = chain_state.update_tip_simple(1000).await;
-    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), Arc::clone(&chain_state));
+    let (engine, chain_state) = create_engine_at_tip(&mut mock, 1000).await;
 
     // Blocks 999 and 1000 are replaced after the first request, and nothing reports the reorg.
     mock.mock_get_logs_for_range(995, 1000, &create_test_logs(995, 1000, 2));
@@ -882,7 +1006,7 @@ async fn test_logs_of_a_replaced_block_are_removed() {
     replaced[0]["blockHash"] = json!(format!("0x{:064x}", 0xbeef));
     logs.extend(replaced);
 
-    let _ = chain_state.update_tip_simple(1100).await;
+    set_tip(&mut mock, &chain_state, &engine, 1100).await;
     mock.mock_get_logs_for_range(995, 1000, &logs);
     let expected = vec![995, 995, 996, 996, 997, 997, 998, 998, 999];
     let filter = create_log_filter(995, 1000);
@@ -902,9 +1026,7 @@ async fn test_logs_of_a_replaced_block_are_removed() {
 #[serial]
 async fn test_range_with_an_unreadable_log_is_not_cached_as_complete() {
     let mut mock = RpcMockBuilder::new().await;
-    let chain_state = Arc::new(ChainState::new());
-    let _ = chain_state.update_tip_simple(1000).await;
-    let engine = create_test_proxy_engine_with_chain_state(&mock.url(), chain_state);
+    let (engine, _) = create_engine_at_tip(&mut mock, 1000).await;
 
     let mut logs = create_test_logs(100, 102, 1);
     logs[1]["data"] = json!(null);
@@ -915,4 +1037,221 @@ async fn test_range_with_an_unreadable_log_is_not_cached_as_complete() {
         assert_eq!(blocks, vec![100, 101, 102]);
         assert_ne!(status, CacheStatus::Full, "the cache does not have the log of block 101");
     }
+}
+
+/// Mocks the logs of every `eth_getLogs` request whose parameters are exactly the given filter.
+fn mock_logs_for_filter(
+    mock: &mut RpcMockBuilder,
+    filter: &serde_json::Value,
+    logs: &[serde_json::Value],
+) -> mockito::Mock {
+    let method = json!({"method": "eth_getLogs", "params": [filter]});
+    mock.get_server()
+        .mock("POST", "/")
+        .match_body(Matcher::PartialJson(method))
+        .with_status(200)
+        .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": logs}).to_string())
+        .create()
+}
+
+#[tokio::test]
+#[serial]
+async fn test_filters_without_two_block_numbers_are_forwarded_unchanged() {
+    let block_hash = format!("0x{:064x}", 100);
+    let address = "0x0000000000000000000000000000000000000001";
+    let filters = [
+        json!({"blockHash": block_hash}),
+        json!({"address": address}),
+        json!({}),
+        json!({"fromBlock": "0x3e0"}),
+        json!({"toBlock": "latest"}),
+        json!({"fromBlock": null, "toBlock": null}),
+        json!({"fromBlock": "latest", "toBlock": "latest"}),
+        json!({"fromBlock": "0x3e0", "toBlock": "latest"}),
+        json!({"fromBlock": "0x3e0", "toBlock": "pending"}),
+        json!({"fromBlock": "finalized", "toBlock": "latest"}),
+        json!({"fromBlock": "safe", "toBlock": "latest"}),
+        json!({"fromBlock": "earliest", "toBlock": "0x10"}),
+    ];
+    let mut mock = RpcMockBuilder::new().await;
+    let (engine, _) = create_engine_at_tip(&mut mock, 1000).await;
+
+    for filter in filters {
+        let mocked = mock_logs_for_filter(&mut mock, &filter, &create_test_logs(1000, 1000, 1));
+        assert_eq!(
+            get_logs(&engine, filter.clone()).await,
+            (CacheStatus::Miss, vec![1000]),
+            "{filter} should be answered by the provider"
+        );
+        mocked.assert();
+    }
+}
+
+/// Sends `eth_getLogs` with a filter that has to be rejected and returns the error.
+async fn rejected_logs_filter(engine: &ProxyEngine, filter: serde_json::Value) -> String {
+    let request = JsonRpcRequest::new("eth_getLogs", Some(json!([filter])), json!(1));
+    engine
+        .process_request(request)
+        .await
+        .expect_err("Request should be rejected")
+        .to_string()
+}
+
+#[tokio::test]
+#[serial]
+async fn test_logs_range_limit_also_applies_to_block_tags() {
+    let mut mock = RpcMockBuilder::new().await;
+    let (engine, chain_state) = create_engine_at_tip(&mut mock, 50_000).await;
+    let _ = chain_state.update_finalized(49_000).await;
+
+    for filter in [
+        json!({"fromBlock": "0x0", "toBlock": "latest"}),
+        json!({"fromBlock": "earliest", "toBlock": "pending"}),
+        json!({"fromBlock": "earliest", "toBlock": "finalized"}),
+        json!({"fromBlock": "0x1"}),
+    ] {
+        let error = rejected_logs_filter(&engine, filter.clone()).await;
+        assert!(error.contains("Block range too large"), "{filter}: {error}");
+    }
+
+    let error = rejected_logs_filter(&engine, create_log_filter(0x10, 0x5)).await;
+    assert!(error.contains("fromBlock 16 is after toBlock 5"), "{error}");
+    let error = rejected_logs_filter(&engine, json!({"fromBlock": "newest"})).await;
+    assert!(error.contains("Invalid block parameter"), "{error}");
+    let error = rejected_logs_filter(&engine, json!("0x10")).await;
+    assert!(error.contains("Invalid log filter parameters"), "{error}");
+}
+
+#[tokio::test]
+#[serial]
+async fn test_answer_of_a_lagging_provider_does_not_cover_blocks_it_has_not_reached() {
+    let mut mock = RpcMockBuilder::new().await;
+    let (engine, chain_state) = create_engine_at_tip(&mut mock, 900).await;
+    // Another source, such as a second provider, has already seen block 1000.
+    let _ = chain_state.update_tip_simple(1000).await;
+
+    mock.mock_get_logs_for_range(850, 980, &create_test_logs(850, 900, 1));
+    let _ = get_logs(&engine, create_log_filter(850, 980)).await;
+
+    mock.mock_get_logs_for_range(901, 980, &create_test_logs(901, 980, 1));
+    assert_eq!(
+        get_logs(&engine, create_log_filter(850, 980)).await,
+        (CacheStatus::Partial, (850..=980).collect::<Vec<_>>())
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn test_provider_that_reached_the_block_is_preferred() {
+    let mut lagging = RpcMockBuilder::new().await;
+    let (engine, chain_state) = create_engine_at_tip(&mut lagging, 900).await;
+    let mut current = RpcMockBuilder::new().await;
+    current.mock_block_number(1000);
+    engine
+        .get_upstream_manager()
+        .add_upstream(upstream_config("current", &current.url()));
+    set_tip(&mut lagging, &chain_state, &engine, 900).await;
+    let _ = chain_state.update_tip_simple(1000).await;
+
+    lagging.mock_get_logs(&create_test_logs(850, 900, 1));
+    current.mock_get_logs(&create_test_logs(850, 980, 1));
+
+    for from_block in 850..860 {
+        let filter = json!({"fromBlock": format!("0x{from_block:x}"), "toBlock": "0x3d4",
+            "topicsAnywhere": [format!("0x{:064x}", 1)]});
+        let request = JsonRpcRequest::new("eth_getLogs", Some(json!([filter])), json!(1));
+        let response = engine.process_request(request).await.expect("Request should succeed");
+        assert_eq!(response.serving_upstream.as_deref(), Some("current"));
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn test_scattered_gaps_do_not_cause_a_request_each() {
+    let mut mock = RpcMockBuilder::new().await;
+    let (engine, _) = create_engine_at_tip(&mut mock, 1000).await;
+    for block in (100..200).step_by(2) {
+        mock.mock_get_logs_for_range(block, block, &create_test_logs(block, block, 1));
+        let _ = get_logs(&engine, create_log_filter(block, block)).await;
+    }
+
+    let requests = mock
+        .get_server()
+        .mock("POST", "/")
+        .match_body(Matcher::Regex("eth_getLogs".to_string()))
+        .with_status(200)
+        .with_body_from_request(|request| {
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().expect("body")).expect("valid JSON");
+            let block = |name: &str| {
+                let hex = body["params"][0][name].as_str().expect("block number");
+                u64::from_str_radix(hex.trim_start_matches("0x"), 16).expect("hex block number")
+            };
+            let logs = create_test_logs(block("fromBlock"), block("toBlock"), 1);
+            json!({"jsonrpc": "2.0", "id": 1, "result": logs}).to_string().into_bytes()
+        })
+        .expect_at_most(6)
+        .create();
+
+    let (_, blocks) = get_logs(&engine, create_log_filter(100, 199)).await;
+    assert_eq!(blocks, (100..=199).collect::<Vec<_>>(), "each log once and in order");
+    requests.assert();
+}
+
+#[tokio::test]
+#[serial]
+async fn test_log_cache_lookups_are_counted() {
+    let mut mock = RpcMockBuilder::new().await;
+    let (engine, _) = create_engine_at_tip(&mut mock, 1000).await;
+    mock.mock_get_logs_for_range(100, 109, &create_test_logs(100, 104, 1));
+    mock.mock_get_logs_for_range(110, 119, &create_test_logs(110, 119, 1));
+
+    for (from_block, to_block, expected) in [
+        (100, 109, CacheStatus::Miss),
+        (100, 108, CacheStatus::Full),
+        (100, 119, CacheStatus::Partial),
+        (105, 109, CacheStatus::Empty),
+    ] {
+        let (status, _) = get_logs(&engine, create_log_filter(from_block, to_block)).await;
+        assert_eq!(status, expected);
+    }
+
+    let stats = engine.get_cache_manager().get_stats().await;
+    assert_eq!(
+        (stats.log_cache_hits, stats.log_cache_partial_hits, stats.log_cache_misses),
+        (2, 1, 1)
+    );
+    let metrics = engine.get_metrics_collector();
+    assert_eq!(metrics.get_metrics_summary().await.total_cache_hits, 3);
+    let latencies = metrics.get_internal_metrics().await.latency_histogram;
+    assert_eq!(
+        latencies.get("eth_getLogs:cache").map(std::collections::VecDeque::len),
+        Some(2),
+        "{latencies:?}"
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn test_hedged_answer_names_the_provider_that_sent_it() {
+    let mut primary = RpcMockBuilder::new().await;
+    primary.mock_server_error();
+    let mut backup = RpcMockBuilder::new().await;
+    backup.mock_method("eth_gasPrice", &json!("0x1"));
+
+    let engine = create_test_proxy_engine(&primary.url());
+    let upstream_manager = engine.get_upstream_manager();
+    upstream_manager.add_upstream(upstream_config("backup", &backup.url()));
+    upstream_manager.update_hedge_config(prism_core::upstream::HedgeConfig {
+        enabled: true,
+        ..Default::default()
+    });
+    // Without known latencies, hedging uses only the first provider.
+    for _ in 0..100 {
+        upstream_manager.get_hedge_executor().record_latency("mock-upstream", 500);
+    }
+
+    let request = JsonRpcRequest::new("eth_gasPrice", None, json!(1));
+    let response = engine.process_request(request).await.expect("the backup should answer");
+    assert_eq!(response.serving_upstream.as_deref(), Some("backup"));
 }

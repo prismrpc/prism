@@ -7,11 +7,11 @@ use crate::{
 /// Parses a transaction or block hash parameter: `0x` followed by 32 bytes in hex.
 ///
 /// # Errors
-/// Returns [`ProxyError::InvalidRequest`] for anything else.
+/// Returns [`ProxyError::InvalidParams`] for anything else.
 pub(crate) fn parse_hash(hash: &str) -> Result<[u8; 32], ProxyError> {
     hash.strip_prefix("0x")
         .and_then(parse_hex_array)
-        .ok_or_else(|| ProxyError::InvalidRequest("Invalid hash: expected 0x and 32 bytes".into()))
+        .ok_or_else(|| ProxyError::InvalidParams("Invalid hash: expected 0x and 32 bytes".into()))
 }
 
 /// Converts a `LogFilter` back to JSON-RPC parameter format.
@@ -97,7 +97,7 @@ mod tests {
             ["", "0", "0x", "0x1", "a\u{20ac}", "0x\u{20ac}", &hex, &format!("0x{hex}00")]
         {
             assert!(
-                matches!(parse_hash(invalid), Err(ProxyError::InvalidRequest(_))),
+                matches!(parse_hash(invalid), Err(ProxyError::InvalidParams(_))),
                 "{invalid:?} should be rejected"
             );
         }

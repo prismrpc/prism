@@ -21,15 +21,6 @@ fn test_get_receipt_not_found() {
     assert!(result.is_none());
 }
 
-#[test]
-fn test_get_receipt_with_logs_not_found() {
-    let cache = create_test_cache_manager();
-
-    let hash = [0u8; 32];
-    let result = cache.get_receipt_with_logs(&hash);
-    assert!(result.is_none());
-}
-
 #[tokio::test]
 async fn test_warm_transactions() {
     let cache = create_test_cache_manager();
@@ -53,6 +44,7 @@ async fn test_warm_transactions() {
         v: 27,
         r: [0; 32],
         s: [0; 32],
+        ..Default::default()
     }];
 
     let receipts = vec![ReceiptRecord {
@@ -71,6 +63,7 @@ async fn test_warm_transactions() {
         effective_gas_price: Some(1_000_000_000),
         tx_type: Some(2),
         blob_gas_price: None,
+        ..Default::default()
     }];
 
     cache.warm_transactions(100, 100, transactions, receipts).await;
@@ -99,6 +92,7 @@ async fn test_insert_receipt() {
         effective_gas_price: Some(1_000_000_000),
         tx_type: Some(2),
         blob_gas_price: None,
+        ..Default::default()
     };
 
     cache.insert_receipt(receipt).await;
@@ -125,6 +119,7 @@ async fn test_insert_receipts_bulk_no_stats() {
         effective_gas_price: Some(1_000_000_000),
         tx_type: Some(2),
         blob_gas_price: None,
+        ..Default::default()
     }];
 
     cache.insert_receipts_bulk_no_stats(receipts).await;

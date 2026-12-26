@@ -33,18 +33,21 @@ use crate::{
     auth::AuthError,
     middleware::validation::ValidationError,
     proxy::errors::ProxyError,
-    types::RpcMetrics,
+    types::{counted_method, RpcMetrics},
     upstream::{circuit_breaker::CircuitBreakerState, errors::UpstreamError},
 };
 use metrics::{counter, gauge, histogram};
-use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    sync::{Arc, OnceLock},
-    time::Instant,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+    },
+    time::{Duration, Instant},
 };
-use tokio::sync::RwLock;
+use tokio::{sync::RwLock, task::JoinHandle};
 
 static PROMETHEUS_HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
 
@@ -69,27 +72,6 @@ fn upstream_to_static(upstream: &str) -> Cow<'static, str> {
     let leaked: &'static str = Box::leak(owned.clone().into_boxed_str());
     pool.insert(owned, leaked);
     Cow::Borrowed(leaked)
-}
-
-#[inline]
-fn method_to_static(method: &str) -> Cow<'static, str> {
-    match method {
-        "net_version" => Cow::Borrowed("net_version"),
-        "eth_blockNumber" => Cow::Borrowed("eth_blockNumber"),
-        "eth_chainId" => Cow::Borrowed("eth_chainId"),
-        "eth_gasPrice" => Cow::Borrowed("eth_gasPrice"),
-        "eth_getBalance" => Cow::Borrowed("eth_getBalance"),
-        "eth_getBlockByHash" => Cow::Borrowed("eth_getBlockByHash"),
-        "eth_getBlockByNumber" => Cow::Borrowed("eth_getBlockByNumber"),
-        "eth_getLogs" => Cow::Borrowed("eth_getLogs"),
-        "eth_getTransactionByHash" => Cow::Borrowed("eth_getTransactionByHash"),
-        "eth_getTransactionReceipt" => Cow::Borrowed("eth_getTransactionReceipt"),
-        "eth_getCode" => Cow::Borrowed("eth_getCode"),
-        "eth_call" => Cow::Borrowed("eth_call"),
-        "eth_estimateGas" => Cow::Borrowed("eth_estimateGas"),
-        "eth_getTransactionCount" => Cow::Borrowed("eth_getTransactionCount"),
-        _ => Cow::Owned(method.to_string()),
-    }
 }
 
 pub trait MetricsState {
@@ -123,13 +105,14 @@ impl MetricsState for UpstreamError {
             Self::Timeout => "timeout",
             Self::ConnectionFailed(_) => "connection_failed",
             Self::HttpError(_, _) => "http_error",
-            Self::RpcError(code, message) => {
+            Self::RpcError(code, message, _) => {
                 match RpcErrorCategory::from_code_and_message(*code, message) {
                     RpcErrorCategory::ClientError => "rpc_client_error",
                     RpcErrorCategory::ProviderError => "rpc_provider_error",
                     RpcErrorCategory::RateLimit => "rpc_rate_limit",
                     RpcErrorCategory::ParseError => "rpc_parse_error",
                     RpcErrorCategory::ExecutionError => "rpc_execution_error",
+                    RpcErrorCategory::RequestError => "rpc_request_error",
                 }
             }
             Self::Network(_) => "network_error",
@@ -147,10 +130,11 @@ impl MetricsState for UpstreamError {
 
         match self {
             Self::Timeout | Self::Network(_) | Self::ConcurrencyLimit(_) => 0.5,
-            Self::RpcError(code, message) => {
+            Self::RpcError(code, message, _) => {
                 match RpcErrorCategory::from_code_and_message(*code, message) {
                     RpcErrorCategory::ClientError |
                     RpcErrorCategory::ExecutionError |
+                    RpcErrorCategory::RequestError |
                     RpcErrorCategory::RateLimit => 0.5,
                     RpcErrorCategory::ProviderError | RpcErrorCategory::ParseError => 1.0,
                 }
@@ -195,6 +179,9 @@ impl MetricsState for AuthError {
             Self::ScopeNotAllowed(_, _) => "scope_not_allowed",
             Self::RateLimitExceeded => "rate_limit_exceeded",
             Self::QuotaExceeded => "quota_exceeded",
+            Self::KeyNotFound(_) => "key_not_found",
+            Self::KeyNameTaken(_) => "key_name_taken",
+            Self::UnsupportedMethod(_) => "unsupported_method",
             Self::DatabaseError(_) => "database_error",
             Self::ConfigError(_) => "config_error",
             Self::KeyGenerationError(_) => "key_generation_error",
@@ -209,7 +196,10 @@ impl MetricsState for AuthError {
             Self::MethodNotAllowed(_) |
             Self::ScopeNotAllowed(_, _) |
             Self::RateLimitExceeded |
-            Self::QuotaExceeded => 0.5,
+            Self::QuotaExceeded |
+            Self::KeyNotFound(_) |
+            Self::KeyNameTaken(_) |
+            Self::UnsupportedMethod(_) => 0.5,
             Self::DatabaseError(_) | Self::ConfigError(_) | Self::KeyGenerationError(_) => 1.0,
         }
     }
@@ -218,7 +208,7 @@ impl MetricsState for AuthError {
 impl MetricsState for ProxyError {
     fn as_metric_str(&self) -> &'static str {
         match self {
-            Self::InvalidRequest(_) => "invalid_request",
+            Self::InvalidParams(_) => "invalid_params",
             Self::MethodNotSupported(_) => "method_not_supported",
             Self::RateLimited => "rate_limited",
             Self::Validation(_) => "validation_error",
@@ -229,7 +219,7 @@ impl MetricsState for ProxyError {
 
     fn as_gauge_value(&self) -> f64 {
         match self {
-            Self::InvalidRequest(_) |
+            Self::InvalidParams(_) |
             Self::MethodNotSupported(_) |
             Self::RateLimited |
             Self::Validation(_) => 0.5,
@@ -240,7 +230,25 @@ impl MetricsState for ProxyError {
 
 fn try_init_prometheus_recorder(
 ) -> Result<PrometheusHandle, metrics_exporter_prometheus::BuildError> {
-    PrometheusBuilder::new().install_recorder()
+    prometheus_builder()?.install_recorder()
+}
+
+/// Upper bounds of the histogram buckets for durations, from 1 ms to a minute.
+const DURATION_BUCKETS: &[f64] =
+    &[0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0];
+
+/// Upper bounds of the histogram buckets for the number of requests in a batch.
+const BATCH_SIZE_BUCKETS: &[f64] = &[1.0, 2.0, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0];
+
+/// Configures buckets for the histograms that dashboards and the admin API query. Without buckets
+/// they would be exported as summaries, which cannot be combined over methods or instances.
+fn prometheus_builder() -> Result<PrometheusBuilder, metrics_exporter_prometheus::BuildError> {
+    PrometheusBuilder::new()
+        .set_buckets_for_metric(Matcher::Suffix("_seconds".to_string()), DURATION_BUCKETS)?
+        .set_buckets_for_metric(
+            Matcher::Full("rpc_batch_request_size".to_string()),
+            BATCH_SIZE_BUCKETS,
+        )
 }
 
 #[allow(clippy::expect_used)]
@@ -255,7 +263,7 @@ fn init_prometheus_recorder() -> PrometheusHandle {
                         "Failed to install primary Prometheus recorder, attempting fallback"
                     );
 
-                    let recorder = PrometheusBuilder::new().build_recorder();
+                    let recorder = prometheus_builder().unwrap_or_default().build_recorder();
                     tracing::warn!(
                         "Using fallback Prometheus recorder (install error: {e}) - metrics may not be globally visible"
                     );
@@ -266,8 +274,94 @@ fn init_prometheus_recorder() -> PrometheusHandle {
         .clone()
 }
 
+/// How often recorded durations and sizes are summed up.
+const UPKEEP_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Counts an error of an upstream. `upstream` is `none` if no upstream was asked.
+pub(crate) fn record_upstream_error(upstream: &str, error: &UpstreamError) {
+    counter!(
+        "rpc_upstream_errors_by_type_total",
+        "upstream" => upstream.to_string(),
+        "error_type" => error.as_metric_str()
+    )
+    .increment(1);
+    gauge!("rpc_upstream_error_severity", "upstream" => upstream.to_string())
+        .set(error.as_gauge_value());
+}
+
+/// Counts a reorg after which the blocks from `first` to `last` can have been replaced.
+pub(crate) fn record_reorg(first: u64, last: u64) {
+    let depth = last.saturating_sub(first).saturating_add(1);
+    counter!("rpc_reorgs_detected_total").increment(1);
+    #[allow(clippy::cast_precision_loss)]
+    histogram!("rpc_reorg_depth").record(depth as f64);
+    #[allow(clippy::cast_precision_loss)]
+    gauge!("rpc_last_reorg_block").set(first as f64);
+}
+
+/// Counts an additional request to `hedged`, because `primary` did not answer in time.
+pub(crate) fn record_hedged_request(primary: &str, hedged: &str) {
+    counter!(
+        "rpc_hedged_requests_total",
+        "primary" => primary.to_string(),
+        "hedged" => hedged.to_string()
+    )
+    .increment(1);
+}
+
+/// Records how long Prism waits for this upstream before it asks another one.
+pub(crate) fn record_hedge_delay(upstream: &str, delay: Duration) {
+    histogram!("rpc_hedge_delay_seconds", "upstream" => upstream.to_string())
+        .record(delay.as_secs_f64());
+}
+
+/// Counts which upstream answered first after a hedged request was sent.
+pub(crate) fn record_hedge_winner(upstream: &str, was_primary: bool) {
+    counter!(
+        "rpc_hedge_wins_total",
+        "upstream" => upstream.to_string(),
+        "type" => if was_primary { "primary" } else { "hedged" }
+    )
+    .increment(1);
+}
+
+/// Counts a request that could not be hedged.
+pub(crate) fn record_hedge_skip(reason: &'static str) {
+    counter!("rpc_hedge_skipped_total", "reason" => reason).increment(1);
+}
+
+/// Totals of all requests since the start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RequestTotals {
+    /// Finished requests.
+    pub requests: u64,
+    /// Requests that ended with an error of Prism instead of an answer.
+    pub failed: u64,
+    /// Requests that were answered from the cache, completely or partly.
+    pub cache_hits: u64,
+    /// Sum of the durations of all requests.
+    pub latency_ms: u64,
+}
+
+impl RequestTotals {
+    /// Returns the requests between `earlier` and these totals.
+    #[must_use]
+    pub fn since(self, earlier: Self) -> Self {
+        Self {
+            requests: self.requests.saturating_sub(earlier.requests),
+            failed: self.failed.saturating_sub(earlier.failed),
+            cache_hits: self.cache_hits.saturating_sub(earlier.cache_hits),
+            latency_ms: self.latency_ms.saturating_sub(earlier.latency_ms),
+        }
+    }
+}
+
 pub struct MetricsCollector {
     metrics: Arc<RwLock<RpcMetrics>>,
+    requests: AtomicU64,
+    failed_requests: AtomicU64,
+    cache_hits: AtomicU64,
+    latency_ms: AtomicU64,
     prometheus_handle: PrometheusHandle,
 }
 
@@ -278,7 +372,44 @@ impl MetricsCollector {
     pub fn new() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let prometheus_handle = init_prometheus_recorder();
 
-        Ok(Self { metrics: Arc::new(RwLock::new(RpcMetrics::new())), prometheus_handle })
+        Ok(Self {
+            metrics: Arc::new(RwLock::new(RpcMetrics::new())),
+            requests: AtomicU64::new(0),
+            failed_requests: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            latency_ms: AtomicU64::new(0),
+            prometheus_handle,
+        })
+    }
+
+    /// Returns the totals of all requests since the start.
+    ///
+    /// Unlike the summary, they are complete under load. The difference between two of them
+    /// describes the time in between.
+    #[must_use]
+    pub fn request_totals(&self) -> RequestTotals {
+        RequestTotals {
+            requests: self.requests.load(Ordering::Relaxed),
+            failed: self.failed_requests.load(Ordering::Relaxed),
+            cache_hits: self.cache_hits.load(Ordering::Relaxed),
+            latency_ms: self.latency_ms.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Starts a task that regularly sums up the recorded durations and sizes.
+    ///
+    /// Each one is kept in memory until then. Reading the metrics does the same, but without
+    /// monitoring nobody reads them.
+    #[must_use]
+    pub fn start_upkeep(&self) -> JoinHandle<()> {
+        let handle = self.prometheus_handle.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(UPKEEP_INTERVAL);
+            loop {
+                interval.tick().await;
+                handle.run_upkeep();
+            }
+        })
     }
 
     /// Record an RPC request
@@ -298,12 +429,13 @@ impl MetricsCollector {
     ) {
         // Hot path: lock-free Prometheus metrics (always recorded)
         // Use interned strings to eliminate allocations
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         let upstream_cow = upstream_to_static(upstream);
 
-        counter!("rpc_requests_total", "method" => method_cow.clone(), "upstream" => upstream_cow.clone()).increment(1);
+        counter!("rpc_requests_total", "method" => method_cow, "upstream" => upstream_cow.clone())
+            .increment(1);
         #[allow(clippy::cast_precision_loss)]
-        histogram!("rpc_request_duration_seconds", "method" => method_cow.clone(), "upstream" => upstream_cow.clone()).record(latency_ms as f64 / 1000.0);
+        histogram!("rpc_request_duration_seconds", "method" => method_cow, "upstream" => upstream_cow.clone()).record(latency_ms as f64 / 1000.0);
 
         if success {
             counter!("rpc_requests_success_total", "method" => method_cow, "upstream" => upstream_cow).increment(1);
@@ -311,50 +443,38 @@ impl MetricsCollector {
             counter!("rpc_requests_error_total", "method" => method_cow, "upstream" => upstream_cow).increment(1);
         }
 
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.latency_ms.fetch_add(latency_ms, Ordering::Relaxed);
+        if !success {
+            self.failed_requests.fetch_add(1, Ordering::Relaxed);
+        }
+
         // Opportunistic internal metrics update (non-blocking)
         if let Ok(mut metrics) = self.metrics.try_write() {
             metrics.increment_requests(method);
             metrics.record_latency(method, upstream, latency_ms);
-            if !success {
-                metrics.increment_upstream_errors(upstream);
-            }
         }
         // If lock contention: skip internal metrics, Prometheus metrics already recorded
     }
 
     /// Record a cache hit
     pub fn record_cache_hit(&self, method: &str) {
+        self.cache_hits.fetch_add(1, Ordering::Relaxed);
+
         // Use try_write for non-blocking access - cache hits should be FAST
         if let Ok(mut metrics) = self.metrics.try_write() {
             metrics.increment_cache_hits(method);
         }
         // If lock contention occurs, skip internal metrics update but still record to Prometheus
 
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!("rpc_cache_hits_total", "method" => method_cow).increment(1);
     }
 
     /// Record a cache miss
     pub fn record_cache_miss(&self, method: &str) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!("rpc_cache_misses_total", "method" => method_cow).increment(1);
-    }
-
-    /// Record upstream error
-    ///
-    /// Hot path optimization: Prometheus counter is lock-free (always recorded).
-    /// Internal metrics updated opportunistically.
-    /// String interning eliminates allocations.
-    #[allow(clippy::unused_async)] // Async for API consistency with other record methods
-    pub async fn record_upstream_error(&self, upstream: &str, error_type: &str) {
-        // Hot path: lock-free Prometheus counter with interned strings
-        let upstream_cow = upstream_to_static(upstream);
-        counter!("rpc_upstream_errors_total", "upstream" => upstream_cow, "error_type" => error_type.to_string()).increment(1);
-
-        // Opportunistic internal metrics update
-        if let Ok(mut metrics) = self.metrics.try_write() {
-            metrics.increment_upstream_errors(upstream);
-        }
     }
 
     /// Record a JSON-RPC error with detailed category breakdown
@@ -411,7 +531,7 @@ impl MetricsCollector {
 
     /// Record request validation metrics
     pub fn record_validation(&self, method: &str, success: bool, error_type: Option<&str>) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         if success {
             counter!("rpc_validation_success_total", "method" => method_cow).increment(1);
         } else {
@@ -459,20 +579,10 @@ impl MetricsCollector {
         counter!("rpc_upstream_selections_total", "upstream" => upstream_cow, "reason" => reason.to_string()).increment(1);
     }
 
-    /// Record reorg detection metrics
-    pub fn record_reorg(&self, depth: u64, block_number: u64) {
-        counter!("rpc_reorgs_detected_total").increment(1);
-        #[allow(clippy::cast_precision_loss)]
-        histogram!("rpc_reorg_depth").record(depth as f64);
-        #[allow(clippy::cast_precision_loss)]
-        gauge!("rpc_last_reorg_block").set(block_number as f64);
-    }
-
     /// Record partial cache fulfillment metrics
     pub fn record_partial_cache_fulfillment(&self, method: &str, fulfilled_percentage: f64) {
-        let method_cow = method_to_static(method);
-        counter!("rpc_partial_cache_fulfillments_total", "method" => method_cow.clone())
-            .increment(1);
+        let method_cow = counted_method(method);
+        counter!("rpc_partial_cache_fulfillments_total", "method" => method_cow).increment(1);
         histogram!("rpc_partial_cache_fulfillment_percentage", "method" => method_cow)
             .record(fulfilled_percentage);
     }
@@ -488,7 +598,7 @@ impl MetricsCollector {
 
     // Circuit Breaker Metrics
 
-    /// Record circuit breaker state transition
+    /// Record the current state of a circuit breaker
     pub fn record_circuit_breaker_state(
         &self,
         upstream: &str,
@@ -497,12 +607,6 @@ impl MetricsCollector {
     ) {
         gauge!("rpc_circuit_breaker_state", "upstream" => upstream.to_string())
             .set(state.as_gauge_value());
-        counter!(
-            "rpc_circuit_breaker_transitions_total",
-            "upstream" => upstream.to_string(),
-            "to_state" => state.as_metric_str().to_string()
-        )
-        .increment(1);
         gauge!("rpc_circuit_breaker_failure_count", "upstream" => upstream.to_string())
             .set(f64::from(failure_count));
     }
@@ -738,39 +842,6 @@ impl MetricsCollector {
 
     // Hedging Metrics
 
-    /// Record a hedged request being issued
-    pub fn record_hedged_request(&self, primary_upstream: &str, hedged_upstream: &str) {
-        counter!(
-            "rpc_hedged_requests_total",
-            "primary" => primary_upstream.to_string(),
-            "hedged" => hedged_upstream.to_string()
-        )
-        .increment(1);
-    }
-
-    /// Record which request won the hedge race
-    pub fn record_hedge_winner(&self, upstream: &str, was_primary: bool) {
-        let request_type = if was_primary { "primary" } else { "hedged" };
-        counter!(
-            "rpc_hedge_wins_total",
-            "upstream" => upstream.to_string(),
-            "type" => request_type.to_string()
-        )
-        .increment(1);
-    }
-
-    /// Record the hedge delay used
-    pub fn record_hedge_delay(&self, upstream: &str, delay_ms: u64) {
-        #[allow(clippy::cast_precision_loss)]
-        histogram!("rpc_hedge_delay_ms", "upstream" => upstream.to_string())
-            .record(delay_ms as f64);
-    }
-
-    /// Record hedging being skipped due to insufficient data
-    pub fn record_hedge_skip(&self, reason: &str) {
-        counter!("rpc_hedge_skipped_total", "reason" => reason.to_string()).increment(1);
-    }
-
     // Auth Cache Metrics
 
     /// Record auth cache hit/miss
@@ -831,12 +902,12 @@ impl MetricsCollector {
 
     /// Record request/response sizes
     pub fn record_request_size(&self, method: &str, request_bytes: usize, response_bytes: usize) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         #[allow(clippy::cast_precision_loss)]
         {
             histogram!(
                 "rpc_request_size_bytes",
-                "method" => method_cow.clone()
+                "method" => method_cow
             )
             .record(request_bytes as f64);
             histogram!(
@@ -861,24 +932,9 @@ impl MetricsCollector {
 
     // Error Metrics (using MetricsState trait)
 
-    /// Record an upstream error with detailed type breakdown
-    pub fn record_upstream_error_typed(&self, upstream: &str, error: &UpstreamError) {
-        counter!(
-            "rpc_upstream_errors_by_type_total",
-            "upstream" => upstream.to_string(),
-            "error_type" => error.as_metric_str().to_string()
-        )
-        .increment(1);
-        gauge!(
-            "rpc_upstream_error_severity",
-            "upstream" => upstream.to_string()
-        )
-        .set(error.as_gauge_value());
-    }
-
     /// Record a validation error with type breakdown
     pub fn record_validation_error(&self, method: &str, error: &ValidationError) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!(
             "rpc_validation_errors_by_type_total",
             "method" => method_cow,
@@ -904,7 +960,7 @@ impl MetricsCollector {
 
     /// Record a proxy error with type breakdown
     pub fn record_proxy_error(&self, method: &str, error: &ProxyError) {
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!(
             "rpc_proxy_errors_by_type_total",
             "method" => method_cow,
@@ -938,7 +994,7 @@ impl MetricsCollector {
         duration_ms: u64,
     ) {
         self.record_request(method, upstream, true, duration_ms).await;
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!("rpc_operations_success_total", "operation" => operation.to_string(), "method" => method_cow).increment(1);
     }
 
@@ -952,7 +1008,7 @@ impl MetricsCollector {
         error_type: &str,
     ) {
         self.record_request(method, upstream, false, duration_ms).await;
-        let method_cow = method_to_static(method);
+        let method_cow = counted_method(method);
         counter!("rpc_operations_failure_total", "operation" => operation.to_string(), "method" => method_cow, "error_type" => error_type.to_string()).increment(1);
     }
 
@@ -960,6 +1016,9 @@ impl MetricsCollector {
     pub async fn reset_metrics(&self) {
         let mut metrics = self.metrics.write().await;
         *metrics = RpcMetrics::new();
+        for total in [&self.requests, &self.failed_requests, &self.cache_hits, &self.latency_ms] {
+            total.store(0, Ordering::Relaxed);
+        }
         tracing::info!("Metrics reset");
     }
 
@@ -969,7 +1028,6 @@ impl MetricsCollector {
         let metrics = self.metrics.read().await;
         let total_requests: u64 = metrics.requests_total.values().sum();
         let total_cache_hits: u64 = metrics.cache_hits_total.values().sum();
-        let total_upstream_errors: u64 = metrics.upstream_errors_total.values().sum();
         let cache_hit_rate = if total_requests > 0 {
             total_cache_hits as f64 / total_requests as f64
         } else {
@@ -990,7 +1048,7 @@ impl MetricsCollector {
         MetricsSummary {
             total_requests,
             total_cache_hits,
-            total_upstream_errors,
+            failed_requests: self.failed_requests.load(Ordering::Relaxed),
             cache_hit_rate,
             average_latency_ms: avg_latency,
             // Convert &'static str keys to String for serialization at the API boundary
@@ -1001,11 +1059,6 @@ impl MetricsCollector {
                 .collect(),
             cache_hits_by_method: metrics
                 .cache_hits_total
-                .iter()
-                .map(|(&k, &v)| (k.to_string(), v))
-                .collect(),
-            errors_by_upstream: metrics
-                .upstream_errors_total
                 .iter()
                 .map(|(&k, &v)| (k.to_string(), v))
                 .collect(),
@@ -1024,12 +1077,12 @@ impl MetricsCollector {
 pub struct MetricsSummary {
     pub total_requests: u64,
     pub total_cache_hits: u64,
-    pub total_upstream_errors: u64,
+    /// Requests that ended with an error of Prism instead of an answer.
+    pub failed_requests: u64,
     pub cache_hit_rate: f64,
     pub average_latency_ms: f64,
     pub requests_by_method: std::collections::HashMap<String, u64>,
     pub cache_hits_by_method: std::collections::HashMap<String, u64>,
-    pub errors_by_upstream: std::collections::HashMap<String, u64>,
     pub rate_limit_rejections: u64,
     pub auth_failures: u64,
     pub validation_failures: u64,
@@ -1088,11 +1141,15 @@ mod tests {
         let collector = MetricsCollector::new().unwrap();
         collector.record_request("eth_getBlockByNumber", "infura", true, 100).await;
         collector.record_cache_hit("eth_getBlockByNumber");
-        collector.record_upstream_error("infura", "timeout").await;
+        collector.record_request("eth_getBlockByNumber", "infura", false, 300).await;
         let summary = collector.get_metrics_summary().await;
-        assert_eq!(summary.total_requests, 1);
+        assert_eq!(summary.total_requests, 2);
         assert_eq!(summary.total_cache_hits, 1);
-        assert_eq!(summary.total_upstream_errors, 1);
+        assert_eq!(summary.failed_requests, 1);
+        assert_eq!(
+            collector.request_totals(),
+            RequestTotals { requests: 2, failed: 1, cache_hits: 1, latency_ms: 400 }
+        );
     }
 
     #[test]
@@ -1100,12 +1157,11 @@ mod tests {
         let summary = MetricsSummary {
             total_requests: 100,
             total_cache_hits: 50,
-            total_upstream_errors: 5,
+            failed_requests: 5,
             cache_hit_rate: 0.5,
             average_latency_ms: 150.0,
             requests_by_method: std::collections::HashMap::new(),
             cache_hits_by_method: std::collections::HashMap::new(),
-            errors_by_upstream: std::collections::HashMap::new(),
             rate_limit_rejections: 10,
             auth_failures: 2,
             validation_failures: 3,
@@ -1119,48 +1175,35 @@ mod tests {
         assert_eq!(summary.auth_failures, 2);
     }
 
-    // method_to_static Tests
-
     #[test]
-    fn test_method_to_static_common_methods() {
-        // Common methods should return Borrowed (static strings)
-        let methods = [
-            "net_version",
-            "eth_blockNumber",
-            "eth_chainId",
-            "eth_gasPrice",
-            "eth_getBalance",
-            "eth_getBlockByHash",
-            "eth_getBlockByNumber",
-            "eth_getLogs",
-            "eth_getTransactionByHash",
-            "eth_getTransactionReceipt",
-            "eth_getCode",
-            "eth_call",
-            "eth_estimateGas",
-            "eth_getTransactionCount",
-        ];
+    fn test_histograms_have_buckets() {
+        let recorder = prometheus_builder().unwrap().build_recorder();
+        metrics::with_local_recorder(&recorder, || {
+            histogram!("rpc_request_duration_seconds").record(0.02);
+            histogram!("rpc_batch_request_size").record(3.0);
+        });
 
-        for method in &methods {
-            let cow = method_to_static(method);
-            assert!(
-                matches!(cow, Cow::Borrowed(_)),
-                "Method {method} should return Borrowed, got Owned"
-            );
+        let output = recorder.handle().render();
+        for line in [
+            "# TYPE rpc_request_duration_seconds histogram",
+            r#"rpc_request_duration_seconds_bucket{le="0.01"} 0"#,
+            r#"rpc_request_duration_seconds_bucket{le="0.025"} 1"#,
+            r#"rpc_batch_request_size_bucket{le="2"} 0"#,
+            r#"rpc_batch_request_size_bucket{le="5"} 1"#,
+        ] {
+            assert!(output.contains(line), "{line} is missing in:\n{output}");
         }
     }
 
-    #[test]
-    fn test_method_to_static_unknown_method() {
-        let cow = method_to_static("custom_unknown_method");
-        assert!(matches!(cow, Cow::Owned(_)));
-    }
+    // Method Label Tests
 
     #[test]
-    fn test_method_to_static_values() {
-        assert_eq!(method_to_static("eth_blockNumber").as_ref(), "eth_blockNumber");
-        assert_eq!(method_to_static("eth_getLogs").as_ref(), "eth_getLogs");
-        assert_eq!(method_to_static("custom_method").as_ref(), "custom_method");
+    fn test_method_names_from_clients_do_not_become_labels() {
+        for method in crate::types::ALLOWED_METHODS {
+            assert_eq!(counted_method(method), *method);
+        }
+        assert_eq!(counted_method("custom_method"), "unsupported");
+        assert_eq!(counted_method(""), "unsupported");
     }
 
     // upstream_to_static Tests
@@ -1254,11 +1297,8 @@ mod tests {
 
     #[test]
     fn test_proxy_error_metrics() {
-        assert_eq!(
-            ProxyError::InvalidRequest("test".to_string()).as_metric_str(),
-            "invalid_request"
-        );
-        assert_eq!(ProxyError::InvalidRequest("test".to_string()).as_gauge_value(), 0.5);
+        assert_eq!(ProxyError::InvalidParams("test".to_string()).as_metric_str(), "invalid_params");
+        assert_eq!(ProxyError::InvalidParams("test".to_string()).as_gauge_value(), 0.5);
 
         assert_eq!(ProxyError::RateLimited.as_metric_str(), "rate_limited");
         assert_eq!(ProxyError::RateLimited.as_gauge_value(), 0.5);
@@ -1291,18 +1331,6 @@ mod tests {
 
         let summary = collector.get_metrics_summary().await;
         assert_eq!(summary.total_cache_hits, 2);
-    }
-
-    #[tokio::test]
-    async fn test_record_upstream_error() {
-        let collector = MetricsCollector::new().unwrap();
-
-        collector.record_upstream_error("upstream-1", "timeout").await;
-        collector.record_upstream_error("upstream-1", "connection_failed").await;
-        collector.record_upstream_error("upstream-2", "timeout").await;
-
-        let summary = collector.get_metrics_summary().await;
-        assert_eq!(summary.total_upstream_errors, 3);
     }
 
     #[tokio::test]
@@ -1407,13 +1435,6 @@ mod tests {
     }
 
     #[test]
-    fn test_record_reorg() {
-        let collector = MetricsCollector::new().unwrap();
-
-        collector.record_reorg(2, 12_345_678);
-    }
-
-    #[test]
     fn test_record_partial_cache_fulfillment() {
         let collector = MetricsCollector::new().unwrap();
 
@@ -1466,21 +1487,6 @@ mod tests {
     }
 
     #[test]
-    fn test_record_hedged_request() {
-        let collector = MetricsCollector::new().unwrap();
-
-        collector.record_hedged_request("upstream-1", "upstream-2");
-    }
-
-    #[test]
-    fn test_record_hedge_winner() {
-        let collector = MetricsCollector::new().unwrap();
-
-        collector.record_hedge_winner("upstream-1", true);
-        collector.record_hedge_winner("upstream-2", false);
-    }
-
-    #[test]
     fn test_record_auth_cache() {
         let collector = MetricsCollector::new().unwrap();
 
@@ -1496,17 +1502,6 @@ mod tests {
     }
 
     // Typed Error Recording Tests
-
-    #[test]
-    fn test_record_upstream_error_typed() {
-        let collector = MetricsCollector::new().unwrap();
-
-        collector.record_upstream_error_typed("upstream-1", &UpstreamError::Timeout);
-        collector.record_upstream_error_typed(
-            "upstream-1",
-            &UpstreamError::ConnectionFailed("test".to_string()),
-        );
-    }
 
     #[test]
     fn test_record_validation_error() {

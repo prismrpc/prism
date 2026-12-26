@@ -26,10 +26,10 @@ The Hedging module implements request hedging to improve tail latency (P95/P99) 
 The hedging strategy operates through latency-aware request duplication:
 
 1. **Latency Tracking**: Monitor P90/P95/P99 latencies per upstream using a sliding window (default: last 1000 requests)
-2. **Primary Request**: Send request to the best upstream based on scoring
+2. **Primary Request**: Send request to the upstream with the best response time
 3. **Hedge Delay**: Calculate delay based on configured percentile (e.g., P95) clamped to min/max bounds
 4. **Conditional Hedging**: If primary doesn't respond within the delay, send hedged requests to other upstreams
-5. **First Wins**: Return the first successful response and cancel remaining requests
+5. **First Wins**: Return the first successful response. The remaining requests finish in the background, so that their latency and failures are recorded
 6. **Latency Recording**: Track all response times to improve future hedging decisions
 
 ## Core Responsibilities
@@ -37,7 +37,7 @@ The hedging strategy operates through latency-aware request duplication:
 - Track latency percentiles (P50/P90/P95/P99) for each upstream using efficient sliding window
 - Calculate optimal hedge delays based on historical latency distribution
 - Execute parallel hedged requests with intelligent timing
-- Return first successful response while canceling slower requests
+- Return first successful response, and send failed requests to the next upstream
 - Support runtime configuration updates without service restart
 - Minimize overhead when hedging is disabled or insufficient latency data exists
 
@@ -52,11 +52,8 @@ HedgeExecutor
 ├── latency_trackers: DashMap<String, LatencyTracker>
 │   └── Per-upstream latency tracking for percentile calculation
 ├── Execution Strategies
-│   ├── execute_simple() - Single upstream, no hedging
 │   ├── execute_hedged() - Main entry point with hedging logic
-│   ├── execute_with_hedging() - Primary + delayed hedged requests
-│   ├── execute_parallel_hedged() - Race all hedged requests
-│   └── execute_hedged_fallback() - Fallback when primary fails
+│   └── execute_with_hedging() - Primary, delayed hedged requests and failover
 └── Utility Methods
     ├── record_latency() - Track response times
     ├── calculate_hedge_delay() - Compute delay from percentiles
@@ -225,7 +222,7 @@ Client Request → Select upstream → Send primary request
                                    ├─ Primary still pending...
                                    ├─ Send hedged request to backup
                                    │  └─ Hedged responds in 50ms → Return 
-                                   └─ Cancel primary (was going to take 800ms)
+                                   └─ Primary finishes in the background (800ms)
 Total: 201ms (vs 801ms without hedging)
 ```
 
@@ -468,7 +465,7 @@ match executor.execute_hedged(&request, upstreams).await {
 3. **Calculate Hedge Delay** (lines 323-331)
    - Query latency tracker for primary upstream
    - Compute delay based on `latency_quantile` percentile
-   - Fall back to simple execution if insufficient data
+   - Only failover if there is not enough data
 
 4. **Execute with Hedging** (line 343)
    - Delegate to `execute_with_hedging()` for the full hedging logic
@@ -559,110 +556,7 @@ Duration::from_millis(2000)
 
 ### Execute with Hedging
 
-**Location**: Lines 369-427 in hedging.rs
-
-```rust
-async fn execute_with_hedging(
-    &self,
-    request: &JsonRpcRequest,
-    upstreams: Vec<Arc<UpstreamEndpoint>>,
-    max_parallel: usize,
-    hedge_delay: Duration,
-) -> Result<JsonRpcResponse, UpstreamError>
-```
-
-**Algorithm**:
-
-```
-1. SEND PRIMARY REQUEST
-   └─ Start async request to upstreams[0]
-
-2. RACE TWO FUTURES
-   ├─ A. Primary completes
-   │  ├─ If success: Record latency and return response
-   │  └─ If error: Execute fallback with remaining upstreams
-   │
-   └─ B. Hedge delay elapsed
-      └─ Send parallel hedged requests to all upstreams
-         └─ Return first successful response
-```
-
-**tokio::select! Usage** (lines 392-426):
-```rust
-tokio::select! {
-    // Branch A: Primary completes before hedge delay
-    result = primary_future => {
-        match result {
-            Ok(response) => {
-                self.record_latency(&primary_name, latency_ms).await;
-                Ok(response)  // Fast path: return immediately
-            }
-            Err(e) => {
-                // Primary failed, try hedged fallback
-                self.execute_hedged_fallback(request, &upstreams[1..], max_parallel - 1).await
-            }
-        }
-    }
-
-    // Branch B: Hedge delay elapsed, primary still pending
-    () = tokio::time::sleep(hedge_delay) => {
-        // Issue hedged requests to all upstreams in parallel
-        self.execute_parallel_hedged(request, upstreams, max_parallel, start).await
-    }
-}
-```
-
-**Key Insight**: The `select!` macro races the two branches. Whichever completes first wins, and the other is cancelled.
-
-### Parallel Hedged Execution
-
-**Location**: Lines 429-490 in hedging.rs
-
-```rust
-async fn execute_parallel_hedged(
-    &self,
-    request: &JsonRpcRequest,
-    upstreams: Vec<Arc<UpstreamEndpoint>>,
-    max_parallel: usize,
-    start_time: Instant,
-) -> Result<JsonRpcResponse, UpstreamError>
-```
-
-**Algorithm**:
-
-```
-1. CREATE FUTURES for up to max_parallel upstreams
-   └─ futures = [upstream_1.send(), upstream_2.send(), upstream_3.send()]
-
-2. RACE ALL FUTURES using select_all
-   └─ Loop:
-      ├─ select_all(futures) → (result, _index, remaining_futures)
-      ├─ If result is Ok: Record latency, return response 
-      ├─ If result is Err: Log error, continue to next
-      └─ futures = remaining_futures
-
-3. IF ALL FAIL
-   └─ Return Err(NoHealthyUpstreams)
-```
-
-**Why select_all?**:
-- Returns first completed future (success or error)
-- Provides remaining futures to continue racing if first fails
-- Cancels all remaining futures when one succeeds
-
-**Example Execution**:
-```
-Start: 3 hedged requests sent in parallel
-
-T+50ms:  upstream_2 returns Error (timeout)
-         → Log error, continue racing upstream_1 and upstream_3
-
-T+80ms:  upstream_3 returns Ok(response)
-         → Record latency, return response
-         → Cancel upstream_1 (was going to take 200ms)
-
-Total latency: 80ms (vs 200ms if we waited for all)
-```
+See [Execute Hedged Request Flow](architecture.md#execute-hedged-request-flow).
 
 ### Percentile Calculation
 
@@ -978,7 +872,7 @@ async fn test_hedging_with_fast_primary() {
 async fn test_hedging_all_upstreams_fail() {
     // Setup: All upstreams return errors
     // Execute: Hedged request
-    // Assert: NoHealthyUpstreams error returned
+    // Assert: the last error is returned
 }
 
 #[tokio::test]

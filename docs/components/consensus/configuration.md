@@ -10,7 +10,6 @@ This guide provides comprehensive configuration documentation for Prism's consen
 
 ### ConsensusConfig
 
-**Location**: Lines 33-73 in consensus.rs
 
 ```rust
 pub struct ConsensusConfig {
@@ -31,7 +30,6 @@ pub struct ConsensusConfig {
 ### `enabled: bool`
 
 **Default**: `false`
-**Location**: Line 39 in consensus.rs
 
 Controls whether consensus validation is active globally.
 
@@ -59,8 +57,6 @@ enabled = true
 ### `max_count: usize`
 
 **Default**: `3`
-**Location**: Line 43 in consensus.rs
-**Default Function**: Lines 75-77 in consensus.rs
 
 Maximum number of upstreams to query in parallel for consensus.
 
@@ -96,8 +92,6 @@ max_count = 3  # Query 3 upstreams per consensus request
 ### `min_count: usize`
 
 **Default**: `2`
-**Location**: Line 47 in consensus.rs
-**Default Function**: Lines 79-81 in consensus.rs
 
 Minimum number of upstreams that must agree for consensus to be achieved.
 
@@ -140,10 +134,12 @@ assert!(min_count >= 1, "min_count must be at least 1");
 ### `dispute_behavior: DisputeBehavior`
 
 **Default**: `PreferBlockHeadLeader`
-**Location**: Line 52 in consensus.rs
-**Enum Location**: Lines 118-128 in consensus.rs
 
-Defines behavior when upstreams disagree and consensus cannot be reached.
+Defines which answer is returned if there is no consensus. That is the case if no answer was given by `min_count` upstreams, and also if two different answers got the same number of votes, for example 2 against 2.
+
+If the upstreams are equal by the rule below, the most common answer wins, then data over an empty result, then the order of the upstreams. With `prefer_non_empty`, only answers with data are considered if there are any.
+
+Nobody is penalized in a dispute, because nothing shows which upstream is wrong.
 
 #### DisputeBehavior::PreferBlockHeadLeader (DEFAULT)
 
@@ -167,7 +163,6 @@ Query 3 upstreams, all respond differently:
 No consensus (each response unique)
 → Select Upstream A (highest block 18000000)
 → Return response X
-→ Penalize B and C
 ```
 
 **Advantages**:
@@ -203,7 +198,6 @@ Query 3 upstreams, all respond differently:
 No consensus (each response unique)
 → Return Err(UpstreamError::ConsensusFailure)
 → Client receives error
-→ Penalize all upstreams (none agreed)
 ```
 
 **Advantages**:
@@ -225,7 +219,7 @@ No consensus (each response unique)
 
 #### DisputeBehavior::AcceptAnyValid
 
-**Description**: Accept any valid response without requiring consensus.
+**Description**: Return the most common answer, or the one of the first upstream in the configuration if there is no most common one.
 
 **Use Case**: Performance-focused applications where availability is more important than consensus
 
@@ -238,18 +232,16 @@ dispute_behavior = "AcceptAnyValid"
 **Behavior**:
 ```
 Query 3 upstreams, all respond differently:
-├─ Upstream A: response X (first to respond)
+├─ Upstream A: response X
 ├─ Upstream B: response Y
 └─ Upstream C: response Z
 
 No consensus (each response unique)
-→ Return first valid response (response X)
-→ Still penalize disagreeing upstreams
+→ Return response X (A comes first in the configuration)
 ```
 
 **Advantages**:
 -  Maximizes availability (always returns a response)
--  Lower latency (can return as soon as first response arrives)
 -  Tolerates high disagreement rates
 
 **Disadvantages**:
@@ -286,7 +278,6 @@ Query 3 upstreams, all respond differently:
 No consensus (each response unique)
 → Select Upstream A (highest score 95.0)
 → Return response X
-→ Penalize B and C
 ```
 
 **Advantages**:
@@ -299,17 +290,17 @@ No consensus (each response unique)
 -  May not reflect current state (score is historical)
 -  Requires mature scoring data to be effective
 
-**Note**: Implementation currently defaults to `AcceptAnyValid` behavior (lines 515-534 in consensus/engine.rs). Full scoring integration is planned.
+**Note**: Scores are also recorded if `[scoring]` is not enabled. An upstream has no score, which counts as 0, until it has `scoring.min_samples` answers.
 
 ---
 
 ### `failure_behavior: FailureBehavior`
 
 **Default**: `AcceptAnyValid`
-**Location**: Line 55 in consensus.rs
-**Enum Location**: Lines 137-145 in consensus.rs
 
-Defines behavior when some or all upstreams return errors instead of valid responses.
+Defines behavior when upstreams fail or do not answer in time.
+
+JSON-RPC errors that the request itself causes, for example a block range that is too large, are not failures. If no upstream has a result, the client gets the most common of these errors with its original code and message.
 
 #### FailureBehavior::AcceptAnyValid (DEFAULT)
 
@@ -348,7 +339,7 @@ Query 3 upstreams:
 
 #### FailureBehavior::ReturnError
 
-**Description**: Return an error if any upstream fails.
+**Description**: Return an error if any upstream fails. Every query has to wait for all upstreams.
 
 **Use Case**: Conservative applications requiring all upstreams to be operational
 
@@ -389,7 +380,7 @@ Consensus could be achieved (2 agree), but 1 upstream failed
 
 #### FailureBehavior::UseHighestScore
 
-**Description**: When failures occur, use the response from the highest-scoring upstream that succeeded.
+**Description**: If an upstream failed and there is no consensus, use the response from the highest-scoring upstream that succeeded. This replaces `dispute_behavior`, except for `ReturnError`.
 
 **Use Case**: Trust historically reliable upstreams during partial failures
 
@@ -425,8 +416,6 @@ Query 3 upstreams:
 ### `low_participants_behavior: LowParticipantsBehavior`
 
 **Default**: `AcceptAvailable`
-**Location**: Line 59 in consensus.rs
-**Enum Location**: Lines 154-162 in consensus.rs
 
 Defines behavior when fewer than `min_count` upstreams are available or respond.
 
@@ -544,8 +533,6 @@ Healthy upstreams < min_count
 ### `methods: Vec<String>`
 
 **Default**: `["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getTransactionByHash", "eth_getTransactionReceipt", "eth_getLogs"]`
-**Location**: Line 63 in consensus.rs
-**Default Function**: Lines 83-91 in consensus.rs
 
 List of RPC methods that require consensus validation.
 
@@ -613,58 +600,23 @@ methods = [
 ### `disagreement_penalty: f64`
 
 **Default**: `10.0`
-**Location**: Line 67 in consensus.rs
-**Default Function**: Lines 93-95 in consensus.rs
 
-Score penalty points to apply to upstreams that disagree with consensus.
+Whether upstreams that disagree with a consensus are penalized.
 
-**How It Works**:
-1. Consensus achieved: 2 upstreams return response X, 1 returns response Y
-2. Consensus selects response X (majority)
-3. Call `scoring_engine.record_error(upstream_name)` for upstream that returned Y
-4. Upstream's score reduced, affecting future selection probability
+- **0**: No penalty
+- **Above 0**: The disagreement counts as one failed request for the score of the upstream. The size of the value makes no difference. How much errors matter is set by `scoring.weights.error_rate`.
 
-**Value Range**:
-- **0.0**: No penalty (disagreements ignored)
-- **1.0-5.0**: Light penalty (minor score reduction)
-- **10.0**: Moderate penalty (default, noticeable impact)
-- **20.0+**: Heavy penalty (strong disincentive)
-- **100.0+**: Severe penalty (upstream effectively disabled)
+Upstreams are only penalized if at least `min_count` others agreed on a different answer, and never for requests for the latest block, because correct upstreams see new blocks at different times.
 
-**Example**:
-```toml
-[consensus]
-disagreement_penalty = 15.0  # Stronger penalty for disagreements
-```
-
-**Recommendations**:
-- **Development**: 0.0-5.0 (lenient, allows testing)
-- **Production**: 10.0-15.0 (balanced feedback loop)
-- **Critical Systems**: 20.0+ (low tolerance for errors)
-
-**Integration with Scoring**:
-```rust
-// In consensus/engine.rs line 423
-scoring_engine.record_error(upstream_name).await;
-```
-
-The actual score impact depends on the `ScoringEngine` configuration. This penalty is applied via the standard error recording mechanism.
+`dispute_threshold` is independent of this setting. It excludes upstreams from consensus queries for a while if they disagree too often.
 
 ---
 
 ### `timeout_seconds: u64`
 
 **Default**: `10`
-**Location**: Line 72 in consensus.rs
-**Default Function**: Lines 97-99 in consensus.rs
 
-Maximum time to wait for consensus responses before timing out.
-
-**Timeout Scope**: Covers the entire consensus operation:
-1. Query all upstreams in parallel
-2. Wait for responses
-3. Group responses by hash
-4. Determine consensus
+How long to wait for the answers of the upstreams.
 
 **Example**:
 ```toml
@@ -675,14 +627,18 @@ timeout_seconds = 15  # Allow 15 seconds for consensus
 **Timeout Behavior**:
 ```
 Start consensus → Query 3 upstreams in parallel
-├─ Upstream A: responds in 200ms 
-├─ Upstream B: responds in 500ms 
+├─ Upstream A: responds in 200ms with X
+├─ Upstream B: responds in 500ms with X
 └─ Upstream C: hangs (no response)
 
-After 10 seconds (timeout):
-→ Return Err(UpstreamError::Timeout)
-→ Upstream C marked as timed out
+After 500 ms, C cannot change the result anymore (2 of 3 agree)
+→ Wait 500 ms longer for C, to find out if it disagrees
+→ Return response X after about 1 second
 ```
+
+If the missing answers can still change the result, Prism waits until the timeout and then decides with the answers it has. `UpstreamError::Timeout` is only returned if no upstream answered at all.
+
+Queries that are not finished by then go on in the background, so upstreams that do not answer are still noticed by the circuit breaker and the score.
 
 **Value Recommendations**:
 
@@ -697,15 +653,6 @@ After 10 seconds (timeout):
 - **Short timeout (5s)**: Fast failure detection, may timeout on slow upstreams
 - **Medium timeout (10s)**: Balanced (default)
 - **Long timeout (30s+)**: Tolerates slow upstreams, poor user experience
-
-**Implementation**:
-```rust
-// Line 382 in consensus.rs
-let timeout = std::time::Duration::from_secs(config.timeout_seconds);
-let results = tokio::time::timeout(timeout, futures_util::future::join_all(futures))
-    .await
-    .map_err(|_| UpstreamError::Timeout)?;
-```
 
 ## Configuration Presets
 
@@ -812,28 +759,25 @@ While the TOML configuration is the primary method, environment variables can ov
 
 ```bash
 # Enable/disable consensus
-export PRISM_CONSENSUS_ENABLED=true
+export PRISM__CONSENSUS__ENABLED=true
 
 # Upstream counts
-export PRISM_CONSENSUS_MAX_COUNT=3
-export PRISM_CONSENSUS_MIN_COUNT=2
+export PRISM__CONSENSUS__MAX_COUNT=3
+export PRISM__CONSENSUS__MIN_COUNT=2
 
 # Timeout
-export PRISM_CONSENSUS_TIMEOUT_SECONDS=10
+export PRISM__CONSENSUS__TIMEOUT_SECONDS=10
 
 # Penalty
-export PRISM_CONSENSUS_DISAGREEMENT_PENALTY=10.0
+export PRISM__CONSENSUS__DISAGREEMENT_PENALTY=10.0
 
 # Behaviors (use enum variant names)
-export PRISM_CONSENSUS_DISPUTE_BEHAVIOR=PreferBlockHeadLeader
-export PRISM_CONSENSUS_FAILURE_BEHAVIOR=AcceptAnyValid
-export PRISM_CONSENSUS_LOW_PARTICIPANTS_BEHAVIOR=AcceptAvailable
-
-# Methods (comma-separated)
-export PRISM_CONSENSUS_METHODS="eth_getLogs,eth_call,eth_getBlockByNumber"
+export PRISM__CONSENSUS__DISPUTE_BEHAVIOR=PreferBlockHeadLeader
+export PRISM__CONSENSUS__FAILURE_BEHAVIOR=AcceptAnyValid
+export PRISM__CONSENSUS__LOW_PARTICIPANTS_BEHAVIOR=AcceptAvailable
 ```
 
-**Note**: Exact environment variable names depend on the config loading implementation. Check `crates/prism-core/src/config/` for specifics.
+`methods` can only be set in the file, because it is a list.
 
 ## Runtime Configuration Updates
 
@@ -870,7 +814,7 @@ println!("New max_count: {}", updated_config.max_count);
 
 ## Validation Rules
 
-The consensus configuration should satisfy these invariants:
+If consensus is enabled, Prism does not start unless all of these are true:
 
 ```rust
 // min_count must not exceed max_count
@@ -883,8 +827,15 @@ assert!(config.max_count >= 1);
 // Timeout must be positive
 assert!(config.timeout_seconds > 0);
 
-// Penalty should be non-negative
+// Penalty must not be negative
 assert!(config.disagreement_penalty >= 0.0);
+
+// These must be positive, too
+assert!(config.max_concurrent_queries > 0);
+assert!(config.dispute_threshold != Some(0));
+
+// Prism must support all methods
+assert!(config.methods.iter().all(|method| is_method_allowed(method)));
 ```
 
 ## Common Configuration Mistakes
@@ -981,7 +932,7 @@ dispute_behavior = "ReturnError"
 
 ### Consensus Timeouts
 
-**Symptom**: Frequent `Timeout` errors during consensus
+**Symptom**: Frequent `Timeout` errors during consensus. They mean that no upstream answered in time.
 
 **Possible Causes**:
 1. `timeout_seconds` too low for slow upstreams
@@ -1001,13 +952,11 @@ dispute_behavior = "ReturnError"
 
 **Possible Causes**:
 1. `disagreement_penalty = 0.0`
-2. Scoring engine not configured
-3. Disagreeing upstreams not properly identified
+2. There was no quorum, or the requests are for the latest block
 
 **Solutions**:
 1. Set `disagreement_penalty > 0.0` (default 10.0)
-2. Verify `ScoringEngine` is initialized
-3. Check logs for penalty application
+2. Check with more upstreams, so that a majority is possible
 
 ---
 

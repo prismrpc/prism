@@ -47,7 +47,7 @@
       "type": "timeseries",
       "targets": [
         {
-          "expr": "rate(rpc_upstream_errors_total[5m])",
+          "expr": "sum by (upstream, error_type) (rate(rpc_upstream_errors_by_type_total[5m]))",
           "legendFormat": "{{upstream}} - {{error_type}}",
           "datasource": { "type": "prometheus", "uid": "prometheus" }
         }

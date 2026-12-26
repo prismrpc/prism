@@ -97,11 +97,13 @@ impl RoutingContext {
     /// that have synced to that block. During reorgs, block-specific filtering
     /// may temporarily return empty even when upstreams are healthy. This method
     /// falls back to all healthy upstreams in that case to prevent spurious errors.
+    ///
+    /// Upstreams that should be avoided at the moment come last.
     pub async fn get_capable_upstreams(
         &self,
         request: &JsonRpcRequest,
     ) -> Vec<Arc<UpstreamEndpoint>> {
-        if let Some(block_number) = extract_requested_block(request) {
+        let mut upstreams = if let Some(block_number) = extract_requested_block(request) {
             let block_specific =
                 self.load_balancer.get_healthy_upstreams_for_block(block_number).await;
 
@@ -116,7 +118,9 @@ impl RoutingContext {
             }
         } else {
             self.load_balancer.get_healthy_upstreams().await
-        }
+        };
+        upstreams.sort_by_key(|upstream| upstream.should_be_avoided());
+        upstreams
     }
 
     /// Checks if any healthy upstreams are available.
@@ -173,6 +177,21 @@ fn parse_block_param(value: &serde_json::Value) -> Option<u64> {
     BlockParameter::parse_number(s)
 }
 
+/// Returns `true` if the response to this request contains the newest block of the upstream.
+#[must_use]
+pub fn asks_for_head(request: &JsonRpcRequest) -> bool {
+    match request.method.as_str() {
+        "eth_blockNumber" => true,
+        "eth_getBlockByNumber" => request
+            .params
+            .as_ref()
+            .and_then(|params| params.get(0))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|block| matches!(block, "latest" | "pending")),
+        _ => false,
+    }
+}
+
 /// Extracts block number from a JSON-RPC response if available.
 ///
 /// Supports extracting block numbers from:
@@ -190,5 +209,24 @@ pub fn extract_block_number(request: &JsonRpcRequest, response: &JsonRpcResponse
             .as_ref()
             .and_then(|result| result.get("number").and_then(BlockParameter::from_json_value)),
         _ => None,
+    }
+}
+
+/// Whether an upstream says that something does not exist which another one may have.
+///
+/// Upstreams that lag behind or lack old data answer `null` for blocks, transactions and receipts
+/// that exist. Blocks above the known chain tip are not expected to exist, and clients that wait
+/// for the next block ask for them all the time.
+#[must_use]
+pub fn may_exist_elsewhere(request: &JsonRpcRequest, response: &JsonRpcResponse, tip: u64) -> bool {
+    if response.error.is_some() || response.result.as_ref().is_some_and(|r| !r.is_null()) {
+        return false;
+    }
+    match request.method.as_str() {
+        "eth_getBlockByHash" | "eth_getTransactionByHash" | "eth_getTransactionReceipt" => true,
+        "eth_getBlockByNumber" => {
+            extract_requested_block(request).is_some_and(|number| number <= tip)
+        }
+        _ => false,
     }
 }

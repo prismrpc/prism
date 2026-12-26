@@ -1,13 +1,14 @@
+use super::utils::{call_rpc, CliError, CliResult};
 use futures::stream::{self, StreamExt};
 use prettytable::{row, Table};
-use serde::Deserialize;
+use prism_core::config::UpstreamProvider;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    fmt::Write,
     fs,
+    io::Write,
     time::{Duration as StdDuration, Instant},
 };
-use tokio::time::timeout;
 use url::Url;
 
 #[derive(Debug, Deserialize)]
@@ -30,7 +31,8 @@ pub struct ProcessedEndpoint {
     pub chain_name: String,
     pub domain_name: String,
     pub http_url: String,
-    pub ws_url: String,
+    /// WebSocket URL with the same host, if Chainlist has one
+    pub ws_url: Option<String>,
     pub response_time_ms: Option<u64>,
     pub is_working: bool,
 }
@@ -38,6 +40,8 @@ pub struct ProcessedEndpoint {
 #[derive(Debug)]
 pub struct FetchOptions {
     pub output_file: String,
+    /// Overwrite the output file if it exists
+    pub force: bool,
     pub chain_ids: Vec<u64>,
     pub chain_name_filter: Option<String>,
     pub protocol_filter: ProtocolFilter,
@@ -73,6 +77,10 @@ pub enum SpeedTest {
 // Splitting it would reduce readability by separating related steps.
 #[allow(clippy::too_many_lines)]
 pub async fn fetch_endpoints(options: FetchOptions) -> Result<(), Box<dyn std::error::Error>> {
+    if matches!(options.run_mode, RunMode::Normal) && !options.list_chains && !options.force {
+        reject_existing_file(&options.output_file)?;
+    }
+
     println!("Fetching RPC endpoints from Chainlist...");
 
     let client = reqwest::Client::new();
@@ -105,32 +113,7 @@ pub async fn fetch_endpoints(options: FetchOptions) -> Result<(), Box<dyn std::e
             }
         }
 
-        for rpc_value in chain.rpc.clone() {
-            if let Some(endpoint) = extract_rpc_endpoint(&rpc_value) {
-                if matches!(options.protocol_filter, ProtocolFilter::HttpsOnly) &&
-                    !endpoint.url.starts_with("https://")
-                {
-                    continue;
-                }
-                if matches!(options.protocol_filter, ProtocolFilter::WssOnly) &&
-                    !endpoint.url.starts_with("wss://")
-                {
-                    continue;
-                }
-                if let Some(ref tracking) = options.tracking_filter {
-                    let endpoint_tracking = endpoint.tracking.as_deref().unwrap_or("none");
-                    if endpoint_tracking != tracking {
-                        continue;
-                    }
-                }
-
-                if endpoint.url.starts_with("https://") {
-                    if let Some(processed) = process_endpoint(&chain, &endpoint) {
-                        processed_endpoints.push(processed);
-                    }
-                }
-            }
-        }
+        processed_endpoints.extend(select_endpoints(&chain, &options));
     }
 
     println!("[SUCCESS] Processed {} endpoints", processed_endpoints.len());
@@ -152,6 +135,7 @@ pub async fn fetch_endpoints(options: FetchOptions) -> Result<(), Box<dyn std::e
         });
 
         print_speed_results(&processed_endpoints);
+        processed_endpoints.retain(|endpoint| endpoint.is_working);
     }
 
     let mut final_endpoints = handle_duplicates(processed_endpoints);
@@ -161,17 +145,67 @@ pub async fn fetch_endpoints(options: FetchOptions) -> Result<(), Box<dyn std::e
         println!("[INFO] Limited to {} endpoints per chain", options.limit);
     }
 
-    let env_content = generate_env_content(&final_endpoints, false);
+    let config = generate_config(&final_endpoints)?;
 
     if matches!(options.run_mode, RunMode::DryRun) {
-        println!("{env_content}");
+        println!("{config}");
     } else {
-        fs::write(&options.output_file, env_content)?;
+        write_file(&options.output_file, &config, options.force)?;
         println!("[INFO] Endpoints written to: {}", options.output_file);
     }
 
     print_summary(&options, &final_endpoints);
 
+    Ok(())
+}
+
+/// Returns the HTTPS endpoints of a chain that match the filters.
+fn select_endpoints(chain: &ChainlistChain, options: &FetchOptions) -> Vec<ProcessedEndpoint> {
+    chain
+        .rpc
+        .iter()
+        .filter_map(extract_rpc_endpoint)
+        .filter(|endpoint| endpoint.url.starts_with("https://") && !is_template(&endpoint.url))
+        .filter(|endpoint| {
+            options
+                .tracking_filter
+                .as_deref()
+                .is_none_or(|tracking| endpoint.tracking.as_deref().unwrap_or("none") == tracking)
+        })
+        .filter_map(|endpoint| process_endpoint(chain, &endpoint))
+        .filter_map(|endpoint| match options.protocol_filter {
+            ProtocolFilter::All => Some(endpoint),
+            ProtocolFilter::HttpsOnly => Some(ProcessedEndpoint { ws_url: None, ..endpoint }),
+            ProtocolFilter::WssOnly => endpoint.ws_url.is_some().then_some(endpoint),
+        })
+        .collect()
+}
+
+fn reject_existing_file(path: &str) -> CliResult<()> {
+    if std::path::Path::new(path).exists() {
+        return Err(already_exists(path));
+    }
+    Ok(())
+}
+
+fn already_exists(path: &str) -> CliError {
+    CliError::Config(format!("File {path} already exists. Use --force to overwrite."))
+}
+
+/// Writes a file. Only replaces an existing one with `force`.
+fn write_file(path: &str, content: &str, force: bool) -> CliResult<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true);
+    if force {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
+    }
+    let mut file = options.open(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => already_exists(path),
+        _ => CliError::Io(format!("{path}: {e}")),
+    })?;
+    file.write_all(content.as_bytes())?;
     Ok(())
 }
 
@@ -194,7 +228,7 @@ fn print_summary(options: &FetchOptions, final_endpoints: &[ProcessedEndpoint]) 
         "  Protocol filter: {}",
         match options.protocol_filter {
             ProtocolFilter::HttpsOnly => "https",
-            ProtocolFilter::WssOnly => "wss",
+            ProtocolFilter::WssOnly => "https with wss",
             ProtocolFilter::All => "all",
         }
     );
@@ -280,38 +314,11 @@ async fn test_endpoint_speeds(
             async move {
                 let start = Instant::now();
 
-                let rpc_request = serde_json::json!({
-                    "jsonrpc": "2.0",
-                    "method": "eth_blockNumber",
-                    "params": [],
-                    "id": 1
-                });
-
-                let result = timeout(
-                    StdDuration::from_secs(timeout_secs),
-                    client
-                        .post(&endpoint.http_url)
-                        .header("Content-Type", "application/json")
-                        .json(&rpc_request)
-                        .send(),
-                )
-                .await;
-
-                let elapsed = start.elapsed();
-
-                match result {
-                    Ok(Ok(response)) => {
-                        if response.status().is_success() {
-                            endpoint.response_time_ms =
-                                Some(u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
-                            endpoint.is_working = true;
-                        } else {
-                            endpoint.is_working = false;
-                        }
-                    }
-                    _ => {
-                        endpoint.is_working = false;
-                    }
+                let result = call_rpc(&client, &endpoint.http_url, "eth_blockNumber").await;
+                endpoint.is_working = result.is_ok();
+                if endpoint.is_working {
+                    endpoint.response_time_ms =
+                        Some(u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX));
                 }
 
                 endpoint
@@ -366,7 +373,14 @@ fn extract_rpc_endpoint(rpc_value: &serde_json::Value) -> Option<RpcEndpoint> {
 
 fn process_endpoint(chain: &ChainlistChain, endpoint: &RpcEndpoint) -> Option<ProcessedEndpoint> {
     let domain_name = extract_domain_name(&endpoint.url)?;
-    let ws_url = endpoint.url.replace("https://", "wss://");
+    let host = Url::parse(&endpoint.url).ok()?.host_str()?.to_string();
+    let ws_url = chain
+        .rpc
+        .iter()
+        .filter_map(extract_rpc_endpoint)
+        .map(|other| other.url)
+        .filter(|url| url.starts_with("wss://") && !is_template(url))
+        .find(|url| Url::parse(url).is_ok_and(|url| url.host_str() == Some(host.as_str())));
 
     Some(ProcessedEndpoint {
         chain_id: chain.chain_id,
@@ -377,6 +391,11 @@ fn process_endpoint(chain: &ChainlistChain, endpoint: &RpcEndpoint) -> Option<Pr
         response_time_ms: None,
         is_working: true,
     })
+}
+
+/// Returns `true` for URLs such as `https://mainnet.infura.io/v3/${INFURA_API_KEY}`.
+fn is_template(url: &str) -> bool {
+    url.contains("${")
 }
 
 fn extract_domain_name(url: &str) -> Option<String> {
@@ -435,58 +454,41 @@ fn apply_chain_limits(endpoints: Vec<ProcessedEndpoint>, limit: usize) -> Vec<Pr
     limited_endpoints
 }
 
-fn generate_env_content(endpoints: &[ProcessedEndpoint], include_speed_info: bool) -> String {
-    let timestamp = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC");
+/// Creates the `[[upstreams.providers]]` sections of a Prism configuration.
+fn generate_config(endpoints: &[ProcessedEndpoint]) -> CliResult<String> {
+    #[derive(Serialize)]
+    struct Config {
+        upstreams: Upstreams,
+    }
+    #[derive(Serialize)]
+    struct Upstreams {
+        providers: Vec<UpstreamProvider>,
+    }
 
     let mut content = format!(
-        "# RPC Endpoints from Chainlist\n\
-         # Generated on: {timestamp}\n\
-         # Format: CHAIN_ID|NAME|HTTPS|WSS,CHAIN_ID|NAME2|HTTPS2|WSS2,...\n"
+        "# RPC endpoints from Chainlist, generated on {}\n\
+         # Copy the providers that you want to use into your Prism configuration.\n\
+         # All providers of one Prism instance have to serve the same chain.\n\n",
+        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S UTC")
     );
 
-    if include_speed_info {
-        content.push_str("# Endpoints are sorted by response time (fastest first)\n");
-        content.push_str("# Only working endpoints are included\n");
-    }
-
-    content.push('\n');
-
-    if endpoints.is_empty() {
-        content.push_str("RPC_UPSTREAMS=\"\"\n");
-    } else {
-        let mut writer = String::new();
-        for (i, ep) in endpoints.iter().enumerate() {
-            let entry = format!("{}|{}|{}|{}", ep.chain_id, ep.domain_name, ep.http_url, ep.ws_url);
-            if include_speed_info && ep.is_working {
-                if let Some(response_time) = ep.response_time_ms {
-                    writeln!(&mut writer, "{entry} # {response_time}ms").unwrap();
-                }
-            }
-            if i < endpoints.len() - 1 {
-                writeln!(&mut writer).unwrap();
-            }
-        }
-        writeln!(content, "RPC_UPSTREAMS=\"{writer}\"").unwrap();
-    }
-
-    content.push_str("\n# Example usage in your application:\n");
+    let providers = endpoints
+        .iter()
+        .map(|endpoint| UpstreamProvider {
+            name: endpoint.domain_name.clone(),
+            chain_id: endpoint.chain_id,
+            https_url: endpoint.http_url.clone(),
+            wss_url: endpoint.ws_url.clone(),
+            weight: 1,
+            timeout_seconds: 30,
+            circuit_breaker_threshold: 2,
+            circuit_breaker_timeout_seconds: 1,
+        })
+        .collect();
+    let config = Config { upstreams: Upstreams { providers } };
     content
-        .push_str("# The RPC_UPSTREAMS variable contains comma-separated entries in the format:\n");
-    content.push_str("# CHAIN_ID|NAME|HTTPS_URL|WSS_URL,CHAIN_ID|NAME2|HTTPS_URL2|WSS_URL2,...\n");
-    content.push_str("#\n");
-    content.push_str("# Each entry provides:\n");
-    content.push_str("# - CHAIN_ID: The blockchain network ID\n");
-    content.push_str("# - NAME: Extracted domain name (with suffixes for duplicates)\n");
-    content.push_str("# - HTTPS_URL: The HTTP RPC endpoint\n");
-    content.push_str("# - WSS_URL: The WebSocket RPC endpoint (auto-generated from HTTPS)\n");
-
-    if include_speed_info {
-        content.push_str("#\n");
-        content.push_str("# Endpoints are ordered by response time (fastest first)\n");
-        content.push_str("# Response times are included as comments for reference\n");
-    }
-
-    content
+        .push_str(&toml::to_string_pretty(&config).map_err(|e| CliError::General(e.to_string()))?);
+    Ok(content)
 }
 
 #[cfg(test)]
@@ -622,8 +624,11 @@ mod tests {
     // Tests for process_endpoint
     #[test]
     fn test_process_endpoint_valid_https_url() {
-        let chain =
-            ChainlistChain { chain_id: 1, name: "Ethereum Mainnet".to_string(), rpc: vec![] };
+        let chain = ChainlistChain {
+            chain_id: 1,
+            name: "Ethereum Mainnet".to_string(),
+            rpc: vec!["wss://other.io".into(), "wss://mainnet.infura.io/ws/v3/key".into()],
+        };
 
         let endpoint = RpcEndpoint {
             url: "https://mainnet.infura.io/v3/key".to_string(),
@@ -638,7 +643,7 @@ mod tests {
         assert_eq!(processed.chain_name, "Ethereum Mainnet");
         assert_eq!(processed.domain_name, "infura");
         assert_eq!(processed.http_url, "https://mainnet.infura.io/v3/key");
-        assert_eq!(processed.ws_url, "wss://mainnet.infura.io/v3/key");
+        assert_eq!(processed.ws_url.as_deref(), Some("wss://mainnet.infura.io/ws/v3/key"));
         assert_eq!(processed.response_time_ms, None);
         assert!(processed.is_working);
     }
@@ -663,7 +668,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura".to_string(),
                 http_url: "https://infura.io".to_string(),
-                ws_url: "wss://infura.io".to_string(),
+                ws_url: Some("wss://infura.io".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -672,7 +677,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "alchemy".to_string(),
                 http_url: "https://alchemy.com".to_string(),
-                ws_url: "wss://alchemy.com".to_string(),
+                ws_url: Some("wss://alchemy.com".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -692,7 +697,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura".to_string(),
                 http_url: "https://infura.io/1".to_string(),
-                ws_url: "wss://infura.io/1".to_string(),
+                ws_url: Some("wss://infura.io/1".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -701,7 +706,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura".to_string(),
                 http_url: "https://infura.io/2".to_string(),
-                ws_url: "wss://infura.io/2".to_string(),
+                ws_url: Some("wss://infura.io/2".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -721,7 +726,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura".to_string(),
                 http_url: "https://infura.io/1".to_string(),
-                ws_url: "wss://infura.io/1".to_string(),
+                ws_url: Some("wss://infura.io/1".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -730,7 +735,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura".to_string(),
                 http_url: "https://infura.io/2".to_string(),
-                ws_url: "wss://infura.io/2".to_string(),
+                ws_url: Some("wss://infura.io/2".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -739,7 +744,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura".to_string(),
                 http_url: "https://infura.io/3".to_string(),
-                ws_url: "wss://infura.io/3".to_string(),
+                ws_url: Some("wss://infura.io/3".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -768,7 +773,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura".to_string(),
                 http_url: "https://infura.io".to_string(),
-                ws_url: "wss://infura.io".to_string(),
+                ws_url: Some("wss://infura.io".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -777,7 +782,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "alchemy".to_string(),
                 http_url: "https://alchemy.com".to_string(),
-                ws_url: "wss://alchemy.com".to_string(),
+                ws_url: Some("wss://alchemy.com".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -795,7 +800,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura".to_string(),
                 http_url: "https://infura.io".to_string(),
-                ws_url: "wss://infura.io".to_string(),
+                ws_url: Some("wss://infura.io".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -804,7 +809,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "alchemy".to_string(),
                 http_url: "https://alchemy.com".to_string(),
-                ws_url: "wss://alchemy.com".to_string(),
+                ws_url: Some("wss://alchemy.com".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -822,7 +827,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura".to_string(),
                 http_url: "https://infura.io".to_string(),
-                ws_url: "wss://infura.io".to_string(),
+                ws_url: Some("wss://infura.io".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -831,7 +836,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "alchemy".to_string(),
                 http_url: "https://alchemy.com".to_string(),
-                ws_url: "wss://alchemy.com".to_string(),
+                ws_url: Some("wss://alchemy.com".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -840,7 +845,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "quicknode".to_string(),
                 http_url: "https://quicknode.com".to_string(),
-                ws_url: "wss://quicknode.com".to_string(),
+                ws_url: Some("wss://quicknode.com".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -860,7 +865,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura1".to_string(),
                 http_url: "https://infura1.io".to_string(),
-                ws_url: "wss://infura1.io".to_string(),
+                ws_url: Some("wss://infura1.io".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -869,7 +874,7 @@ mod tests {
                 chain_name: "Ethereum".to_string(),
                 domain_name: "infura2".to_string(),
                 http_url: "https://infura2.io".to_string(),
-                ws_url: "wss://infura2.io".to_string(),
+                ws_url: Some("wss://infura2.io".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -878,7 +883,7 @@ mod tests {
                 chain_name: "Polygon".to_string(),
                 domain_name: "alchemy1".to_string(),
                 http_url: "https://alchemy1.com".to_string(),
-                ws_url: "wss://alchemy1.com".to_string(),
+                ws_url: Some("wss://alchemy1.com".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -887,7 +892,7 @@ mod tests {
                 chain_name: "Polygon".to_string(),
                 domain_name: "alchemy2".to_string(),
                 http_url: "https://alchemy2.com".to_string(),
-                ws_url: "wss://alchemy2.com".to_string(),
+                ws_url: Some("wss://alchemy2.com".to_string()),
                 response_time_ms: None,
                 is_working: true,
             },
@@ -906,111 +911,94 @@ mod tests {
         assert_eq!(result.len(), 0);
     }
 
-    // Tests for generate_env_content
-    #[test]
-    fn test_generate_env_content_empty() {
-        let endpoints = vec![];
-        let result = generate_env_content(&endpoints, false);
-
-        assert!(result.contains("# RPC Endpoints from Chainlist"));
-        assert!(result.contains("RPC_UPSTREAMS=\"\""));
-        assert!(!result.contains("sorted by response time"));
-    }
-
-    #[test]
-    fn test_generate_env_content_single_endpoint() {
-        let endpoints = vec![ProcessedEndpoint {
+    fn endpoint(name: &str, ws_url: Option<&str>) -> ProcessedEndpoint {
+        ProcessedEndpoint {
             chain_id: 1,
             chain_name: "Ethereum".to_string(),
-            domain_name: "infura".to_string(),
-            http_url: "https://infura.io".to_string(),
-            ws_url: "wss://infura.io".to_string(),
-            response_time_ms: Some(100),
+            domain_name: name.to_string(),
+            http_url: format!("https://{name}.example/v3"),
+            ws_url: ws_url.map(String::from),
+            response_time_ms: None,
             is_working: true,
-        }];
-
-        let result = generate_env_content(&endpoints, true);
-
-        assert!(result.contains("# RPC Endpoints from Chainlist"));
-        assert!(result.contains("RPC_UPSTREAMS="));
-        assert!(result.contains("1|infura|https://infura.io|wss://infura.io"));
+        }
     }
 
     #[test]
-    fn test_generate_env_content_multiple_endpoints() {
-        let endpoints = vec![
-            ProcessedEndpoint {
-                chain_id: 1,
-                chain_name: "Ethereum".to_string(),
-                domain_name: "infura".to_string(),
-                http_url: "https://infura.io".to_string(),
-                ws_url: "wss://infura.io".to_string(),
-                response_time_ms: Some(100),
-                is_working: true,
-            },
-            ProcessedEndpoint {
-                chain_id: 137,
-                chain_name: "Polygon".to_string(),
-                domain_name: "alchemy".to_string(),
-                http_url: "https://alchemy.com".to_string(),
-                ws_url: "wss://alchemy.com".to_string(),
-                response_time_ms: Some(150),
-                is_working: true,
-            },
-        ];
+    fn test_generated_file_is_a_valid_configuration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("upstreams.toml").display().to_string();
+        let endpoints = [endpoint("a", Some("wss://a.example/ws")), endpoint("b", None)];
 
-        let result = generate_env_content(&endpoints, true);
+        write_file(&path, &generate_config(&endpoints).unwrap(), false).unwrap();
+        let providers =
+            prism_core::config::AppConfig::from_file(&path).unwrap().upstreams.providers;
 
-        assert!(result.contains("1|infura|https://infura.io|wss://infura.io"));
-        assert!(result.contains("137|alchemy|https://alchemy.com|wss://alchemy.com"));
+        let found: Vec<_> = providers
+            .iter()
+            .map(|p| (p.name.as_str(), p.https_url.as_str(), p.wss_url.as_deref()))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("a", "https://a.example/v3", Some("wss://a.example/ws")),
+                ("b", "https://b.example/v3", None)
+            ]
+        );
     }
 
     #[test]
-    fn test_generate_env_content_with_speed_info() {
-        let endpoints = vec![ProcessedEndpoint {
+    fn test_existing_file_is_only_replaced_with_force() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml").display().to_string();
+        assert!(reject_existing_file(&path).is_ok());
+        fs::write(&path, "my configuration").unwrap();
+
+        assert!(reject_existing_file(&path).is_err());
+        assert!(write_file(&path, "new", false).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "my configuration");
+
+        write_file(&path, "new", true).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    }
+
+    #[test]
+    fn test_protocol_filters() {
+        let chain = ChainlistChain {
             chain_id: 1,
-            chain_name: "Ethereum".to_string(),
-            domain_name: "infura".to_string(),
-            http_url: "https://infura.io".to_string(),
-            ws_url: "wss://infura.io".to_string(),
-            response_time_ms: Some(250),
-            is_working: true,
-        }];
+            name: "Ethereum".to_string(),
+            rpc: vec![
+                serde_json::json!({"url": "https://both.example"}),
+                serde_json::json!({"url": "wss://both.example/ws"}),
+                serde_json::json!({"url": "https://plain.example"}),
+                serde_json::json!({"url": "wss://alone.example"}),
+                serde_json::json!({"url": "https://keyed.example/${API_KEY}"}),
+            ],
+        };
+        let select = |protocol_filter| {
+            let options = FetchOptions {
+                output_file: String::new(),
+                force: false,
+                chain_ids: Vec::new(),
+                chain_name_filter: None,
+                protocol_filter,
+                tracking_filter: None,
+                run_mode: RunMode::DryRun,
+                speed_test: SpeedTest::Disabled,
+                limit: 0,
+                timeout_secs: 1,
+                concurrency: 1,
+                list_chains: false,
+            };
+            select_endpoints(&chain, &options)
+                .into_iter()
+                .map(|e| (e.domain_name, e.ws_url))
+                .collect::<Vec<_>>()
+        };
+        let both = ("both".to_string(), Some("wss://both.example/ws".to_string()));
+        let plain = ("plain".to_string(), None);
 
-        let result = generate_env_content(&endpoints, true);
-
-        assert!(result.contains("# Endpoints are sorted by response time"));
-        assert!(result.contains("# Only working endpoints are included"));
-        assert!(result.contains("# 250ms"));
-    }
-
-    #[test]
-    fn test_generate_env_content_without_speed_info() {
-        let endpoints = vec![ProcessedEndpoint {
-            chain_id: 1,
-            chain_name: "Ethereum".to_string(),
-            domain_name: "infura".to_string(),
-            http_url: "https://infura.io".to_string(),
-            ws_url: "wss://infura.io".to_string(),
-            response_time_ms: Some(250),
-            is_working: true,
-        }];
-
-        let result = generate_env_content(&endpoints, false);
-
-        assert!(!result.contains("sorted by response time"));
-        assert!(!result.contains("250ms"));
-    }
-
-    #[test]
-    fn test_generate_env_content_contains_usage_examples() {
-        let endpoints = vec![];
-        let result = generate_env_content(&endpoints, false);
-
-        assert!(result.contains("# Example usage in your application"));
-        assert!(result.contains("# - CHAIN_ID: The blockchain network ID"));
-        assert!(result.contains("# - NAME: Extracted domain name"));
-        assert!(result.contains("# - HTTPS_URL: The HTTP RPC endpoint"));
-        assert!(result.contains("# - WSS_URL: The WebSocket RPC endpoint"));
+        assert_eq!(select(ProtocolFilter::All), [both.clone(), plain.clone()]);
+        assert_eq!(select(ProtocolFilter::WssOnly), [both]);
+        assert_eq!(select(ProtocolFilter::HttpsOnly), [("both".to_string(), None), plain]);
     }
 }

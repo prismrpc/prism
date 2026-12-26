@@ -17,10 +17,32 @@ pub struct RateLimiter {
 }
 
 #[derive(Debug, Clone)]
-struct TokenBucket {
+pub(super) struct TokenBucket {
     tokens: f64,
     last_refill: Instant,
     last_access: Instant,
+}
+
+impl TokenBucket {
+    pub(super) fn new(now: Instant, max_tokens: u32) -> Self {
+        Self { tokens: f64::from(max_tokens), last_refill: now, last_access: now }
+    }
+
+    /// Takes one token. Returns `false` if the bucket is empty.
+    pub(super) fn try_take(&mut self, now: Instant, max_tokens: u32, refill_rate: u32) -> bool {
+        self.last_access = now;
+
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens = (self.tokens + elapsed * f64::from(refill_rate)).min(f64::from(max_tokens));
+        self.last_refill = now;
+
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl RateLimiter {
@@ -73,50 +95,19 @@ impl RateLimiter {
         let now = Instant::now();
 
         if let Some(mut bucket) = self.buckets.get_mut(key) {
-            return Self::process_existing_bucket(
-                &mut bucket,
-                now,
-                self.max_tokens,
-                self.refill_rate,
-            );
+            return bucket.try_take(now, self.max_tokens, self.refill_rate);
         }
 
         if self.buckets.len() >= self.max_buckets {
             return false;
         }
 
-        let mut bucket = self.buckets.entry(key.to_string()).or_insert_with(|| TokenBucket {
-            tokens: f64::from(self.max_tokens),
-            last_refill: now,
-            last_access: now,
-        });
+        let mut bucket = self
+            .buckets
+            .entry(key.to_string())
+            .or_insert_with(|| TokenBucket::new(now, self.max_tokens));
 
-        Self::process_existing_bucket(&mut bucket, now, self.max_tokens, self.refill_rate)
-    }
-
-    fn process_existing_bucket(
-        bucket: &mut TokenBucket,
-        now: Instant,
-        max_tokens: u32,
-        refill_rate: u32,
-    ) -> bool {
-        bucket.last_access = now;
-
-        let elapsed = now.duration_since(bucket.last_refill);
-        let tokens_to_add =
-            (elapsed.as_secs_f64() * f64::from(refill_rate)).min(f64::from(max_tokens));
-
-        if tokens_to_add > 0.0 {
-            bucket.tokens = (bucket.tokens + tokens_to_add).min(f64::from(max_tokens));
-            bucket.last_refill = now;
-        }
-
-        if bucket.tokens >= 1.0 {
-            bucket.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
+        bucket.try_take(now, self.max_tokens, self.refill_rate)
     }
 
     #[must_use]

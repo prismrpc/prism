@@ -203,8 +203,7 @@ pub enum RuntimeError {
 // Builder validates early
 let runtime = PrismRuntimeBuilder::new()
     .with_config(invalid_config)
-    .build()
-    .await?;  // Error here, not later
+    .build()?;  // Error here, not later
 
 // vs manual approach (errors can happen anywhere)
 let chain_state = Arc::new(ChainState::new());
@@ -287,8 +286,7 @@ let dev_runtime = PrismRuntimeBuilder::new()
     .with_config(config)
     .enable_health_checker()
     .enable_websocket_subscriptions()
-    .build()
-    .await?;
+    .build()?;
 
 // Production: Same, with metrics
 let prod_runtime = PrismRuntimeBuilder::new()
@@ -296,8 +294,7 @@ let prod_runtime = PrismRuntimeBuilder::new()
     .enable_health_checker()
     .enable_websocket_subscriptions()
     .with_shutdown_channel_capacity(64)  // More tasks
-    .build()
-    .await?;
+    .build()?;
 ```
 
 ### Testing
@@ -308,8 +305,7 @@ let test_runtime = PrismRuntimeBuilder::new()
     .with_config(test_config)
     .disable_health_checker()       // No I/O overhead
     .disable_websocket_subscriptions()  // No network
-    .build()
-    .await?;
+    .build()?;
 ```
 
 ### Embedded (Trading Bot)
@@ -321,8 +317,7 @@ let bot_runtime = PrismRuntimeBuilder::new()
     .disable_health_checker()
     .disable_websocket_subscriptions()
     .disable_cache_cleanup()        // Manual control
-    .build()
-    .await?;
+    .build()?;
 ```
 
 ## Extension Points
@@ -347,8 +342,7 @@ tokio::spawn(async move {
 ```rust
 let runtime = PrismRuntimeBuilder::new()
     .with_config(config)
-    .build()
-    .await?;
+    .build()?;
 
 // Add upstream dynamically
 runtime.upstream_manager()

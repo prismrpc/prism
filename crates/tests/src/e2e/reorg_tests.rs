@@ -224,7 +224,8 @@ async fn test_reorg_detection_basic() {
 
     // Get block hashes before reorg (from Prism to populate cache)
     let mut old_hashes = Vec::new();
-    for i in 0..=reorg_depth {
+    // The rollback keeps the target block, and one more if a new block arrives before it
+    for i in 2..=reorg_depth {
         let block_num = target_block + i;
         let block_hex = format_hex_u64(block_num);
         let response =

@@ -32,7 +32,6 @@ AppConfig (Root)
 │       └── circuit_breaker_timeout_seconds
 ├── cache: CacheConfig
 │   ├── enabled
-│   ├── cache_ttl_seconds
 │   └── manager_config: CacheManagerConfig
 │       ├── log_cache
 │       ├── block_cache
@@ -48,8 +47,7 @@ AppConfig (Root)
 │   ├── enabled
 │   └── database_url
 ├── metrics: MetricsConfig
-│   ├── enabled
-│   └── prometheus_port
+│   └── enabled
 ├── logging: LoggingConfig
 │   ├── level
 │   └── format
@@ -117,16 +115,20 @@ Server binding configuration and request handling parameters.
 - `bind_address: String` - IP address to bind the server to (default: "127.0.0.1")
 - `bind_port: u16` - Port number for HTTP server (default: 3030)
 - `max_concurrent_requests: usize` - Maximum simultaneous requests (default: 100)
-- `request_timeout_seconds: u64` - Request timeout in seconds (default: 30)
+- `request_timeout_seconds: u64` - Time until a request is answered with an error, in seconds (default: 90)
 
 **Default Values (Lines 220-228 in `crates/prism-core/src/config/mod.rs`):**
 - `bind_address`: "127.0.0.1" (localhost only)
 - `bind_port`: 3030
 - `max_concurrent_requests`: 100
-- `request_timeout_seconds`: 30 seconds
+- `request_timeout_seconds`: 90 seconds
 
 **Functionality:**
-Controls server socket binding and request concurrency limits. The `bind_address` defaults to localhost for security, requiring explicit configuration for external access. The `max_concurrent_requests` parameter provides backpressure protection against overload.
+Controls server socket binding and request concurrency limits. The `bind_address` defaults to localhost for security, requiring explicit configuration for external access. The `max_concurrent_requests` parameter provides backpressure protection against overload. Further requests wait.
+
+`request_timeout_seconds` covers the whole request, including the wait for other requests and attempts with several providers. It should be longer than `timeout_seconds` of the providers. Otherwise a request that times out at one provider cannot be sent to another one, and Prism logs a warning at the start.
+
+Separately, a client has 10 seconds to send the body of a request.
 
 ### UpstreamProvider
 
@@ -139,19 +141,19 @@ Configuration for a single RPC provider endpoint.
 - `chain_id: u64` - Ethereum chain ID (1 for mainnet, 1337 for devnet, etc.)
 - `https_url: String` - HTTP(S) endpoint URL for JSON-RPC requests
 - `wss_url: Option<String>` - Optional WebSocket URL for subscriptions
-- `weight: u32` - Load balancing weight, higher values receive more traffic (default: 1)
+- `weight: u32` - Load balancing weight (default: 1). The provider with the lowest response time divided by its weight gets the requests
 - `timeout_seconds: u64` - Request timeout for this provider (default: 30)
 - `circuit_breaker_threshold: u32` - Consecutive failures before circuit breaks (default: 2)
 - `circuit_breaker_timeout_seconds: u64` - Seconds to wait before retrying (default: 1)
 
 **Default Values (Lines 75-89 in `crates/prism-core/src/config/mod.rs`):**
-- `weight`: 1 (equal distribution)
+- `weight`: 1 (only the response time counts)
 - `timeout_seconds`: 30 seconds
 - `circuit_breaker_threshold`: 2 consecutive failures
 - `circuit_breaker_timeout_seconds`: 1 second cooldown
 
 **Functionality:**
-Each provider represents a distinct RPC endpoint. The `weight` field enables weighted round-robin load balancing. Circuit breaker parameters prevent cascading failures by temporarily disabling unhealthy providers. WebSocket URLs enable chain tip subscriptions for cache invalidation.
+Each provider represents a distinct RPC endpoint. With `weight = 2`, a provider is preferred until it takes twice as long as one with weight 1. Circuit breaker parameters prevent cascading failures by temporarily disabling unhealthy providers. WebSocket URLs enable chain tip subscriptions for cache invalidation.
 
 ### UpstreamsConfig
 
@@ -178,16 +180,14 @@ Wrapper for cache system configuration.
 
 **Fields:**
 - `enabled: bool` - Master switch for caching system (default: true)
-- `cache_ttl_seconds: u64` - Default TTL for cached responses (default: 300)
 - `manager_config: CacheManagerConfig` - Advanced cache settings (nested struct)
 
 **Default Implementation (Lines 289-297 in `crates/prism-core/src/config/mod.rs`):**
 - `enabled`: true
-- `cache_ttl_seconds`: 300 (5 minutes)
 - `manager_config`: Delegated to `CacheManagerConfig::default()`
 
 **Functionality:**
-Controls the entire caching system. When `enabled` is false, all caching is bypassed. The `cache_ttl_seconds` provides a default expiration time for general cached responses. The nested `manager_config` configures specialized caches (block, transaction, log) with their own parameters.
+Controls the entire caching system. When `enabled` is false, every request is sent to a provider, and new blocks are not fetched in advance. Entries have no expiration time: they are removed by size, by age in blocks (`retain_blocks`) and when a block is replaced. `cache_ttl_seconds` from older configurations has no effect. The nested `manager_config` configures specialized caches (block, transaction, log) with their own parameters.
 
 **CacheManagerConfig Reference:**
 The nested `manager_config` field (from `crates/prism-core/src/cache/cache_manager.rs`) contains:
@@ -255,14 +255,12 @@ Prometheus metrics exporter configuration.
 
 **Fields:**
 - `enabled: bool` - Enable metrics collection and export (default: true)
-- `prometheus_port: Option<u16>` - Port for /metrics endpoint (default: Some(9090))
 
 **Default Implementation (Lines 277-280 in `crates/prism-core/src/config/mod.rs`):**
 - `enabled`: true
-- `prometheus_port`: Some(9090)
 
 **Functionality:**
-Controls whether the application collects and exposes Prometheus metrics. When enabled, metrics are accessible at `http://{bind_address}:{prometheus_port}/metrics`. Setting `prometheus_port` to None disables the HTTP endpoint while maintaining internal metric collection.
+Controls whether `/metrics` is available. It is on the port of the RPC server (`server.bind_port`) and needs no API key, so restrict it in your network or reverse proxy, or set `enabled` to false. Metrics are still collected for the admin API. `prometheus_port` from older configurations has no effect.
 
 ### LoggingConfig
 
@@ -271,7 +269,7 @@ Controls whether the application collects and exposes Prometheus metrics. When e
 Logging verbosity and formatting configuration.
 
 **Fields:**
-- `level: String` - Log level: "trace", "debug", "info", "warn", "error" (default: "info")
+- `level: String` - Log level of Prism: "trace", "debug", "info", "warn", "error" or "off" (default: "info")
 - `format: String` - Output format: "json" or "pretty" (default: "pretty")
 
 **Default Implementation (Lines 283-286 in `crates/prism-core/src/config/mod.rs`):**
@@ -279,7 +277,7 @@ Logging verbosity and formatting configuration.
 - `format`: "pretty"
 
 **Functionality:**
-Controls logging verbosity and output formatting. The `level` field determines minimum log severity. The `format` field switches between human-readable "pretty" output and machine-parseable "json" output. Validation enforces that format is either "json" or "pretty" (line 468).
+Controls logging verbosity and output formatting. The `level` field determines minimum log severity. If the environment variable `RUST_LOG` is set, it is used instead. The `format` field switches between human-readable "pretty" output and machine-parseable "json" output. Validation enforces that format is either "json" or "pretty" (line 468).
 
 ### HedgeConfig
 
@@ -549,7 +547,6 @@ PRISM__CONSENSUS__FAILURE_BEHAVIOR=AcceptAnyValid
 PRISM__CONSENSUS__LOW_PARTICIPANTS_BEHAVIOR=AcceptAvailable
 PRISM__CONSENSUS__DISAGREEMENT_PENALTY=10.0
 PRISM__CONSENSUS__TIMEOUT_SECONDS=10
-PRISM__CONSENSUS__METHODS="eth_getLogs,eth_call,eth_getBlockByNumber"
 ```
 
 **Performance Characteristics:**
@@ -597,6 +594,7 @@ The method uses `Environment::with_prefix("PRISM").separator("__")` which means:
 - Prefix: `PRISM_`
 - Separator: `__` (double underscore)
 - Example: `PRISM__SERVER__BIND_PORT=8080` overrides `server.bind_port`
+- A single underscore after `PRISM` works as well: `PRISM_SERVER__BIND_PORT=8080`. If both are set, the one with two wins
 
 **Error Handling:**
 Returns `ConfigError` if:
@@ -651,7 +649,6 @@ PRISM__SERVER__REQUEST_TIMEOUT_SECONDS=60
 
 # Cache configuration
 PRISM__CACHE__ENABLED=true
-PRISM__CACHE__CACHE_TTL_SECONDS=600
 
 # Health check configuration
 PRISM__HEALTH_CHECK__INTERVAL_SECONDS=30
@@ -662,7 +659,6 @@ PRISM__AUTH__DATABASE_URL=sqlite://custom/path/auth.db
 
 # Metrics configuration
 PRISM__METRICS__ENABLED=true
-PRISM__METRICS__PROMETHEUS_PORT=9091
 
 # Logging configuration
 PRISM__LOGGING__LEVEL=debug
@@ -672,12 +668,8 @@ PRISM__LOGGING__FORMAT=json
 PRISM__ENVIRONMENT=production
 ```
 
-**Nested Array Configuration:**
-Environment variables can override array elements using indexed notation:
-```bash
-PRISM__UPSTREAMS__PROVIDERS__0__NAME=custom-provider
-PRISM__UPSTREAMS__PROVIDERS__0__HTTPS_URL=https://custom.rpc.com
-```
+**Lists:**
+Lists such as `upstreams.providers` and `consensus.methods` can only be set in the file. Prism does not start if a variable names one of them. To keep API keys in provider URLs out of your repository, mount the whole file as a secret and set `PRISM_CONFIG` to its path.
 
 **Precedence:**
 Environment variables have the highest precedence and override both defaults and TOML file values.
@@ -704,7 +696,7 @@ pub fn validate(&self) -> Result<(), String>
    - WebSocket URLs (if present) start with "ws" or "wss"
 
 2. **Cache Configuration (Lines 452-454):**
-   - `cache_ttl_seconds` must be greater than 0
+   - No checks. A `cache_ttl_seconds` from older configurations only causes a warning
 
 3. **Health Check Configuration (Lines 456-458):**
    - `interval_seconds` must be greater than 0
@@ -823,7 +815,6 @@ A suite of convenience methods providing direct access to nested configuration v
 
 **Available Getters:**
 - `upstreams()` - Returns `Vec<UpstreamConfig>` (calls `to_legacy_upstreams()`)
-- `cache_ttl_seconds()` - Returns `u64`
 - `health_check_interval_seconds()` - Returns `u64`
 - `max_concurrent_requests()` - Returns `usize`
 - `request_timeout_seconds()` - Returns `u64`
@@ -860,7 +851,7 @@ environment = "production"
 bind_address = "0.0.0.0"  # Listen on all interfaces
 bind_port = 3030
 max_concurrent_requests = 500
-request_timeout_seconds = 60
+request_timeout_seconds = 90
 
 [upstreams]
 [[upstreams.providers]]
@@ -868,7 +859,7 @@ name = "primary-provider"
 chain_id = 1
 https_url = "https://eth-mainnet.primary.com/v1/YOUR_API_KEY"
 wss_url = "wss://eth-mainnet.primary.com/v1/YOUR_API_KEY"
-weight = 3  # Primary receives 3x traffic
+weight = 3  # Preferred until it takes 3x as long as the fallback
 timeout_seconds = 30
 circuit_breaker_threshold = 3
 circuit_breaker_timeout_seconds = 5
@@ -878,7 +869,7 @@ name = "secondary-provider"
 chain_id = 1
 https_url = "https://eth-mainnet.secondary.com/v2/YOUR_API_KEY"
 wss_url = "wss://eth-mainnet.secondary.com/v2/YOUR_API_KEY"
-weight = 2  # Secondary receives 2x traffic
+weight = 2  # Preferred until it takes 2x as long as the fallback
 timeout_seconds = 30
 circuit_breaker_threshold = 3
 circuit_breaker_timeout_seconds = 5
@@ -887,14 +878,13 @@ circuit_breaker_timeout_seconds = 5
 name = "fallback-provider"
 chain_id = 1
 https_url = "https://eth-mainnet.fallback.com"
-weight = 1  # Fallback receives 1x traffic
+weight = 1
 timeout_seconds = 45
 circuit_breaker_threshold = 5
 circuit_breaker_timeout_seconds = 10
 
 [cache]
 enabled = true
-cache_ttl_seconds = 300
 
 [cache.manager_config]
 retain_blocks = 2000
@@ -922,7 +912,6 @@ safety_depth = 12
 [cache.manager_config.reorg_manager]
 safety_depth = 64
 max_reorg_depth = 256
-reorg_detection_threshold = 3
 
 [health_check]
 interval_seconds = 30  # More frequent checks in production
@@ -933,7 +922,6 @@ database_url = "sqlite:///var/lib/prism/auth.db"
 
 [metrics]
 enabled = true
-prometheus_port = 9090
 
 [logging]
 level = "info"
@@ -950,7 +938,7 @@ environment = "development"
 bind_address = "127.0.0.1"  # Localhost only
 bind_port = 3030
 max_concurrent_requests = 100
-request_timeout_seconds = 30
+request_timeout_seconds = 90
 
 [[upstreams.providers]]
 name = "infura-dev"
@@ -960,7 +948,6 @@ wss_url = "wss://mainnet.infura.io/ws/v3/YOUR_DEV_KEY"
 
 [cache]
 enabled = true
-cache_ttl_seconds = 60  # Shorter TTL for development
 
 [health_check]
 interval_seconds = 60
@@ -970,7 +957,6 @@ enabled = false  # Disabled for easier development
 
 [metrics]
 enabled = true
-prometheus_port = 9090
 
 [logging]
 level = "debug"  # Verbose logging
@@ -1012,7 +998,6 @@ circuit_breaker_timeout_seconds = 5
 
 [cache]
 enabled = true
-cache_ttl_seconds = 60
 
 [cache.manager_config]
 retain_blocks = 100
@@ -1040,7 +1025,6 @@ safety_depth = 6
 [cache.manager_config.reorg_manager]
 safety_depth = 12
 max_reorg_depth = 64
-reorg_detection_threshold = 2
 
 [health_check]
 interval_seconds = 10
@@ -1050,7 +1034,6 @@ enabled = false
 
 [metrics]
 enabled = true
-prometheus_port = 9091
 
 [logging]
 level = "debug"
@@ -1211,9 +1194,7 @@ if config.auth_enabled() {
 }
 
 if config.metrics.enabled {
-    println!("Starting metrics exporter on port {}",
-             config.metrics.prometheus_port.unwrap_or(9090));
-    // Initialize MetricsCollector
+    println!("Metrics are at /metrics on port {}", config.server.bind_port);
 }
 ```
 
@@ -1240,14 +1221,14 @@ if config.metrics.enabled {
 - `logging.level`: "debug"
 - `logging.format`: "pretty"
 - `auth.enabled`: false
-- `request_timeout_seconds`: 30
+- `request_timeout_seconds`: 90
 
 **Production:**
 - `bind_address`: "0.0.0.0" or specific interface
 - `logging.level`: "info" or "warn"
 - `logging.format`: "json"
 - `auth.enabled`: true
-- `request_timeout_seconds`: 60
+- `request_timeout_seconds`: 90
 - Higher `max_concurrent_requests`
 - More frequent health checks
 
@@ -1276,18 +1257,16 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 | `server.bind_address` | "127.0.0.1" | String |
 | `server.bind_port` | 3030 | u16 |
 | `server.max_concurrent_requests` | 100 | usize |
-| `server.request_timeout_seconds` | 30 | u64 |
+| `server.request_timeout_seconds` | 90 | u64 |
 | `upstreams.providers[].weight` | 1 | u32 |
 | `upstreams.providers[].timeout_seconds` | 30 | u64 |
 | `upstreams.providers[].circuit_breaker_threshold` | 2 | u32 |
 | `upstreams.providers[].circuit_breaker_timeout_seconds` | 1 | u64 |
 | `cache.enabled` | true | bool |
-| `cache.cache_ttl_seconds` | 300 | u64 |
 | `health_check.interval_seconds` | 60 | u64 |
 | `auth.enabled` | false | bool |
 | `auth.database_url` | "sqlite://db/auth.db" | String |
 | `metrics.enabled` | true | bool |
-| `metrics.prometheus_port` | Some(9090) | Option<u16> |
 | `logging.level` | "info" | String |
 | `logging.format` | "pretty" | String |
 
@@ -1295,7 +1274,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 
 - **Cache Manager Configuration**: See `docs/components/cache_manager.md` for detailed cache configuration
 - **Upstream Management**: See `docs/components/upstream_manager.md` for provider management
-- **Authentication**: See `docs/components/middleware_auth.md` for authentication setup
+- **Authentication**: See `docs/components/middleware/middleware_auth.md` for authentication setup
 - **Metrics**: See `docs/components/proxy_engine.md` for metrics collection
 
 ## Testing

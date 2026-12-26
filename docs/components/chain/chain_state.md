@@ -144,7 +144,7 @@ All read operations are **lock-free** using optimistic `SeqLock` reads or simple
 - `update_tip()` (line 232)
 - `force_update_tip()` (line 259)
 - `force_update_tip_simple()` (line 272)
-- `update_head_hash()` (line 284)
+- `advance_head()`
 - `update_tip_simple()` (line 301)
 - `update_finalized()` (line 327)
 
@@ -258,9 +258,8 @@ chain_state.force_update_tip(999, reorg_hash).await;
 ### force_update_tip_simple()
 
 **Signature**: `pub async fn force_update_tip_simple(&self, block_number: u64)`
-**Location**: Line 272
 
-Forces the tip to a specific block number without updating the hash. Preserves the existing hash.
+Forces the tip to a specific block number whose hash is not known. The hash is all zeros afterwards.
 
 **Example**:
 ```rust
@@ -268,25 +267,20 @@ Forces the tip to a specific block number without updating the hash. Preserves t
 chain_state.force_update_tip_simple(999).await;
 ```
 
-### update_head_hash()
+### advance_head()
 
-**Signature**: `pub async fn update_head_hash(&self, block_hash: [u8; 32])`
-**Location**: Line 284
+**Signature**: `pub async fn advance_head(&self, block_number: u64, block_hash: [u8; 32]) -> bool`
 
-Updates only the head hash at the same block height. Used when a reorg is detected at the current tip - the block number stays the same but the hash changes to the new canonical chain's block.
+Same as `update_tip()`, but also sets the hash if the block is the current tip.
 
-**Example**:
-```rust
-// Reorg at current tip
-chain_state.update_head_hash(new_canonical_hash).await;
-```
+**Returns**: `true` if the tip or its hash was updated, `false` if the block is lower than the tip.
 
 ### update_tip_simple()
 
 **Signature**: `pub async fn update_tip_simple(&self, block_number: u64) -> bool`
 **Location**: Line 301
 
-Updates only the chain tip block number without updating the hash. Only updates if the new block is newer than the current tip.
+Updates the chain tip to a block whose hash is not known. The hash is all zeros afterwards. Only updates if the new block is newer than the current tip.
 
 **Returns**: `true` if the tip was updated, `false` if the new block is not newer.
 
@@ -377,7 +371,7 @@ let safe_head = chain_state.safe_head(config.safety_depth);
 ```rust
 // Normal forward progression
 if let Some(new_block) = fetch_latest_block().await {
-    chain_state.update_tip(new_block.number, new_block.hash).await;
+    chain_state.advance_head(new_block.number, new_block.hash).await;
 }
 
 // Rollback on reorg detection
@@ -465,9 +459,9 @@ fn process(chain_state: Arc<ChainState>) { }
 - `current_tip_with_hash()` - For detecting chain state changes
 
 **Writes**:
-- `update_tip()` - Normal forward block progression
-- `force_update_tip()` - Rollback on reorg detection
-- `update_head_hash()` - Reorg at current tip
+- `advance_head()` - Normal forward block progression
+- `force_update_tip()` - New head after a reorg
+- `force_update_tip_simple()` - Rollback
 - `update_finalized()` - Finality updates from chain
 
 ### ScoringEngine
@@ -476,7 +470,7 @@ fn process(chain_state: Arc<ChainState>) { }
 - `current_tip()` - For calculating block lag penalties
 
 **Writes**:
-- `update_tip_simple()` - Updates tip from observed block numbers (does not update hash)
+- `update_tip_simple()` - Updates tip from observed block numbers (the hash is unknown afterwards)
 
 ### HealthChecker (via ReorgManager)
 

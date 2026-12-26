@@ -22,10 +22,8 @@ export const ALLOWED_METHODS = [
 export const CHAIN = {
   id: 1337,
   name: 'devnet',
-  // Block range grows as tx-spammer runs
-  // Start conservative, will be updated dynamically
-  blockMin: 1000,
-  blockMax: 10000,
+  // How many of the newest blocks the tests query. The range itself is read from the chain
+  blockRange: 9000,
   cached: {
     latestBlock: null,
     latestBlockTimestamp: 0,

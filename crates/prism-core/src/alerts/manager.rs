@@ -1,10 +1,11 @@
 //! Alert management and storage.
 
-use std::sync::Arc;
+use std::{path::PathBuf, sync::Arc};
 
 use parking_lot::RwLock;
 
 use super::types::{Alert, AlertRule, AlertStatus};
+use crate::utils::JsonFile;
 
 /// Maximum number of alerts to keep in memory.
 /// This prevents unbounded memory growth from accumulating historical alerts.
@@ -13,20 +14,55 @@ const MAX_ALERTS: usize = 1000;
 /// Manages alerts and alert rules.
 ///
 /// Stores active and historical alerts in memory, manages alert rules,
-/// and provides methods for alert lifecycle management.
+/// and provides methods for alert lifecycle management. With a file, the rules survive a restart.
 #[derive(Clone)]
 pub struct AlertManager {
     /// Active and historical alerts.
     alerts: Arc<RwLock<Vec<Alert>>>,
     /// Configured alert rules.
     rules: Arc<RwLock<Vec<AlertRule>>>,
+    /// File in which the rules are stored after every change.
+    storage: Option<Arc<JsonFile>>,
 }
 
 impl AlertManager {
-    /// Creates a new alert manager.
+    /// Creates a new alert manager that keeps its rules in memory only.
     #[must_use]
     pub fn new() -> Self {
-        Self { alerts: Arc::new(RwLock::new(Vec::new())), rules: Arc::new(RwLock::new(Vec::new())) }
+        Self {
+            alerts: Arc::new(RwLock::new(Vec::new())),
+            rules: Arc::new(RwLock::new(Vec::new())),
+            storage: None,
+        }
+    }
+
+    /// Creates an alert manager with the rules from a file, which does not have to exist yet.
+    /// Every change of the rules is written to it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the file exists but cannot be read or is not valid.
+    pub fn with_rules_file(path: PathBuf) -> std::io::Result<Self> {
+        let storage = JsonFile::new(path);
+        let rules = storage.load::<Vec<AlertRule>>()?.unwrap_or_default();
+        Ok(Self {
+            alerts: Arc::new(RwLock::new(Vec::new())),
+            rules: Arc::new(RwLock::new(rules)),
+            storage: Some(Arc::new(storage)),
+        })
+    }
+
+    /// Stores the rules. They still apply until the next restart if this fails.
+    fn save_rules(&self) {
+        if let Some(storage) = &self.storage {
+            if let Err(e) = storage.save(|| self.get_rules()) {
+                tracing::error!(
+                    error = %e,
+                    path = %storage.path().display(),
+                    "failed to store alert rules"
+                );
+            }
+        }
     }
 
     // ========== Rule Management ==========
@@ -44,6 +80,8 @@ impl AlertManager {
         }
 
         rules.push(rule);
+        drop(rules);
+        self.save_rules();
         true
     }
 
@@ -56,10 +94,12 @@ impl AlertManager {
 
         if let Some(existing) = rules.iter_mut().find(|r| r.id == rule.id) {
             *existing = rule;
-            true
         } else {
-            false
+            return false;
         }
+        drop(rules);
+        self.save_rules();
+        true
     }
 
     /// Removes an alert rule by ID.
@@ -70,7 +110,13 @@ impl AlertManager {
         let mut rules = self.rules.write();
         let initial_len = rules.len();
         rules.retain(|r| r.id != rule_id);
-        rules.len() != initial_len
+        let removed = rules.len() != initial_len;
+        drop(rules);
+
+        if removed {
+            self.save_rules();
+        }
+        removed
     }
 
     /// Toggles a rule's enabled status.
@@ -80,12 +126,13 @@ impl AlertManager {
     pub fn toggle_rule(&self, rule_id: &str) -> Option<bool> {
         let mut rules = self.rules.write();
 
-        if let Some(rule) = rules.iter_mut().find(|r| r.id == rule_id) {
-            rule.enabled = !rule.enabled;
-            Some(rule.enabled)
-        } else {
-            None
-        }
+        let rule = rules.iter_mut().find(|r| r.id == rule_id)?;
+        rule.enabled = !rule.enabled;
+        let enabled = rule.enabled;
+        drop(rules);
+
+        self.save_rules();
+        Some(enabled)
     }
 
     /// Gets all alert rules.
@@ -140,6 +187,38 @@ impl AlertManager {
         } else {
             false
         }
+    }
+
+    /// Returns `true` if the rule has an alert that is not resolved.
+    #[must_use]
+    pub fn has_open_alert(&self, rule_id: &str) -> bool {
+        self.alerts
+            .read()
+            .iter()
+            .any(|alert| alert.rule_id == rule_id && alert.is_open())
+    }
+
+    /// Resolves all open alerts of a rule and returns their number.
+    #[must_use]
+    pub fn resolve_alerts_of_rule(&self, rule_id: &str) -> usize {
+        self.resolve_alerts_if(|alert| alert.rule_id == rule_id)
+    }
+
+    /// Resolves all open alerts that do not belong to one of these rules, and returns their
+    /// number.
+    #[must_use]
+    pub fn resolve_alerts_without_rule(&self, rules: &[AlertRule]) -> usize {
+        self.resolve_alerts_if(|alert| rules.iter().all(|rule| rule.id != alert.rule_id))
+    }
+
+    fn resolve_alerts_if(&self, condition: impl Fn(&Alert) -> bool) -> usize {
+        let mut alerts = self.alerts.write();
+        let mut count = 0;
+        for alert in alerts.iter_mut().filter(|alert| alert.is_open() && condition(alert)) {
+            alert.resolve();
+            count += 1;
+        }
+        count
     }
 
     /// Acknowledges an alert by ID.
@@ -263,6 +342,37 @@ mod tests {
         assert_eq!(manager.toggle_rule("rule1"), Some(false));
         assert_eq!(manager.toggle_rule("rule1"), Some(true));
         assert_eq!(manager.toggle_rule("nonexistent"), None);
+    }
+
+    #[test]
+    fn test_rules_survive_a_restart() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("db/alert_rules.json");
+        let start = || AlertManager::with_rules_file(path.clone()).unwrap();
+        let rule = |id: &str, condition| {
+            let name = format!("Rule {id}");
+            AlertRule::new(id.to_string(), name, condition, AlertSeverity::Critical, true, 300)
+        };
+
+        let manager = start();
+        assert!(manager.add_rule(rule("kept", AlertCondition::AllUpstreamsDown)));
+        assert!(manager.add_rule(rule("removed", AlertCondition::AllUpstreamsDown)));
+        assert!(manager.add_rule(rule("changed", AlertCondition::HighLatency { threshold_ms: 1 })));
+
+        let manager = start();
+        assert_eq!(manager.get_rules().len(), 3);
+        assert!(manager.remove_rule("removed"));
+        assert_eq!(manager.toggle_rule("kept"), Some(false));
+        let condition = AlertCondition::HighErrorRate { threshold: 0.5 };
+        assert!(manager.update_rule(rule("changed", condition.clone())));
+
+        let rules = start().get_rules();
+        assert_eq!(rules.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["kept", "changed"]);
+        assert!(!rules[0].enabled);
+        assert_eq!(rules[1].condition, condition);
+
+        std::fs::write(&path, "not JSON").unwrap();
+        assert!(AlertManager::with_rules_file(path.clone()).is_err());
     }
 
     #[test]

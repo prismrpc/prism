@@ -1,0 +1,5 @@
+# These tests stop nodes, roll back the chain or measure times, so nothing else may run at the
+# same time. `#[serial]` cannot ensure that, because nextest runs every test in its own process.
+[[profile.default.overrides]]
+filter = 'test(/^e2e::(failover|load_balancing|reorg)_tests::/)'
+threads-required = "num-test-threads"

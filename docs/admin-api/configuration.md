@@ -73,8 +73,8 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Type**: String (optional)
 - **Default**: `None` (no authentication)
 - **Required**: No
-- **Description**: Authentication token required for all Admin API requests. When set, clients must include the `X-Admin-Token: <token>` header with every request. When not set, the Admin API accepts all requests without authentication.
-- **Security Warning**: If not set in production, a warning is logged at startup. Always set this in production environments.
+- **Description**: Authentication token required for all Admin API requests. When set, clients must include the `X-Admin-Token: <token>` header with every request. If API key authentication is enabled (`auth.enabled`), an API key with the scope `admin` or `full` in the `X-API-Key` header is accepted as well. The Admin API accepts all requests only when no token is set and API key authentication is disabled.
+- **Security Warning**: If neither is set in production, a warning is logged at startup. Always set this in production environments.
 - **Validation**:
   - Must not be empty or whitespace-only
   - Should be at least 16 characters (warning logged if shorter)
@@ -107,9 +107,9 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 ### `rate_limit_max_tokens`
 
 - **Type**: Integer (u32, optional)
-- **Default**: `Some(100)`
+- **Default**: `100`
 - **Required**: No
-- **Description**: Maximum number of tokens in the rate limiter token bucket (burst capacity). Determines how many requests can be made in a short burst before rate limiting kicks in. Must be set together with `rate_limit_refill_rate`. Set to `None` or omit both rate limit settings to disable rate limiting.
+- **Description**: Maximum number of tokens in the rate limiter token bucket (burst capacity). Determines how many requests can be made in a short burst before rate limiting kicks in. Set it to `0` to disable rate limiting.
 - **Example**:
   ```toml
   rate_limit_max_tokens = 100  # Allow bursts of up to 100 requests
@@ -117,14 +117,13 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Notes**:
   - Uses a token bucket algorithm
   - Each request consumes 1 token
-  - If set, `rate_limit_refill_rate` must also be set
 
 ### `rate_limit_refill_rate`
 
 - **Type**: Integer (u32, optional)
-- **Default**: `Some(10)`
+- **Default**: `10`
 - **Required**: No
-- **Description**: Number of tokens added to the bucket per second (sustained rate limit). Controls the long-term request rate. Must be set together with `rate_limit_max_tokens`. Set to `None` or omit both rate limit settings to disable rate limiting.
+- **Description**: Number of tokens added to the bucket per second (sustained rate limit). Controls the long-term request rate.
 - **Example**:
   ```toml
   rate_limit_refill_rate = 10  # Allow sustained rate of 10 requests/second
@@ -132,13 +131,36 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Notes**:
   - Uses a token bucket algorithm
   - Tokens refill continuously, not in discrete intervals
-  - If set, `rate_limit_max_tokens` must also be set
+
+### `dynamic_upstreams_file`
+
+- **Type**: String
+- **Default**: `db/dynamic_upstreams.json`
+- **Required**: No
+- **Description**: File in which Prism stores upstreams that were added via `POST /admin/upstreams`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart.
+- **Notes**:
+  - The file contains the full URLs of these upstreams, which often include API keys. Only its owner can read it
+  - A stored upstream is deleted at the start if the configuration has one with the same name
+  - Prism does not start if the file is not valid
+  - In Docker, `/app/db` has to be a volume
+
+### `alert_rules_file`
+
+- **Type**: String
+- **Default**: `db/alert_rules.json`
+- **Required**: No
+- **Description**: File in which Prism stores the rules from `/admin/alerts/rules`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart. Alerts themselves are not stored.
+- **Notes**:
+  - Prism does not start if the file is not valid
+  - In Docker, `/app/db` has to be a volume
 
 ## Environment Variables
 
 All configuration settings can be overridden using environment variables with the `PRISM_` prefix. Use double underscores (`__`) as separators for nested fields.
 
 ### Admin API Environment Variables
+
+The name can start with `PRISM_` or `PRISM__`. If both are set, `PRISM__` wins.
 
 | Environment Variable | Config Field | Type | Example |
 |---------------------|--------------|------|---------|
@@ -150,6 +172,8 @@ All configuration settings can be overridden using environment variables with th
 | `PRISM_ADMIN__PROMETHEUS_URL` | `admin.prometheus_url` | String | `http://localhost:9090` |
 | `PRISM_ADMIN__RATE_LIMIT_MAX_TOKENS` | `admin.rate_limit_max_tokens` | Integer | `100` |
 | `PRISM_ADMIN__RATE_LIMIT_REFILL_RATE` | `admin.rate_limit_refill_rate` | Integer | `10` |
+| `PRISM_ADMIN__DYNAMIC_UPSTREAMS_FILE` | `admin.dynamic_upstreams_file` | String | `db/dynamic_upstreams.json` |
+| `PRISM_ADMIN__ALERT_RULES_FILE` | `admin.alert_rules_file` | String | `db/alert_rules.json` |
 
 ### Environment Variable Precedence
 
@@ -265,9 +289,7 @@ enabled = true
 bind_address = "127.0.0.1"
 port = 3031
 admin_token = "my-token"
-# Omit rate limit settings to disable
-# rate_limit_max_tokens = <not set>
-# rate_limit_refill_rate = <not set>
+rate_limit_max_tokens = 0
 ```
 
 ## Security Recommendations

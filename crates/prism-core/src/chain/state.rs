@@ -38,13 +38,15 @@ struct ChainTip {
 /// |--------|----------|----------|
 /// | `update_tip()` | Normal block progression | Rejects if new block ≤ current |
 /// | `force_update_tip()` | Rollback/reorg handling | Always updates, no rejection |
-/// | `update_tip_simple()` | Only updating number | Same as `update_tip`, hash unchanged |
-/// | `update_head_hash()` | Same-height reorg | Updates hash only, number unchanged |
+/// | `update_tip_simple()` | Only the number is known | Same as `update_tip`, hash becomes unknown |
+/// | `advance_head()` | The hash of the current or a newer tip is known | Rejects if new block < current |
 ///
 /// **Typical usage:**
-/// - `ReorgManager` uses `update_tip()` for forward progression
-/// - `ReorgManager` uses `force_update_tip()` after detecting rollback
-/// - WebSocket handler uses `update_head_hash()` for same-height reorgs
+/// - `ReorgManager` uses `advance_head()` for forward progression
+/// - `ReorgManager` uses `force_update_tip()` after detecting a reorg
+/// - `ScoringEngine` uses `update_tip_simple()` for block numbers in responses
+///
+/// The hash is all zeros while it is unknown.
 ///
 /// # Example
 ///
@@ -195,34 +197,33 @@ impl ChainState {
         trace!(block = block_number, "chain tip force updated (rollback)");
     }
 
-    /// Forces the tip to a specific block number without updating the hash.
+    /// Forces the tip to a specific block number whose hash is not known.
     ///
     /// Used for rollback scenarios when the hash is not available.
-    /// This preserves whatever hash was previously stored.
     pub async fn force_update_tip_simple(&self, block_number: u64) {
         let _guard = self.tip_write_lock.write().await;
-        let current = **self.tip.load();
-        self.tip
-            .store(Arc::new(ChainTip { block_number, block_hash: current.block_hash }));
+        self.tip.store(Arc::new(ChainTip { block_number, block_hash: [0; 32] }));
         self.last_tip_update.store(current_unix_timestamp(), Ordering::Release);
         trace!(block = block_number, "chain tip force updated (simple, no hash)");
     }
 
-    /// Updates only the head hash at the same block height (for reorg handling).
-    ///
-    /// This is used when a reorg is detected at the current tip - the block number
-    /// stays the same but the hash changes to the new canonical chain's block.
-    pub async fn update_head_hash(&self, block_hash: [u8; 32]) {
+    /// Same as [`Self::update_tip`], but also sets the hash if the block is the current tip.
+    pub async fn advance_head(&self, block_number: u64, block_hash: [u8; 32]) -> bool {
         let _guard = self.tip_write_lock.write().await;
-        let current = **self.tip.load();
-        self.tip
-            .store(Arc::new(ChainTip { block_number: current.block_number, block_hash }));
-        trace!("head hash updated (reorg)");
+        let tip = **self.tip.load();
+        if block_number < tip.block_number {
+            return false;
+        }
+        if block_number > tip.block_number {
+            self.last_tip_update.store(current_unix_timestamp(), Ordering::Release);
+        }
+        self.tip.store(Arc::new(ChainTip { block_number, block_hash }));
+        trace!(block = block_number, "head updated");
+        true
     }
 
-    /// Updates only the chain tip block number without updating the hash.
+    /// Updates the chain tip to a block whose hash is not known.
     ///
-    /// This is useful when the hash is not available or not needed.
     /// Only updates if the new block is newer than the current tip.
     ///
     /// # Returns
@@ -235,8 +236,7 @@ impl ChainState {
         if block_number <= current.block_number {
             return false;
         }
-        self.tip
-            .store(Arc::new(ChainTip { block_number, block_hash: current.block_hash }));
+        self.tip.store(Arc::new(ChainTip { block_number, block_hash: [0; 32] }));
         self.last_tip_update.store(current_unix_timestamp(), Ordering::Release);
         trace!(block = block_number, "chain tip updated (simple)");
         true

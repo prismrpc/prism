@@ -77,8 +77,8 @@ This document provides a deep technical dive into the consensus validation archi
    │  ├─ tokio::spawn(upstream_b.send_request(&req))
    │  └─ tokio::spawn(upstream_c.send_request(&req))
    │
-   ├─ Wait for responses (with timeout)
-   │  └─ tokio::time::timeout(config.timeout_seconds, join_all(futures))
+   ├─ Wait for responses, at most config.timeout_seconds
+   │  └─ At most 500 ms longer once the missing ones cannot change the result
    │
    ▼
 4. RESPONSE COLLECTION
@@ -107,7 +107,7 @@ This document provides a deep technical dive into the consensus validation archi
    ├─ Sort groups by count (descending)
    │  └─ Largest group: count=2, hash=0xabcd1234
    │
-   ├─ Check if largest_group.count >= config.min_count
+   ├─ Check if largest_group.count >= config.min_count, and no other group is as large
    │  └─ 2 >= 2 → YES, CONSENSUS ACHIEVED
    │
    ├─ Identify disagreeing upstreams
@@ -118,7 +118,7 @@ This document provides a deep technical dive into the consensus validation archi
    │
    ├─ For each disagreeing upstream:
    │  └─ scoring_engine.record_error(upstream_c)
-   │      └─ Reduces upstream_c's score by disagreement_penalty
+   │      └─ Counts as a failed request, unless disagreement_penalty is 0
    │
    ▼
 9. RETURN RESULT
@@ -283,61 +283,22 @@ assert_ne!(hash_response(&resp1), hash_response(&resp3));
 
 #### Algorithm
 
-```rust
-fn group_responses(responses: Vec<(String, JsonRpcResponse)>) -> Vec<ResponseGroup> {
-    let mut groups: HashMap<u64, ResponseGroup> = HashMap::new();
-
-    for (upstream_name, response) in responses {
-        let hash = hash_response(&response);
-
-        groups.entry(hash)
-            .and_modify(|group| {
-                group.upstreams.push(upstream_name.clone());
-                group.count += 1;
-            })
-            .or_insert_with(|| ResponseGroup {
-                response_hash: hash,
-                upstreams: vec![upstream_name],
-                count: 1,
-                response: response.clone(),
-            });
-    }
-
-    groups.into_values().collect()
-}
-```
-
-#### Data Structures
-
-**HashMap Keyed by Hash**:
-- Key: `u64` (response hash)
-- Value: `ResponseGroup` (accumulates matching upstreams)
-
-**Why HashMap?**:
--  O(1) average case for insertions and lookups
--  Automatically handles hash collisions (bucket chaining)
--  Simple and efficient for small N (typically 2-5 upstreams)
-
-**Alternative**: BTreeMap (O(log n))
-- Would provide deterministic iteration order
-- Not needed: Groups are sorted by count later anyway
-- Slower for small N
+Each response is compared by its hash with the groups that exist so far, and is added to the matching one or starts a new one. The groups are in the order of their first response, and the responses are in the order of the upstreams. The result is therefore the same every time. A map is not needed for the two to five responses of a query.
 
 #### Complexity Analysis
 
 **Time Complexity**:
 - Hashing: O(N * H) where N = number of responses, H = hash cost
-- Grouping: O(N) for HashMap operations
+- Grouping: O(N * G) comparisons of hashes, where G = number of groups (≤ N)
 - Total: **O(N * H)** = O(N) for practical purposes
 
 **Space Complexity**:
-- HashMap: O(G) where G = number of unique response groups (≤ N)
 - ResponseGroup storage: O(N) for upstream names and response clones
 - Total: **O(N)**
 
 **Typical Case** (3 upstreams, 2 agree):
 - 3 responses to hash and group
-- 2 HashMap insertions
+- 2 groups created
 - 2 groups created
 - **~30-50 μs total** (dominated by hashing)
 
@@ -351,27 +312,27 @@ fn group_responses(responses: Vec<(String, JsonRpcResponse)>) -> Vec<ResponseGro
 Input: Vec<ResponseGroup>
 Output: ConsensusResult
 
-1. SORT groups by count (descending)
-   └─ Largest group = most common response
+1. SORT groups by preference
+   ├─ prefer_non_empty: data before empty results
+   ├─ Number of votes
+   ├─ prefer_larger_responses: larger responses first
+   └─ If still equal: data before empty results, then the order of the upstreams
 
-2. CALCULATE total_queried
-   └─ Sum of all group counts
+2. FIND the first group with count >= config.min_count
+   └─ With prefer_non_empty_always, a group with data does not need min_count
 
-3. GET largest_group (first after sorting)
+3. CHECK that the next group is not equal by preference and votes
 
-4. CHECK consensus condition
-   ├─ IF largest_group.count >= config.min_count:
-   │  ├─ SET consensus_achieved = true
-   │  ├─ SET selection_method = Consensus
-   │  ├─ IDENTIFY disagreeing upstreams (all others)
-   │  └─ RETURN success with agreed response
-   │
-   └─ ELSE (no consensus):
-      └─ APPLY dispute_behavior:
-         ├─ ReturnError → return Err(ConsensusFailure)
-         ├─ AcceptAnyValid → return largest group (consensus_achieved = false)
-         ├─ PreferBlockHeadLeader → return largest group (future: query block numbers)
-         └─ PreferHighestScore → return largest group (future: query scores)
+4. IF there is such a winner:
+   ├─ SET consensus_achieved = true
+   ├─ IDENTIFY disagreeing upstreams (all others)
+   └─ RETURN success with agreed response
+
+5. ELSE (no consensus), APPLY dispute_behavior:
+   ├─ ReturnError → return Err(ConsensusFailure)
+   ├─ AcceptAnyValid → return the first group
+   ├─ PreferBlockHeadLeader → return the group with the highest block of an upstream
+   └─ PreferHighestScore → return the group with the highest score of an upstream
 ```
 
 #### Example Execution
@@ -460,31 +421,20 @@ groups = [
     ResponseGroup { count: 2, upstreams: ["c", "d"], hash: 0xbbbb, ... },
 ]
 
-// After sorting: groups[0] could be either group (unstable sort)
-// Largest group.count (2) >= min_count (2) → Consensus 
-// But which response is returned? → First in sorted order (non-deterministic)
-
-// This is acceptable: If truly tied, both responses are equally valid by consensus logic
+// There is no consensus, because nothing shows which group is right
+Apply dispute_behavior (e.g., PreferBlockHeadLeader)
 ```
 
 ### Penalty Mechanism
 
-**Location**: `crates/prism-core/src/upstream/consensus/engine.rs` (lines 357-383)
+**Location**: `crates/prism-core/src/upstream/consensus/engine.rs` (function `penalize`)
 
-#### Integration with ScoringEngine
+An upstream is penalized if it disagrees with an answer that at least `min_count` others gave:
 
-```rust
-// After consensus detection
-for upstream_name in &consensus_result.disagreeing_upstreams {
-    scoring_engine.record_error(upstream_name).await;
+- `scoring_engine.record_error()` counts one failed request, unless `disagreement_penalty` is 0
+- The misbehavior tracker counts one dispute, if `dispute_threshold` is set
 
-    debug!(
-        upstream = %upstream_name,
-        penalty = config.disagreement_penalty,
-        "penalizing disagreeing upstream"
-    );
-}
-```
+There are no penalties if a dispute was resolved without a quorum, and for requests for the latest block.
 
 #### How Penalties Affect Upstream Selection
 
@@ -501,8 +451,8 @@ for upstream_name in &consensus_result.disagreeing_upstreams {
        └─ Recalculates score: score = f(error_rate, latency, ...)
 
 3. SCORE IMPACT
-   └─ Before: "infura" score = 85.0
-   └─ After: "infura" score = 75.0 (reduced by ~10 points)
+   └─ The error rate of "infura" goes up, and its score goes down
+   └─ The effect depends on scoring.weights.error_rate
 
 4. FUTURE SELECTION
    └─ UpstreamManager selects upstreams
@@ -513,29 +463,6 @@ for upstream_name in &consensus_result.disagreeing_upstreams {
    └─ Successful requests gradually restore score
    └─ If "infura" stops disagreeing, score recovers over time
 ```
-
-#### Penalty Parameters
-
-**disagreement_penalty Field**:
-- Stored in `ConsensusConfig.disagreement_penalty` (default: 10.0)
-- Currently LOGGED but not directly applied (relies on `record_error()`)
-- **Future Enhancement**: Could pass penalty amount to `record_error(name, penalty_amount)`
-
-**Current Implementation**:
-```rust
-// Line 369 in engine.rs
-scoring_engine.record_error(upstream_name);
-```
-
-This treats disagreements as standard errors. The `disagreement_penalty` config field is logged but the actual penalty is determined by the `ScoringEngine`'s error weighting.
-
-**Potential Enhancement**:
-```rust
-// Future API
-scoring_engine.record_disagreement(upstream_name, config.disagreement_penalty).await;
-```
-
-This would allow configurable penalty amounts specifically for consensus disagreements.
 
 #### Penalty Fairness
 
@@ -557,8 +484,7 @@ This would allow configurable penalty amounts specifically for consensus disagre
 3. **Network Propagation** (edge case):
    - 2 upstreams see new block
    - 1 upstream hasn't received it yet (slight lag)
-   - ️ Penalty debatable: Not truly "wrong", just delayed
-   - 🛡️ Mitigation: Use `PreferBlockHeadLeader` to prefer most synced
+   - No penalty for requests for the latest block (`latest` and `pending`)
 
 **Consensus Assumption**: Majority is honest and up-to-date. If this assumption fails, consensus provides limited protection.
 
@@ -681,7 +607,9 @@ All respond in 150ms
 
 **Worst Case** (timeout):
 ```
-Some upstreams hang
+Some upstreams hang, but the others agree
+→ Total: 500 ms longer than the answers that decided
+The missing answers could change the result
 → Total: config.timeout_seconds (e.g., 10,000ms)
 ```
 
@@ -792,11 +720,10 @@ execute_consensus(request, upstreams, scoring_engine)
 │
 ├─ 4. PARALLEL EXECUTION
 │  ├─ FOR EACH upstream in selected_upstreams:
-│  │  └─ futures.push(async { upstream.send_request(request) })
+│  │  └─ Spawn a task that sends the request and records the outcome for the score
 │  │
-│  ├─ timeout_duration = Duration::from_secs(config.timeout_seconds)
-│  └─ results = timeout(timeout_duration, join_all(futures)).await
-│     └─ ON TIMEOUT: Return Err(UpstreamError::Timeout)
+│  └─ Wait until all answered, config.timeout_seconds are over, or the result is decided
+│     └─ Unfinished tasks go on in the background
 │
 ├─ 5. COLLECT RESULTS
 │  ├─ successes: Vec<(String, JsonRpcResponse)>
@@ -806,46 +733,20 @@ execute_consensus(request, upstreams, scoring_engine)
 │     ├─ IF Ok(response): successes.push((name, response))
 │     └─ ELSE: failures.push(name), log warning
 │
-├─ 6. HANDLE ALL FAILURES
+├─ 6. HANDLE FAILURES
+│  ├─ IF no upstream answered in time: Return Err(Timeout)
+│  ├─ IF any upstream failed and FailureBehavior::ReturnError: Return Err(ConsensusFailure)
 │  ├─ IF successes.is_empty():
-│  │  ├─ FailureBehavior::ReturnError
-│  │  │  └─ Return Err(ConsensusFailure)
-│  │  │
-│  │  └─ FailureBehavior::AcceptAnyValid | UseHighestScore
-│  │     └─ Return Err(NoHealthyUpstreams)
+│  │  ├─ The request caused JSON-RPC errors: Return the most common one
+│  │  └─ ELSE: Return Err(NoHealthyUpstreams)
 │  │
 │  └─ ELSE: At least one success, continue
 │
 ├─ 7. FIND CONSENSUS
-│  ├─ consensus_result = find_consensus(successes)
-│  │
-│  └─ find_consensus():
-│     ├─ groups = group_responses(responses)
-│     │  ├─ FOR EACH response:
-│     │  │  ├─ hash = hash_response(&response)
-│     │  │  └─ groups[hash].upstreams.push(name), count++
-│     │  └─ Return Vec<ResponseGroup>
-│     │
-│     ├─ Sort groups by count (descending)
-│     │
-│     ├─ largest_group = groups[0]
-│     │
-│     ├─ IF largest_group.count >= config.min_count:
-│     │  ├─ consensus_achieved = true
-│     │  ├─ selection_method = Consensus
-│     │  └─ Return agreed response
-│     │
-│     └─ ELSE (no consensus):
-│        └─ Apply dispute_behavior:
-│           ├─ ReturnError → Err(ConsensusFailure)
-│           ├─ AcceptAnyValid → largest_group response
-│           ├─ PreferBlockHeadLeader → largest_group response
-│           └─ PreferHighestScore → largest_group response
+│  └─ See "Consensus Detection" above
 │
 ├─ 8. APPLY PENALTIES
-│  └─ FOR EACH upstream in consensus_result.disagreeing_upstreams:
-│     ├─ scoring_engine.record_error(upstream).await
-│     └─ Log penalty application
+│  └─ See "Penalty Mechanism" above
 │
 └─ 9. RETURN RESULT
    └─ ConsensusResult {
@@ -944,7 +845,7 @@ async fn test_consensus_all_disagree() {
 async fn test_consensus_timeout() {
     // Setup: 3 mock upstreams, 2 respond, 1 hangs
     // Execute: consensus with timeout_seconds=2
-    // Assert: timeout error or partial consensus (depends on failure_behavior)
+    // Assert: consensus of the 2 upstreams that answered
 }
 
 #[tokio::test]

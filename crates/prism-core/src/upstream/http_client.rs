@@ -2,7 +2,11 @@ use reqwest::{Client, ClientBuilder};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use crate::upstream::UpstreamError;
+use crate::{
+    types::JsonRpcResponse,
+    upstream::{errors::RpcErrorCategory, UpstreamError},
+    utils::mask_url,
+};
 
 /// Configuration for HTTP client concurrency and timeout behavior.
 ///
@@ -143,20 +147,22 @@ impl HttpClient {
 
     /// Sends an HTTP POST request with semaphore-based concurrency control.
     ///
+    /// Connection errors and HTTP 5xx answers are retried up to twice. The `timeout` covers all
+    /// attempts together, so a request that timed out is not repeated.
+    ///
     /// # Errors
     ///
-    /// - [`UpstreamError::Timeout`] if permit acquisition or request times out
-    /// - [`UpstreamError::ConcurrencyLimit`] if the semaphore is closed
-    /// - [`UpstreamError::HttpError`] for non-success HTTP status codes
-    /// - [`UpstreamError::Network`] for network-related failures
+    /// - [`UpstreamError::Timeout`] if the upstream does not answer within `timeout`
+    /// - [`UpstreamError::ConcurrencyLimit`] if too many other requests are running
+    /// - [`UpstreamError::HttpError`] for non-success HTTP status codes, unless the body is a
+    ///   JSON-RPC error about the request, which is returned like a successful answer
+    /// - [`UpstreamError::ConnectionFailed`] for network-related failures
     pub async fn send_request(
         &self,
         url: &str,
         body: bytes::Bytes,
         timeout: Duration,
     ) -> Result<bytes::Bytes, UpstreamError> {
-        const MAX_RETRIES: u32 = 2;
-
         let permit_timeout =
             if self.concurrent_limit.available_permits() < self.config.scarce_permit_threshold {
                 Duration::from_millis(self.config.permit_timeout_scarce_ms)
@@ -169,21 +175,15 @@ impl HttpClient {
             Arc::clone(&self.concurrent_limit).acquire_owned(),
         )
         .await
-        .map_err(|_| {
+        .ok()
+        .and_then(Result::ok)
+        .ok_or_else(|| {
             tracing::warn!(
-                url = url,
+                url = %mask_url(url),
                 available_permits = self.concurrent_limit.available_permits(),
-                "http client semaphore acquisition timeout"
+                "too many concurrent requests to upstreams"
             );
-            UpstreamError::Timeout
-        })?
-        .map_err(|_| {
-            tracing::warn!(
-                url = url,
-                available_permits = self.concurrent_limit.available_permits(),
-                "http client concurrency limit reached"
-            );
-            UpstreamError::ConcurrencyLimit(url.to_string())
+            UpstreamError::ConcurrencyLimit("too many concurrent requests to upstreams".to_string())
         })?;
 
         let permit_guard = PermitGuard::new(permit, self.concurrent_limit.clone());
@@ -192,6 +192,27 @@ impl HttpClient {
             available_permits = permit_guard.available_permits(),
             "http request started"
         );
+
+        let result = tokio::time::timeout(timeout, self.send_with_retries(url, body, timeout))
+            .await
+            .unwrap_or(Err(UpstreamError::Timeout));
+
+        tracing::trace!(
+            available_permits = permit_guard.available_permits(),
+            success = result.is_ok(),
+            "http request finished"
+        );
+        result
+    }
+
+    /// Sends the request until it is answered, fails for good or was repeated twice.
+    async fn send_with_retries(
+        &self,
+        url: &str,
+        body: bytes::Bytes,
+        timeout: Duration,
+    ) -> Result<bytes::Bytes, UpstreamError> {
+        const MAX_RETRIES: u32 = 2;
 
         let mut retries = 0;
 
@@ -203,58 +224,82 @@ impl HttpClient {
                 // PERF: Bytes::clone() is O(1) - just increments reference count
                 // This allows efficient retries without copying the body data
                 .body(body.clone())
+                // Replaces the default timeout of the client, which can be shorter
                 .timeout(timeout)
                 .send()
                 .await;
 
             match result {
                 Ok(response) => {
-                    if response.status().is_success() {
-                        let result = response.bytes().await.map_err(UpstreamError::Network);
-                        tracing::trace!(
-                            available_permits = permit_guard.available_permits(),
-                            "http request completed"
-                        );
-                        return result;
-                    } else if response.status().is_server_error() && retries < MAX_RETRIES {
-                        retries += 1;
-                        tokio::time::sleep(Duration::from_millis(100 * (1 << retries))).await;
-                        continue;
+                    let status = response.status();
+                    if status.is_success() {
+                        return response.bytes().await.map_err(|e| Self::connection_error(&e));
                     }
 
-                    let status = response.status().as_u16();
-                    let raw_text = response.text().await.unwrap_or_default();
-                    let sanitized_text = if raw_text.len() > 256 {
-                        let end =
-                            (0..=256).rev().find(|&i| raw_text.is_char_boundary(i)).unwrap_or(0);
-                        format!("{}... (truncated)", &raw_text[..end])
-                    } else {
-                        raw_text
-                    };
-                    tracing::trace!(
-                        status = status,
-                        available_permits = permit_guard.available_permits(),
-                        "http request failed"
-                    );
-                    return Err(UpstreamError::HttpError(status, sanitized_text));
-                }
-                Err(_e) if retries < MAX_RETRIES => {
-                    retries += 1;
-                    tokio::time::sleep(Duration::from_millis(100 * (1 << retries))).await;
-                }
-                Err(e) => {
-                    tracing::trace!(
-                        available_permits = permit_guard.available_permits(),
-                        "http request error"
-                    );
-                    if e.is_timeout() {
-                        return Err(UpstreamError::Timeout);
+                    let answer = response.bytes().await.unwrap_or_default();
+                    if Self::is_error_about_request(status, &answer) {
+                        return Ok(answer);
                     }
-                    let sanitized_error = Self::sanitize_network_error(&e);
-                    return Err(UpstreamError::ConnectionFailed(sanitized_error));
+                    if !status.is_server_error() || retries >= MAX_RETRIES {
+                        let text = Self::shorten(&answer);
+                        return Err(UpstreamError::HttpError(status.as_u16(), text));
+                    }
                 }
+                Err(e) if e.is_timeout() || retries >= MAX_RETRIES => {
+                    return Err(Self::connection_error(&e));
+                }
+                Err(_) => {}
             }
+
+            retries += 1;
+            tokio::time::sleep(Duration::from_millis(100 * (1 << retries))).await;
         }
+    }
+
+    /// Checks if a non-success answer contains a JSON-RPC error that the request caused.
+    ///
+    /// Some providers answer invalid requests, reverted calls or ranges that are too large with
+    /// HTTP 400 or 500. The client needs the JSON-RPC error, and the provider works.
+    fn is_error_about_request(status: reqwest::StatusCode, body: &[u8]) -> bool {
+        // These are about the access to the provider, whatever the body says
+        if matches!(status.as_u16(), 401 | 403 | 404 | 429) {
+            return false;
+        }
+        let Some(error) = serde_json::from_slice::<JsonRpcResponse>(body)
+            .ok()
+            .and_then(|response| response.error)
+        else {
+            return false;
+        };
+        match RpcErrorCategory::recognize(error.code, &error.message) {
+            Some(
+                RpcErrorCategory::ClientError |
+                RpcErrorCategory::ExecutionError |
+                RpcErrorCategory::RequestError,
+            ) => true,
+            Some(_) => false,
+            // An unknown error with a 5xx status is more likely a problem of the provider
+            None => status.is_client_error(),
+        }
+    }
+
+    /// Converts a network error without revealing details such as the URL.
+    fn connection_error(error: &reqwest::Error) -> UpstreamError {
+        if error.is_timeout() {
+            UpstreamError::Timeout
+        } else {
+            UpstreamError::ConnectionFailed(Self::sanitize_network_error(error))
+        }
+    }
+
+    /// Returns the beginning of an answer as text, for error messages.
+    fn shorten(body: &[u8]) -> String {
+        let text = String::from_utf8_lossy(body);
+        if text.len() <= 256 {
+            return text.into_owned();
+        }
+        let end = (0..=256).rev().find(|&i| text.is_char_boundary(i)).unwrap_or(0);
+        format!("{}... (truncated)", &text[..end])
     }
 
     #[cfg(test)]
@@ -383,8 +428,8 @@ mod tests {
 
         assert!(result.is_err());
         match result.unwrap_err() {
-            UpstreamError::Timeout => {}
-            err => panic!("Expected Timeout error, got: {err:?}"),
+            UpstreamError::ConcurrencyLimit(_) => {}
+            err => panic!("Expected ConcurrencyLimit error, got: {err:?}"),
         }
     }
 

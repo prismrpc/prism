@@ -16,8 +16,8 @@ async fn test_perform_cleanup_no_tip() {
 
 #[tokio::test]
 async fn test_cleanup_worker_processes_requests() {
-    let inflight: DashMap<u64, InflightFetch> = DashMap::new();
-    let blocks_being_fetched: DashSet<u64> = DashSet::new();
+    let inflight: Arc<DashMap<u64, InflightFetch>> = Arc::default();
+    let blocks_being_fetched: Arc<DashSet<u64>> = Arc::default();
 
     // Setup inflight entries
     inflight.insert(
@@ -52,8 +52,8 @@ async fn test_cleanup_worker_processes_requests() {
 
 #[tokio::test]
 async fn test_cleanup_worker_shutdown() {
-    let inflight: DashMap<u64, InflightFetch> = DashMap::new();
-    let blocks_being_fetched: DashSet<u64> = DashSet::new();
+    let inflight: Arc<DashMap<u64, InflightFetch>> = Arc::default();
+    let blocks_being_fetched: Arc<DashSet<u64>> = Arc::default();
 
     // Setup inflight entries
     for i in 0..5u64 {
@@ -198,4 +198,18 @@ async fn test_start_background_cleanup_disabled() {
     cache.start_background_cleanup_tasks(shutdown_tx.subscribe());
 
     let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn test_new_head_triggers_cleanup() {
+    let config = CacheManagerConfig { cleanup_every_n_blocks: 10, ..Default::default() };
+    let chain_state = Arc::new(ChainState::new());
+    let cache = Arc::new(CacheManager::new(&config, Arc::clone(&chain_state)).unwrap());
+
+    // The tip is updated first, then the cleanup is checked
+    let _ = chain_state.update_tip_simple(115).await;
+    cache.check_and_trigger_cleanup(115);
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(cache.last_cleanup_block.load(std::sync::atomic::Ordering::Acquire), 115);
 }

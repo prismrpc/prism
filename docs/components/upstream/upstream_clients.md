@@ -210,20 +210,22 @@ let response_bytes = http_client.send_request(
 **Parameters**:
 - **`url`**: Upstream RPC endpoint URL
 - **`body`**: JSON-RPC request body as bytes (pre-serialized)
-- **`timeout`**: Per-request timeout (not including permit acquisition)
+- **`timeout`**: Timeout for all attempts together (not including permit acquisition)
 
 **Returns**: Response body as bytes on success
 
 **Errors**:
-- `UpstreamError::Timeout`: Permit acquisition or request timeout
-- `UpstreamError::ConcurrencyLimit`: Too many concurrent requests
+- `UpstreamError::Timeout`: The upstream did not answer in time
+- `UpstreamError::ConcurrencyLimit`: Too many concurrent requests, no permit in time
 - `UpstreamError::HttpError(status, text)`: Non-success HTTP status
-- `UpstreamError::Network`: Network or protocol error
+- `UpstreamError::ConnectionFailed`: Network or protocol error
+
+If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one.
 
 **Retry Logic** (lines 133, 175-227):
 - **Max retries**: 2
-- **Retry conditions**: Server errors (5xx) or network errors
-- **Backoff**: Exponential `100ms * 2^retry` (100ms, 200ms)
+- **Retry conditions**: Server errors (5xx) or network errors, but not timeouts
+- **Backoff**: Exponential `100ms * 2^retry` (200ms, 400ms)
 - **Fast failure**: Client errors (4xx) fail immediately without retry
 
 **Concurrency Control Algorithm** (lines 135-168):
@@ -249,8 +251,7 @@ let response_bytes = http_client.send_request(
    ```
    - Clones `Arc<Semaphore>` to get `OwnedSemaphorePermit`
    - Timeout wrapper prevents indefinite waiting
-   - Returns `UpstreamError::Timeout` on timeout
-   - Returns `UpstreamError::ConcurrencyLimit` if semaphore closed
+   - Returns `UpstreamError::ConcurrencyLimit` on timeout
 
 3. **RAII Guard Wrapping** (lines 167-168):
    ```rust
@@ -260,50 +261,11 @@ let response_bytes = http_client.send_request(
    - Guard holds permit until function returns (success or error)
    - Prevents resource leaks during early returns or panics
 
-**Request Execution** (lines 177-210):
-
-```rust
-loop {
-    let result = self.client
-        .post(url)
-        .header("content-type", "application/json")
-        .body(body.clone())
-        .timeout(timeout)
-        .send()
-        .await;
-
-    match result {
-        Ok(response) if response.status().is_success() => {
-            return response.bytes().await.map_err(UpstreamError::Network);
-        }
-        Ok(response) if response.status().is_server_error() && retries < MAX_RETRIES => {
-            retries += 1;
-            tokio::time::sleep(Duration::from_millis(100 * (1 << retries))).await;
-            continue;  // Retry
-        }
-        Ok(response) => {
-            let status = response.status().as_u16();
-            let text = response.text().await.unwrap_or_default();
-            return Err(UpstreamError::HttpError(status, text));
-        }
-        Err(_e) if retries < MAX_RETRIES => {
-            retries += 1;
-            tokio::time::sleep(Duration::from_millis(100 * (1 << retries))).await;
-            continue;  // Retry
-        }
-        Err(e) if e.is_timeout() => {
-            return Err(UpstreamError::Timeout);
-        }
-        Err(e) => {
-            return Err(UpstreamError::Network(e));
-        }
-    }
-}
-```
+**Request Execution**: see `send_with_retries()` in `http_client.rs`.
 
 **Key Behaviors**:
 - Body is cloned for retries (cheap for `bytes::Bytes` due to refcounting)
-- Timeout is per-attempt (each retry gets fresh timeout)
+- The timeout covers all attempts, and a request that timed out is not repeated
 - Successful responses return immediately
 - Server errors (5xx) trigger retry with exponential backoff
 - Network errors trigger retry up to max attempts
@@ -319,6 +281,7 @@ The `WebSocketHandler` manages persistent WebSocket connections to upstream RPC 
 
 - **Real-time Block Subscriptions**: Subscribes to `newHeads` events for immediate cache updates
 - **Automatic Block Caching**: Fetches full block data (header, body, transactions, receipts, logs) on new blocks
+- **Broken Connections**: Notices connections that are open but no longer deliver blocks
 - **Failure Tracking**: Smart retry logic prevents endless reconnection attempts to broken upstreams
 - **Chain Tip Updates**: Updates cache manager and reorg manager with latest block information
 - **Graceful Error Handling**: Detailed error messages for common WebSocket connection issues
@@ -389,14 +352,18 @@ pub struct WebSocketHandler {
     config: UpstreamConfig,
     http_client: Arc<HttpClient>,
     failure_tracker: Arc<RwLock<WebSocketFailureTracker>>,
+    timeouts: Timeouts,
+    subscribed: AtomicBool,
 }
 ```
 
-**Fields** (lines 109-113):
+**Fields**:
 
 - **`config`**: Upstream configuration (URL, WebSocket URL, name)
 - **`http_client`**: HTTP client for fetching full block data after notifications
 - **`failure_tracker`**: Shared failure tracker for retry coordination
+- **`timeouts`**: Limits after which a connection is given up, see below
+- **`subscribed`**: Whether there is a connection with a confirmed subscription (`is_subscribed()`)
 
 ### Public API
 
@@ -431,18 +398,23 @@ let result = ws_handler.subscribe_to_new_heads(
 ```
 
 **Process Flow**:
-1. Validates WebSocket URL configuration (lines 134)
-2. Connects to WebSocket endpoint (lines 135)
-3. Splits stream into write/read halves (lines 136)
-4. Sends subscription message (lines 138)
-5. Handles incoming messages in loop (lines 139)
+1. Validates the WebSocket URL
+2. Connects to the WebSocket endpoint, for at most 10 seconds
+3. Sends the subscription request
+4. Processes messages until the connection ends
 
-**Errors**:
+**A connection is given up if**:
+- the provider rejects the subscription, or does not confirm it within 10 seconds
+- there was no new block for 60 seconds, and the provider does not answer a ping within 30 seconds
+- there was no new block for 60 seconds and also none in the 30 seconds after the ping, although the chain has moved on according to the health check or other providers
+
+A quiet connection alone is no error, because some chains only create blocks if there are transactions.
+
+**Returns** `Ok(())` when a working connection ends: one that announced blocks or lasted for at least 60 seconds. The caller should connect again soon.
+
+**Errors**: the caller should wait longer after each one.
 - `UpstreamError::InvalidResponse`: No WebSocket URL configured or invalid format
-- `UpstreamError::ConnectionFailed`: WebSocket connection failed
-- Network or protocol errors from WebSocket library
-
-**Long-Running**: This function blocks processing messages until connection closes or errors
+- `UpstreamError::ConnectionFailed`: The connection or the subscription failed, or the connection ended early
 
 ##### `should_attempt_websocket_subscription(&self) -> bool`
 
@@ -635,99 +607,17 @@ Handles `newHeads` subscription notifications.
 
 ##### `process_block_data(&self, result: &serde_json::Value, cache_manager: &Arc<CacheManager>, reorg_manager: &Arc<ReorgManager>)`
 
-Processes block data from new heads notification.
+Processes block data from a new heads notification.
 
-**Location**: Lines 388-462
-
-**Extraction** (lines 395-408):
-1. Extracts block number and hash from JSON
-2. Parses hex strings to native types (`u64`, `[u8; 32]`)
-3. Logs extraction details
-
-**Chain Tip Update** (lines 409-422):
-Spawns background task to update chain tip if block is newer than current tip:
-```rust
-tokio::spawn(async move {
-    Self::update_chain_tip_if_newer(
-        block_number,
-        block_hash,
-        &cache_manager_clone,
-        &reorg_manager_clone,
-        &upstream_name,
-    ).await;
-});
-```
-
-**Full Block Fetch** (lines 424-455):
-Spawns background task to fetch and cache full block data:
-1. Acquires fetch lock with 30-second timeout (lines 431-434)
-2. Skips if block already cached or being fetched (lines 449-453)
-3. Fetches block, transactions, receipts, and logs (lines 440-447)
-
-##### `update_chain_tip_if_newer(block_number: u64, block_hash: [u8; 32], cache_manager: &Arc<CacheManager>, reorg_manager: &Arc<ReorgManager>, upstream_name: &str)`
-
-Updates chain tip if new block is higher than current tip.
-
-**Location**: Lines 464-491
-
-**Logic** (lines 472-490):
-```rust
-let current_tip = cache_manager.get_current_tip();
-if block_number > current_tip {
-    cache_manager.update_tip(block_number);
-    reorg_manager.update_tip(block_number, block_hash).await;
-    // Log info
-} else {
-    // Log debug (ignoring older block)
-}
-```
-
-**Updates**:
-- **Cache Manager**: Updates current tip for cleanup decisions
-- **Reorg Manager**: Updates tip for reorganization detection
-
-##### `fetch_and_cache_full_block(...)`
-
-Spawns background task to fetch full block data from upstream.
-
-**Location**: Lines 493-532
-
-**Fetch Guard Usage** (lines 508):
-- Holds `FetchGuard` to prevent duplicate fetches
-- Guard is moved into spawned task and held until completion
-- Automatically released on drop
-
-**Fetch Process** (lines 515-530):
-1. Calls `do_fetch_and_cache_block()` to fetch data
-2. Logs warning on error
-3. Does not propagate error (best-effort caching)
+1. Reads number, hash and parent hash of the block
+2. Passes them to `ReorgManager::update_head()` and waits for it. Notifications are processed one after the other, because their order tells which block is the current one
+3. Fetches the full block in the background with `do_fetch_and_cache_block()`, unless the notification was outdated, or the block is already cached or being fetched
 
 ##### `do_fetch_and_cache_block(...) -> Result<(), String>`
 
-Fetches and caches full block data including transactions, receipts, and logs.
+Fetches a block with its transactions (`eth_getBlockByNumber`) and its receipts (`eth_getBlockReceipts`), and caches them together with the logs.
 
-**Location**: Lines 534-576
-
-**Fetch Steps**:
-
-1. **Fetch Block** (lines 541-561):
-   ```rust
-   let block_req = serde_json::json!({
-       "jsonrpc": "2.0",
-       "id": 1,
-       "method": "eth_getBlockByNumber",
-       "params": [with_hex_u64(block_number, ...), true]  // true = include full tx objects
-   });
-   let block_response = Self::send_json_request(...).await?;
-   ```
-
-2. **Cache Block Data** (line 563):
-   - Caches header, body, and transactions
-
-3. **Fetch and Cache Receipts** (lines 565-572):
-   - Fetches receipts using `eth_getBlockReceipts`
-   - Extracts logs from receipts
-   - Caches receipts and logs
+Both are requested by number, because not every provider finds a new block by its hash at once. They are only cached if they have the announced hash, and if the block has not been replaced in the meantime.
 
 ##### `send_json_request(http_client: &Arc<HttpClient>, url: &str, req: serde_json::Value, timeout: Duration, upstream_name: &str, what: &str) -> Option<serde_json::Value>`
 
@@ -779,21 +669,9 @@ Caches block header, body, and transactions.
    }
    ```
 
-##### `fetch_and_cache_receipts_for_block(http_client: &Arc<HttpClient>, url: &str, block_number: u64, upstream_name: &str, cache_manager: &Arc<CacheManager>)`
+##### `fetch_receipts_for_block(...)` and `cache_receipts(...)`
 
-Fetches and caches receipts and logs for a block.
-
-**Location**: Lines 650-764
-
-**Fetch Request** (lines 657-672):
-```rust
-let receipts_req = serde_json::json!({
-    "jsonrpc": "2.0",
-    "id": 1,
-    "method": "eth_getBlockReceipts",
-    "params": [with_hex_u64(block_number, ...)]
-});
-```
+Fetch the receipts of a block with `eth_getBlockReceipts`, and cache them with their logs. Receipts of another block at the same height are not cached.
 
 **Processing Receipts** (lines 677-703):
 
@@ -863,7 +741,7 @@ pub enum UpstreamError {
     HttpError(u16, String),
 
     #[error("RPC error: {0}")]
-    RpcError(i32, String),
+    RpcError(i32, String, Option<Value>),
 
     #[error("Network error: {0}")]
     Network(#[from] reqwest::Error),
@@ -887,8 +765,7 @@ pub enum UpstreamError {
 
 **Error Types** (lines 4-25):
 
-1. **`Timeout`**: Request or permit acquisition timeout
-   - HTTP: Permit timeout or request timeout
+1. **`Timeout`**: Request timeout
    - WebSocket: N/A (no timeout on subscription)
 
 2. **`ConnectionFailed(String)`**: Connection establishment failed
@@ -899,9 +776,9 @@ pub enum UpstreamError {
    - Fields: `(status_code, response_body)`
    - Example: `HttpError(429, "Rate limit exceeded")`
 
-4. **`RpcError(i32, String)`**: JSON-RPC error response
+4. **`RpcError(i32, String, Option<Value>)`**: JSON-RPC error response
    - Fields: `(error_code, error_message)`
-   - Example: `RpcError(-32000, "insufficient funds")`
+   - Example: `RpcError(-32000, "insufficient funds", None)`
 
 5. **`Network(reqwest::Error)`**: Network-level error
    - Automatically converted from `reqwest::Error` via `#[from]`
@@ -921,20 +798,14 @@ pub enum UpstreamError {
    - Malformed JSON-RPC request
 
 10. **`ConcurrencyLimit(String)`**: Concurrency limit reached
-    - HTTP: Semaphore exhausted
-    - Field: URL being requested
+    - HTTP: No permit in time
 
 ### Error Context
 
 **HTTP Client Error Contexts**:
 ```rust
-// Timeout acquiring permit
-UpstreamError::Timeout
-// Logs: "HTTP client semaphore acquisition timeout for URL: {url} (available: {permits})"
-
-// Concurrency limit reached
-UpstreamError::ConcurrencyLimit(url)
-// Logs: "HTTP client concurrency limit reached for URL: {url} (available: {permits})"
+// No permit in time
+UpstreamError::ConcurrencyLimit("too many concurrent requests to upstreams")
 
 // HTTP status error
 UpstreamError::HttpError(500, "Internal Server Error")
@@ -943,7 +814,7 @@ UpstreamError::HttpError(500, "Internal Server Error")
 UpstreamError::Timeout  // from reqwest::Error::is_timeout()
 
 // Network error (other)
-UpstreamError::Network(e)
+UpstreamError::ConnectionFailed(description)
 ```
 
 **WebSocket Error Contexts**:
@@ -1055,7 +926,7 @@ if ws_handler.should_attempt_websocket_subscription().await {
         reorg_manager.clone(),
     ).await {
         Ok(()) => {
-            // Subscription succeeded and processed messages
+            // A working connection has ended
             ws_handler.record_websocket_success().await;
         }
         Err(e) => {
@@ -1099,8 +970,7 @@ The WebSocket handler automatically processes `newHeads` notifications:
 }
 
 // This triggers:
-// - cache_manager.update_tip(1000000)
-// - reorg_manager.update_tip(1000000, block_hash)
+// - reorg_manager.update_head(head)
 // - Background fetch of full block via eth_getBlockByNumber
 // - Background fetch of receipts via eth_getBlockReceipts
 // - Caching of header, body, transactions, receipts, logs
@@ -1122,10 +992,10 @@ async fn fetch_with_retry(client: &HttpClient, url: &str, body: bytes::Bytes) ->
             Err("Request timed out".to_string())
         }
 
-        Err(UpstreamError::ConcurrencyLimit(url)) => {
+        Err(UpstreamError::ConcurrencyLimit(_)) => {
             // Too many concurrent requests - wait and retry
             tokio::time::sleep(Duration::from_millis(100)).await;
-            client.send_request(&url, body, Duration::from_secs(30))
+            client.send_request(url, body, Duration::from_secs(30))
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -1155,52 +1025,22 @@ async fn fetch_with_retry(client: &HttpClient, url: &str, body: bytes::Bytes) ->
 
 **Source**: Error handling patterns from `crates/prism-core/src/upstream/http_client.rs:187-227`
 
-### Example 6: Spawning WebSocket Subscription in Background
+### Example 6: Subscribing to All Providers
+
+`start_head_subscriptions` keeps the subscriptions of all providers running until the shutdown. It reconnects after failures and follows changes of the providers. `PrismRuntime` and the server use it.
 
 ```rust
-use tokio::task;
+use prism_core::upstream::start_head_subscriptions;
 
-// Spawn WebSocket subscription as background task
-let ws_handler_clone = ws_handler.clone();
-let cache_manager_clone = cache_manager.clone();
-let reorg_manager_clone = reorg_manager.clone();
-
-let ws_task = task::spawn(async move {
-    loop {
-        // Check if we should attempt subscription
-        if !ws_handler_clone.should_attempt_websocket_subscription().await {
-            // Too many failures, wait before retrying
-            tokio::time::sleep(Duration::from_secs(60)).await;
-            continue;
-        }
-
-        // Attempt subscription
-        match ws_handler_clone.subscribe_to_new_heads(
-            cache_manager_clone.clone(),
-            reorg_manager_clone.clone(),
-        ).await {
-            Ok(()) => {
-                // Connection closed normally
-                ws_handler_clone.record_websocket_success().await;
-                tracing::info!("WebSocket connection closed, reconnecting...");
-            }
-            Err(e) => {
-                // Connection failed
-                tracing::error!("WebSocket error: {}, will retry", e);
-                ws_handler_clone.record_websocket_failure().await;
-            }
-        }
-
-        // Wait before reconnecting
-        tokio::time::sleep(Duration::from_secs(5)).await;
-    }
-});
-
-// Later: cancel the task
-ws_task.abort();
+let task = start_head_subscriptions(
+    cache_manager,
+    upstream_manager,
+    reorg_manager,
+    shutdown_tx.subscribe(),
+);
 ```
 
-**Source**: Background task pattern for WebSocket reconnection
+**Source**: `crates/prism-core/src/upstream/subscriptions.rs`
 
 ---
 

@@ -1,7 +1,13 @@
-use crate::{cache::reorg_manager::ReorgManager, chain::ChainState, metrics::MetricsCollector};
+use crate::{
+    cache::reorg_manager::{Head, ReorgManager},
+    chain::ChainState,
+    metrics::MetricsCollector,
+    types::JsonRpcRequest,
+    utils::hex_buffer::with_hex_u64,
+};
 
-use super::manager::UpstreamManager;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use super::{endpoint::UpstreamEndpoint, manager::UpstreamManager};
+use std::{sync::Arc, time::Duration};
 use tokio::{sync::broadcast, time::interval};
 use tracing::{error, info, warn};
 
@@ -67,6 +73,7 @@ impl HealthChecker {
 
         tokio::spawn(async move {
             let mut interval = interval(check_interval);
+            let mut missed_tip = None;
 
             loop {
                 tokio::select! {
@@ -76,6 +83,7 @@ impl HealthChecker {
                             &metrics_collector,
                             reorg_manager_clone.as_ref(),
                             chain_state_clone.as_ref(),
+                            &mut missed_tip,
                         ).await {
                             error!(error = %e, "health check failed");
                         }
@@ -96,9 +104,9 @@ impl HealthChecker {
     /// Also tracks latency percentiles for hedging decisions and block numbers for
     /// scoring-based upstream selection.
     ///
-    /// **Reorg Detection**: Also monitors block numbers from health checks to detect
-    /// potential reorgs. If block numbers go backwards or we see different block
-    /// numbers at the same height, it triggers reorg handling in the `ReorgManager`.
+    /// **Reorg Detection**: Also asks the provider with the highest block for this block, so that
+    /// reorgs are found without a WebSocket connection. If all providers stay below the chain tip,
+    /// the tip is rolled back. `missed_tip` is the tip that the previous check did not find.
     ///
     /// # `ChainState` Usage
     ///
@@ -119,11 +127,17 @@ impl HealthChecker {
         metrics_collector: &MetricsCollector,
         reorg_manager: Option<&Arc<ReorgManager>>,
         chain_state: Option<&Arc<ChainState>>,
+        missed_tip: &mut Option<u64>,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let get_tip = |reorg_manager: &Arc<ReorgManager>| {
+            chain_state.map_or_else(|| reorg_manager.get_current_tip(), |state| state.current_tip())
+        };
+        // The checks take a while, and the tip can move on meanwhile
+        let previous_tip = reorg_manager.map(get_tip);
         let upstreams = upstream_manager.get_all_upstreams();
         let mut healthy_count = 0usize;
         let mut max_finalized_block = 0u64;
-        let mut block_numbers: HashMap<String, u64> = HashMap::new();
+        let mut highest: Option<(u64, Arc<UpstreamEndpoint>)> = None;
 
         for upstream in upstreams.iter() {
             let upstream_name = Arc::clone(&upstream.config().name);
@@ -139,7 +153,7 @@ impl HealthChecker {
 
                 upstream.record_websocket_success().await;
 
-                if response_time_ms > 0 {
+                if let Some(response_time_ms) = health.response_time_ms {
                     let hedge_executor = upstream_manager.get_hedge_executor();
                     hedge_executor.record_latency(&upstream_name, response_time_ms);
 
@@ -148,7 +162,9 @@ impl HealthChecker {
 
                 if let Some(block) = block_number {
                     upstream_manager.record_block_number(&upstream_name, block).await;
-                    block_numbers.insert(upstream_name.to_string(), block);
+                    if highest.as_ref().is_none_or(|(number, _)| block > *number) {
+                        highest = Some((block, Arc::clone(upstream)));
+                    }
                 }
 
                 if let Some(finalized_block) = health.finalized_block {
@@ -248,36 +264,56 @@ impl HealthChecker {
             }
         }
 
-        if let Some(reorg_mgr) = reorg_manager {
-            if let Some(max_block) = block_numbers.values().max().copied() {
-                let current_tip = match chain_state {
-                    Some(cs) => cs.current_tip(),
-                    None => reorg_mgr.get_current_tip(),
-                };
-
-                if max_block < current_tip && current_tip > 0 {
-                    let rollback_depth = current_tip - max_block;
-                    if rollback_depth > 0 {
-                        warn!(
-                            current_tip = current_tip,
-                            max_health_check_block = max_block,
-                            rollback_depth = rollback_depth,
-                            "health check detected chain rollback, triggering reorg handling"
-                        );
-                        reorg_mgr.update_tip_number_only(max_block).await;
-                    }
-                } else if max_block > current_tip {
-                    info!(
-                        current_tip = current_tip,
-                        new_tip = max_block,
-                        "health check updating chain tip (WebSocket backup)"
-                    );
-                    reorg_mgr.update_tip_number_only(max_block).await;
-                }
+        if let (Some(reorg_mgr), Some(previous_tip), Some((max_block, upstream))) =
+            (reorg_manager, previous_tip, highest)
+        {
+            // Higher block numbers have already been recorded as the new tip above
+            if max_block >= previous_tip || get_tip(reorg_mgr) != previous_tip {
+                *missed_tip = None;
+            } else if *missed_tip == Some(previous_tip) {
+                *missed_tip = None;
+                reorg_mgr.roll_back(previous_tip, max_block).await;
+            } else {
+                // The provider with the latest block may just have failed or be a bit slower
+                info!(
+                    current_tip = previous_tip,
+                    max_block, "no provider has the latest block, checking again"
+                );
+                *missed_tip = Some(previous_tip);
             }
+            Self::check_for_reorg(&upstream, reorg_mgr).await;
         }
 
         Ok(())
+    }
+
+    /// Compares the latest block of an upstream with the known blocks.
+    async fn check_for_reorg(upstream: &UpstreamEndpoint, reorg_manager: &ReorgManager) {
+        let Some(head) = Self::fetch_head(upstream, "latest").await else {
+            return;
+        };
+        // Heads are missing in between, so ask which part of the known chain is still valid. This
+        // has to come second: a reorg after it is found by the next check
+        if let Some(latest) = reorg_manager.latest_known_block() {
+            if head.number > latest.saturating_add(1) {
+                let known = with_hex_u64(latest, ToString::to_string);
+                if let Some(known) = Self::fetch_head(upstream, &known).await {
+                    reorg_manager.update_head_after(known, head).await;
+                    return;
+                }
+            }
+        }
+        reorg_manager.update_head(head).await;
+    }
+
+    async fn fetch_head(upstream: &UpstreamEndpoint, block: &str) -> Option<Head> {
+        let request = JsonRpcRequest::new(
+            "eth_getBlockByNumber",
+            Some(serde_json::json!([block, false])),
+            serde_json::Value::Number(3.into()),
+        );
+        let response = upstream.send(&request).await.ok()?;
+        Head::from_json(response.result.as_ref()?)
     }
 
     pub async fn check_upstream(&self, name: &str) -> Option<bool> {
@@ -510,9 +546,14 @@ mod tests {
         let (upstream_manager, _chain_state) = create_test_upstream_manager();
         let metrics_collector = Arc::new(MetricsCollector::new().unwrap());
 
-        let result =
-            HealthChecker::check_all_upstreams(&upstream_manager, &metrics_collector, None, None)
-                .await;
+        let result = HealthChecker::check_all_upstreams(
+            &upstream_manager,
+            &metrics_collector,
+            None,
+            None,
+            &mut None,
+        )
+        .await;
 
         assert!(result.is_ok(), "Empty check should succeed");
     }
@@ -530,6 +571,7 @@ mod tests {
             &metrics_collector,
             None,
             Some(&chain_state),
+            &mut None,
         )
         .await;
 
@@ -548,6 +590,7 @@ mod tests {
             &metrics_collector,
             None,
             Some(&chain_state),
+            &mut None,
         )
         .await;
 
@@ -631,5 +674,169 @@ mod tests {
         let result = health_checker.check_upstream("fragile").await;
         assert!(result.is_some(), "Should return Some even for unhealthy");
         assert!(!result.unwrap(), "Tripped circuit breaker should be unhealthy");
+    }
+
+    /// Chain of a mock provider: blocks from `fork` on have other hashes than before.
+    #[derive(Clone, Copy)]
+    struct MockChain {
+        tip: u64,
+        fork: u64,
+    }
+
+    impl MockChain {
+        fn hash(self, number: u64) -> [u8; 32] {
+            let mut hash = [if number >= self.fork { 0xBB } else { 0xAA }; 32];
+            hash[..8].copy_from_slice(&number.to_be_bytes());
+            hash
+        }
+
+        fn answer(self, request: &serde_json::Value) -> serde_json::Value {
+            let hex = |hash: [u8; 32]| crate::utils::hex_buffer::format_hash32(&hash);
+            let number = match request["params"][0].as_str() {
+                None => return serde_json::json!(format!("{:#x}", self.tip)),
+                Some("latest") => self.tip,
+                Some("finalized") => return serde_json::Value::Null,
+                Some(number) => crate::utils::hex_buffer::parse_hex_u64(number).unwrap(),
+            };
+            serde_json::json!({
+                "number": format!("{number:#x}"),
+                "hash": hex(self.hash(number)),
+                "parentHash": hex(self.hash(number - 1)),
+            })
+        }
+    }
+
+    /// Prism with one provider and without a WebSocket. Blocks 90 to 100 are cached.
+    struct HttpOnly {
+        chain: Arc<std::sync::Mutex<MockChain>>,
+        upstreams: Arc<UpstreamManager>,
+        state: Arc<ChainState>,
+        reorgs: Arc<ReorgManager>,
+        cache: Arc<crate::cache::CacheManager>,
+        missed_tip: Option<u64>,
+        _server: mockito::ServerGuard,
+    }
+
+    impl HttpOnly {
+        async fn new() -> Self {
+            let chain = Arc::new(std::sync::Mutex::new(MockChain { tip: 100, fork: u64::MAX }));
+            let answers = Arc::clone(&chain);
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/")
+                .with_body_from_request(move |request| {
+                    let request = serde_json::from_slice(request.body().unwrap()).unwrap();
+                    let result = answers.lock().unwrap().answer(&request);
+                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                        .to_string()
+                        .into_bytes()
+                })
+                .expect_at_least(1)
+                .create_async()
+                .await;
+
+            let (upstreams, state) = create_test_upstream_manager();
+            upstreams.add_upstream(test_config("provider", &server.url()));
+            let cache = Arc::new(
+                crate::cache::CacheManager::new(
+                    &crate::cache::CacheManagerConfig::default(),
+                    Arc::clone(&state),
+                )
+                .unwrap(),
+            );
+            let reorgs = Arc::new(ReorgManager::new(
+                crate::cache::reorg_manager::ReorgManagerConfig::default(),
+                Arc::clone(&state),
+                Arc::clone(&cache),
+            ));
+            let mut setup =
+                Self { chain, upstreams, state, reorgs, cache, missed_tip: None, _server: server };
+            setup.check().await;
+            for number in 90..=100 {
+                let header = crate::cache::types::BlockHeader {
+                    number,
+                    hash: MockChain { tip: 100, fork: u64::MAX }.hash(number),
+                    ..Default::default()
+                };
+                setup.cache.insert_header(header).await;
+            }
+            setup
+        }
+
+        async fn check(&mut self) {
+            HealthChecker::check_all_upstreams(
+                &self.upstreams,
+                &MetricsCollector::new().unwrap(),
+                Some(&self.reorgs),
+                None,
+                &mut self.missed_tip,
+            )
+            .await
+            .unwrap();
+        }
+
+        fn set_chain(&self, tip: u64, fork: u64) {
+            *self.chain.lock().unwrap() = MockChain { tip, fork };
+        }
+
+        fn cached(&self) -> Vec<u64> {
+            (90..=100).filter(|n| self.cache.get_header_by_number(*n).is_some()).collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn test_reorgs_are_found_without_websocket() {
+        // Same height, next height, and with missed heads
+        for tip in [100, 101, 105] {
+            let mut setup = HttpOnly::new().await;
+            assert_eq!(setup.state.current_tip(), 100);
+
+            setup.set_chain(tip, 99);
+            setup.check().await;
+
+            let hash = MockChain { tip, fork: 99 }.hash(tip);
+            assert_eq!(setup.state.current_tip_with_hash(), (tip, hash));
+            assert!(setup.cached().iter().all(|n| *n < 99), "{tip}: {:?}", setup.cached());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_blocks_stay_cached_without_websocket() {
+        let mut setup = HttpOnly::new().await;
+        for tip in [100, 101, 105, 150] {
+            setup.set_chain(tip, u64::MAX);
+            setup.check().await;
+            assert_eq!(setup.state.current_tip(), tip);
+            assert_eq!(setup.cached(), (90..=100).collect::<Vec<_>>());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rollback_needs_two_checks() {
+        let mut setup = HttpOnly::new().await;
+
+        setup.set_chain(97, u64::MAX);
+        setup.check().await;
+        assert_eq!(setup.state.current_tip(), 100, "the provider can just be slower");
+        assert_eq!(setup.cached(), (90..=100).collect::<Vec<_>>());
+
+        setup.check().await;
+        assert_eq!(setup.state.current_tip(), 97);
+        assert_eq!(setup.cached(), (90..=96).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn test_slow_provider_does_not_roll_back_a_moving_tip() {
+        let mut setup = HttpOnly::new().await;
+
+        for tip in 101..=105 {
+            // A head from a WebSocket connection to a faster provider
+            let chain = MockChain { tip, fork: u64::MAX };
+            setup.reorgs.update_tip(tip, chain.hash(tip)).await;
+            setup.set_chain(tip - 1, u64::MAX);
+            setup.check().await;
+            assert_eq!(setup.state.current_tip(), tip);
+            assert_eq!(setup.cached(), (90..=100).collect::<Vec<_>>());
+        }
     }
 }

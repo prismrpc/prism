@@ -8,7 +8,7 @@ use crate::{
             config::{ConsensusConfig, DisputeBehavior, FailureBehavior, LowParticipantsBehavior},
             engine::ConsensusEngine,
             quorum,
-            types::{ResponseGroup, ResponseType, SelectionMethod},
+            types::{ConsensusResult, ResponseGroup, ResponseType, SelectionMethod},
         },
         errors::UpstreamError,
         scoring::{ScoringConfig, ScoringEngine},
@@ -35,6 +35,16 @@ fn test_request(
     id: serde_json::Value,
 ) -> JsonRpcRequest {
     JsonRpcRequest::new(method, params, id)
+}
+
+/// Finds the consensus with the configuration of the engine, for upstreams that are all trusted
+/// equally.
+async fn find_consensus(
+    engine: &ConsensusEngine,
+    responses: Vec<(Arc<str>, JsonRpcResponse)>,
+    method: &str,
+) -> Result<ConsensusResult, UpstreamError> {
+    quorum::find_consensus(responses, &engine.get_config().await, method, |_| 0.0)
 }
 
 #[test]
@@ -70,10 +80,7 @@ fn test_hash_response_identical() {
     let response2 =
         test_response(Some(serde_json::json!({"number": "0x123"})), serde_json::json!(2));
 
-    assert_eq!(
-        ConsensusEngine::hash_response(&response1),
-        ConsensusEngine::hash_response(&response2)
-    );
+    assert_eq!(quorum::hash_response(&response1), quorum::hash_response(&response2));
 }
 
 #[test]
@@ -83,10 +90,7 @@ fn test_hash_response_different() {
     let response2 =
         test_response(Some(serde_json::json!({"number": "0x456"})), serde_json::json!(1));
 
-    assert_ne!(
-        ConsensusEngine::hash_response(&response1),
-        ConsensusEngine::hash_response(&response2)
-    );
+    assert_ne!(quorum::hash_response(&response1), quorum::hash_response(&response2));
 }
 
 #[test]
@@ -95,7 +99,7 @@ fn test_responses_match() {
         test_response(Some(serde_json::json!({"block": "0x100"})), serde_json::json!(1));
     let response2 = response1.clone();
 
-    assert!(ConsensusEngine::responses_match(&response1, &response2));
+    assert!(quorum::responses_match(&response1, &response2));
 }
 
 #[test]
@@ -158,10 +162,7 @@ fn test_hash_response_with_error() {
         serving_upstream: None,
     };
 
-    assert_eq!(
-        ConsensusEngine::hash_response(&response1),
-        ConsensusEngine::hash_response(&response2)
-    );
+    assert_eq!(quorum::hash_response(&response1), quorum::hash_response(&response2));
 }
 
 #[tokio::test]
@@ -201,7 +202,7 @@ async fn test_execute_consensus_all_agree() {
         (Arc::from("upstream3"), expected_response.clone()),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
 
     let consensus_result = result.unwrap();
@@ -242,7 +243,7 @@ async fn test_execute_consensus_quorum_reached_with_disagreement() {
         (Arc::from("upstream3"), minority_response),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
 
     let consensus_result = result.unwrap();
@@ -299,7 +300,7 @@ async fn test_execute_consensus_quorum_not_reached_return_error() {
         (Arc::from("upstream3"), response3),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), UpstreamError::ConsensusFailure(_)));
 }
@@ -372,7 +373,7 @@ async fn test_dispute_behavior_prefer_block_head_leader() {
         ),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
 
     let consensus_result = result.unwrap();
@@ -416,7 +417,7 @@ async fn test_dispute_behavior_prefer_highest_score() {
         ),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
     assert!(!result.unwrap().consensus_achieved);
 }
@@ -457,7 +458,7 @@ async fn test_dispute_behavior_accept_any_valid() {
         ),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
 
     let consensus_result = result.unwrap();
@@ -501,7 +502,7 @@ async fn test_dispute_behavior_return_error() {
         ),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), UpstreamError::ConsensusFailure(_)));
 }
@@ -609,7 +610,7 @@ async fn test_error_responses_mixed_with_success() {
         (Arc::from("upstream2"), success_response),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
 
     let consensus_result = result.unwrap();
@@ -642,7 +643,7 @@ async fn test_empty_responses_list() {
     let config = ConsensusConfig { enabled: true, ..ConsensusConfig::default() };
     let engine = ConsensusEngine::new(config);
 
-    let result = engine.find_consensus(vec![], "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, vec![], "eth_getBlockByNumber").await;
     assert!(result.is_err());
     assert!(matches!(result.unwrap_err(), UpstreamError::NoHealthyUpstreams));
 }
@@ -925,7 +926,7 @@ async fn test_consensus_with_minimum_upstreams() {
     let responses =
         vec![(Arc::from("upstream1"), response.clone()), (Arc::from("upstream2"), response)];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
 
     let consensus_result = result.unwrap();
@@ -966,7 +967,7 @@ async fn test_metadata_includes_all_response_groups() {
         (Arc::from("upstream4"), response2),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
 
     let consensus_result = result.unwrap();
@@ -1071,7 +1072,7 @@ async fn test_penalty_application_verification() {
     let (error_rate_before, _thr, _total, _block, _avg) = metrics_before;
 
     // Execute consensus which should penalize upstream-3
-    let consensus_result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let consensus_result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(consensus_result.is_ok());
 
     let result = consensus_result.unwrap();
@@ -1134,7 +1135,7 @@ async fn test_consensus_with_scoring_disabled() {
         ),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
 
     let consensus_result = result.unwrap();
@@ -1198,7 +1199,7 @@ async fn test_consensus_metadata_selection_methods() {
         ),
     ];
 
-    let result = engine.find_consensus(consensus_responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, consensus_responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
     let consensus_result = result.unwrap();
     assert!(matches!(consensus_result.metadata.selection_method, SelectionMethod::Consensus));
@@ -1233,7 +1234,7 @@ async fn test_consensus_metadata_selection_methods() {
         ),
     ];
 
-    let result2 = engine2.find_consensus(no_consensus_responses, "eth_getBlockByNumber").await;
+    let result2 = find_consensus(&engine2, no_consensus_responses, "eth_getBlockByNumber").await;
     assert!(result2.is_ok());
     let consensus_result2 = result2.unwrap();
     assert!(!consensus_result2.consensus_achieved);
@@ -1277,7 +1278,7 @@ async fn test_consensus_with_mixed_successes_and_failures() {
         // upstream-4 failed (not in list)
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await;
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await;
     assert!(result.is_ok());
 
     let consensus_result = result.unwrap();
@@ -1308,11 +1309,11 @@ async fn test_consensus_response_hash_collision_resistance() {
         serving_upstream: None,
     };
 
-    let hash1 = ConsensusEngine::hash_response(&response1);
-    let hash2 = ConsensusEngine::hash_response(&response2);
+    let hash1 = quorum::hash_response(&response1);
+    let hash2 = quorum::hash_response(&response2);
 
     assert_ne!(hash1, hash2);
-    assert!(!ConsensusEngine::responses_match(&response1, &response2));
+    assert!(!quorum::responses_match(&response1, &response2));
 }
 
 #[tokio::test]
@@ -1375,7 +1376,7 @@ async fn test_low_participants_all_behaviors() {
         ),
     ];
 
-    let result2 = engine2.find_consensus(responses_below_min, "eth_getBlockByNumber").await;
+    let result2 = find_consensus(&engine2, responses_below_min, "eth_getBlockByNumber").await;
     assert!(result2.is_ok());
     assert!(!result2.unwrap().consensus_achieved); // Below min_count but accepted
 
@@ -1414,7 +1415,7 @@ async fn test_low_participants_all_behaviors() {
         ),
     ];
 
-    let result3 = engine3.find_consensus(responses_meets_min, "eth_getBlockByNumber").await;
+    let result3 = find_consensus(&engine3, responses_meets_min, "eth_getBlockByNumber").await;
     assert!(result3.is_ok());
     assert!(result3.unwrap().consensus_achieved); // Meets min_count
 }
@@ -1883,7 +1884,7 @@ async fn test_find_consensus_prefer_non_empty_always() {
         ),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await.unwrap();
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await.unwrap();
 
     // With prefer_non_empty_always, NonEmpty should win despite having only 1 vote
     assert!(result.response.result.is_some());
@@ -1943,15 +1944,13 @@ async fn test_find_consensus_prefer_non_empty_requires_threshold() {
         ),
     ];
 
-    let result = engine.find_consensus(responses, "eth_getBlockByNumber").await.unwrap();
+    let result = find_consensus(&engine, responses, "eth_getBlockByNumber").await.unwrap();
 
-    // NonEmpty is first due to preference, but doesn't meet threshold
-    // So we use fallback behavior (AcceptAnyValid) and consensus_achieved=false
-    // The response should still be NonEmpty because apply_preferences sorted it first
-    assert!(!result.response.result.as_ref().unwrap().is_null());
-    // NonEmpty has 1 vote, Empty has 2 - since NonEmpty doesn't meet threshold
-    // and prefer_non_empty_always is false, consensus_achieved should be false
-    assert!(!result.consensus_achieved);
+    // Only the empty answer has enough votes, so it wins although data is preferred
+    assert!(result.response.result.as_ref().unwrap().is_null());
+    assert!(result.consensus_achieved);
+    assert_eq!(result.agreement_count, 2);
+    assert_eq!(result.disagreeing_upstreams, [Arc::from("nonempty-1")]);
 }
 
 #[test]
