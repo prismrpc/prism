@@ -17,6 +17,7 @@ use crate::{
 use dashmap::{DashMap, DashSet};
 use std::{
     collections::BTreeSet,
+    future::Future,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
@@ -814,6 +815,48 @@ impl CacheManager {
         self.log_cache.invalidate_block(block_number);
         self.block_cache.invalidate_block(block_number).await;
         self.transaction_cache.invalidate_block(block_number).await;
+    }
+
+    /// Stores data of a block that a client requested, unless the block was replaced.
+    ///
+    /// A provider can lag behind after a reorg, and blocks can be replaced while the request is
+    /// running. `snapshot` has to be from before the request.
+    pub async fn store_if_current(
+        &self,
+        snapshot: CacheSnapshot,
+        block_number: u64,
+        block_hash: &[u8; 32],
+        store: impl Future<Output = ()>,
+    ) {
+        let is_current = || {
+            self.log_cache.is_unchanged_since(snapshot) &&
+                !self.chain_state.is_replaced_block(block_number, block_hash)
+        };
+        if !is_current() {
+            debug!(block = block_number, "block can have been replaced, not caching it");
+            return;
+        }
+        store.await;
+        // The block can also be replaced while it is stored
+        if !is_current() {
+            self.invalidate_block(block_number).await;
+        }
+    }
+
+    /// Checks if the providers reported another block at this height.
+    #[must_use]
+    pub fn is_replaced_block(&self, block_number: u64, block_hash: &[u8; 32]) -> bool {
+        self.chain_state.is_replaced_block(block_number, block_hash)
+    }
+
+    /// Invalidates a block if logs, transactions or receipts of another block are cached for its
+    /// height.
+    pub(crate) async fn drop_other_blocks(&self, block_number: u64, block_hash: &[u8; 32]) {
+        if self.log_cache.has_other_block(block_number, block_hash) ||
+            self.transaction_cache.has_other_block(block_number, block_hash)
+        {
+            self.invalidate_block(block_number).await;
+        }
     }
 
     /// Removes blocks whose logs turned out to be replaced, as [`Self::invalidate_block`] does.

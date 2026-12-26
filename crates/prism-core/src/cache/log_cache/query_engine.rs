@@ -147,17 +147,21 @@ impl LogCache {
             .collect();
 
         for (block_number, block_hash) in block_hashes {
-            let has_other_hash = self.block_index.get(&block_number).is_some_and(|log_ids| {
-                log_ids.iter().any(|log_id| {
-                    self.log_store.get(log_id).is_some_and(|log| log.block_hash != block_hash)
-                })
-            });
-            if has_other_hash {
+            if self.has_other_block(block_number, &block_hash) {
                 replaced.insert(block_number);
             }
         }
 
         replaced
+    }
+
+    /// Checks if a log of another block at the same height is cached.
+    pub(crate) fn has_other_block(&self, block_number: u64, block_hash: &[u8; 32]) -> bool {
+        self.block_index.get(&block_number).is_some_and(|log_ids| {
+            log_ids.iter().any(|log_id| {
+                self.log_store.get(log_id).is_some_and(|log| log.block_hash != *block_hash)
+            })
+        })
     }
 
     /// Returns the newest block that is deep enough below the tip to be served from the cache.

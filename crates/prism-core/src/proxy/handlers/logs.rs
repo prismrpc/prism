@@ -1,6 +1,9 @@
 use futures_util::stream::{self, StreamExt};
 use rayon::prelude::*;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 use tracing::{debug, error, warn};
 
 use crate::{
@@ -1157,6 +1160,22 @@ impl LogsHandler {
             return;
         }
 
+        let block_hashes: BTreeMap<u64, [u8; 32]> = log_records
+            .iter()
+            .map(|(log_id, log_record)| (log_id.block_number, log_record.block_hash))
+            .collect();
+        let find_replaced = || -> BTreeSet<u64> {
+            block_hashes
+                .iter()
+                .filter(|(number, hash)| cache_manager.is_replaced_block(**number, hash))
+                .map(|(number, _)| *number)
+                .collect()
+        };
+        if !find_replaced().is_empty() {
+            debug!("the provider returned logs of replaced blocks, skipping cache");
+            return;
+        }
+
         let has_all_logs = log_records.len() == logs_array.len();
         let filter_up_to = |max_block: u64| {
             (has_all_logs && filter.from_block <= max_block)
@@ -1178,6 +1197,12 @@ impl LogsHandler {
 
         if !log_records.is_empty() {
             cache_manager.insert_logs_bulk_no_stats(log_records).await;
+            // The blocks can also be replaced while their logs are stored
+            let replaced = find_replaced();
+            if !replaced.is_empty() {
+                cache_manager.invalidate_replaced_blocks(snapshot, &replaced).await;
+                return;
+            }
             if covered_filter
                 .as_ref()
                 .is_some_and(|covered| covered.to_block == filter.to_block)

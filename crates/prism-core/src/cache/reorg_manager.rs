@@ -250,6 +250,7 @@ pub struct ReorgManager {
     /// See [`crate::chain`] module docs for the ownership pattern explanation.
     chain_state: Arc<ChainState>,
 
+    /// The hashes in `chain_state`, which the caches check before they store something.
     block_hash_history: Arc<DashMap<u64, [u8; 32]>>,
 
     cache_manager: Arc<CacheManager>,
@@ -269,8 +270,8 @@ impl ReorgManager {
     ) -> Self {
         Self {
             config,
+            block_hash_history: Arc::clone(chain_state.block_hashes()),
             chain_state,
-            block_hash_history: Arc::new(DashMap::new()),
             cache_manager,
             update_lock: Mutex::new(()),
         }
@@ -337,6 +338,11 @@ impl ReorgManager {
 
         self.chain_state.advance_head(number, hash).await;
         self.block_hash_history.insert(number, hash);
+        // After the hash is known, so that nothing else of a replaced block is cached
+        self.cache_manager.drop_other_blocks(number, &hash).await;
+        if let Some((parent, parent_hash)) = number.checked_sub(1).zip(head.parent_hash) {
+            self.cache_manager.drop_other_blocks(parent, &parent_hash).await;
+        }
         self.cleanup_old_history(number);
     }
 

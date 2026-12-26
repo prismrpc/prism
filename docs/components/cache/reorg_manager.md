@@ -94,7 +94,7 @@ These functions never wait for an update:
 
 - `update_lock` serializes all updates from WebSocket connections and the health check, so that comparing a head, invalidating blocks and moving the tip belong together
 - Tip and finalized block live in the shared [`ChainState`](../chain/chain_state.md), which is read without locks
-- The hash history is a `DashMap`
+- The hash history is a `DashMap` in `ChainState`. The caches check it before they store the answer to a client, so that a provider that lags behind cannot bring back a replaced block
 
 ## Prefetching
 

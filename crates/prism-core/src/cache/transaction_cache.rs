@@ -229,6 +229,25 @@ impl TransactionCache {
             .collect()
     }
 
+    /// Checks if a transaction or receipt of another block at the same height is cached.
+    pub(crate) fn has_other_block(&self, block_number: u64, block_hash: &[u8; 32]) -> bool {
+        let has_other_transaction = self.block_transactions.get(&block_number).is_some_and(|txs| {
+            txs.iter().any(|tx| {
+                self.transactions_by_hash
+                    .get(tx)
+                    .is_some_and(|tx| tx.block_hash.is_some_and(|hash| hash != *block_hash))
+            })
+        });
+        has_other_transaction ||
+            self.block_receipts.get(&block_number).is_some_and(|txs| {
+                txs.iter().any(|tx| {
+                    self.receipts_by_hash
+                        .get(tx)
+                        .is_some_and(|receipt| receipt.block_hash != *block_hash)
+                })
+            })
+    }
+
     /// Removes all transactions and receipts for a given block.
     ///
     /// Called during chain reorgs to purge data from blocks that are no longer canonical.

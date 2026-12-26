@@ -911,11 +911,11 @@ mod tests {
         let addr2 = [2u8; 20];
 
         insert_logs_for_blocks(&cache, &[100, 101, 102], addr1, None).await;
-        insert_logs_for_blocks(&cache, &[100, 101, 102], addr2, None).await;
+        insert_logs_for_blocks(&cache, &[103, 104, 105], addr2, None).await;
 
         // Query for addr1 only
-        let filter = LogFilter::new(100, 102).with_address(addr1);
-        let (result, _) = cache.query_logs(&filter, 102).await;
+        let filter = LogFilter::new(100, 105).with_address(addr1);
+        let (result, _) = cache.query_logs(&filter, 105).await;
 
         assert_eq!(result.len(), 3);
     }

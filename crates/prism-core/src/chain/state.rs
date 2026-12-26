@@ -6,6 +6,7 @@
 //! tracking.
 
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use std::{
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -82,6 +83,11 @@ pub struct ChainState {
 
     /// Unix timestamp (seconds) of the last tip update.
     last_tip_update: Arc<AtomicU64>,
+
+    /// Hashes of the recent blocks, as reported by the providers.
+    ///
+    /// `ReorgManager` is the only writer.
+    block_hashes: Arc<DashMap<u64, [u8; 32]>>,
 }
 
 /// Returns the current unix timestamp in seconds.
@@ -98,6 +104,7 @@ impl ChainState {
             tip_write_lock: Arc::new(RwLock::new(())),
             finalized_block: Arc::new(AtomicU64::new(0)),
             last_tip_update: Arc::new(AtomicU64::new(current_unix_timestamp())),
+            block_hashes: Arc::new(DashMap::new()),
         }
     }
 
@@ -301,6 +308,19 @@ impl ChainState {
     #[must_use]
     pub fn safe_head(&self, safety_depth: u64) -> u64 {
         self.current_tip().saturating_sub(safety_depth)
+    }
+
+    /// Hashes of the recent blocks, for `ReorgManager`.
+    pub(crate) fn block_hashes(&self) -> &Arc<DashMap<u64, [u8; 32]>> {
+        &self.block_hashes
+    }
+
+    /// Checks if the providers reported another block at this height.
+    ///
+    /// Returns `false` if the block at this height is not known.
+    #[must_use]
+    pub fn is_replaced_block(&self, block_number: u64, block_hash: &[u8; 32]) -> bool {
+        self.block_hashes.get(&block_number).is_some_and(|known| *known != *block_hash)
     }
 }
 
