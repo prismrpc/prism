@@ -11,8 +11,12 @@ use crate::{
     chain::ChainState,
     types::{JsonRpcRequest, JsonRpcResponse},
     upstream::{
-        consensus::ConsensusEngine, endpoint::UpstreamEndpoint, hedging::HedgeExecutor,
-        load_balancer::LoadBalancer, scoring::ScoringEngine,
+        consensus::ConsensusEngine,
+        endpoint::{UpstreamEndpoint, HEIGHT_CHECK_INTERVAL},
+        errors::UpstreamError,
+        hedging::HedgeExecutor,
+        load_balancer::LoadBalancer,
+        scoring::ScoringEngine,
     },
 };
 use futures::{future::join_all, stream::FuturesUnordered, StreamExt};
@@ -99,6 +103,10 @@ impl RoutingContext {
     /// behind would answer `eth_getLogs` with an empty list. If none has the block, for example
     /// during a reorg, all healthy upstreams are returned to prevent spurious errors.
     ///
+    /// The exception are logs of a block that exists: an empty list would look like a block without
+    /// logs. The upstreams get a moment to catch up, and if none of them does, the result is empty.
+    /// [`Self::unavailable_error`] is the error for this case.
+    ///
     /// Upstreams that should be avoided at the moment come last.
     pub async fn get_capable_upstreams(
         &self,
@@ -118,6 +126,15 @@ impl RoutingContext {
             if capable.is_empty() && may_exist {
                 capable.extend(Self::find_block(&upstreams, block).await);
             }
+            if capable.is_empty() && self.logs_of_known_block(request).is_some() {
+                // They are not asked again before this time
+                tokio::time::sleep(HEIGHT_CHECK_INTERVAL).await;
+                capable.extend(Self::find_block(&upstreams, block).await);
+                if capable.is_empty() {
+                    tracing::warn!(block, "no healthy upstream has the block of a log request");
+                    return capable;
+                }
+            }
             if capable.is_empty() {
                 tracing::debug!(block, "no upstream is known to have the block, using all");
             } else {
@@ -126,6 +143,25 @@ impl RoutingContext {
         }
         upstreams.sort_by_key(|upstream| upstream.should_be_avoided());
         upstreams
+    }
+
+    /// Returns the last requested block if this is a request for logs and the block exists.
+    fn logs_of_known_block(&self, request: &JsonRpcRequest) -> Option<u64> {
+        extract_requested_block(request).filter(|block| {
+            request.method == "eth_getLogs" && *block <= self.chain_state.current_tip()
+        })
+    }
+
+    /// Returns the error for a request for which [`Self::get_capable_upstreams`] found nothing.
+    pub(super) async fn unavailable_error(&self, request: &JsonRpcRequest) -> UpstreamError {
+        match self.logs_of_known_block(request) {
+            Some(block) if self.has_healthy_upstreams().await => UpstreamError::RpcError(
+                -32000,
+                format!("block {block} is not available from any provider yet, try again"),
+                None,
+            ),
+            _ => UpstreamError::NoHealthyUpstreams,
+        }
     }
 
     /// Asks all of these upstreams for their height, and returns the first that has the block.

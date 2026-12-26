@@ -524,7 +524,7 @@ pub struct ConsensusResult {
 - **agreement_count**: How many upstreams returned this exact response
 - **total_queried**: How many upstreams were actually queried
 - **consensus_achieved**: `true` if at least `min_count` upstreams agree and no other answer has as many votes, `false` if dispute resolution was used
-- **disagreeing_upstreams**: List of upstream names for penalty application
+- **disagreeing_upstreams**: Names of the upstreams with another answer. They are not penalized if the difference can come from timing, for example because one does not have a new block yet
 - **metadata**: Additional context about selection method and timing
 
 ---

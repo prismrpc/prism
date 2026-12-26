@@ -20,6 +20,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const TIP: u64 = 10_000;
+
 /// Upstreams named `a`, `b`, `c` and so on, and the engines that query them.
 struct Setup {
     engine: ConsensusEngine,
@@ -47,6 +49,15 @@ impl Setup {
         self.engine
             .execute_consensus(Arc::new(request), self.upstreams.clone(), &self.scoring)
             .await
+    }
+
+    /// Returns whether the last of three upstreams is penalized if only its answer differs.
+    async fn is_penalized(request: &JsonRpcRequest, majority: &Value, minority: &Value) -> bool {
+        let answers = answers(&[majority.clone(), majority.clone(), minority.clone()]);
+        let setup = Self::new(&answers, config()).await;
+        let _ = setup.scoring.chain_state().update_tip_simple(TIP).await;
+        setup.query(request.clone()).await.expect("two upstreams agree");
+        setup.error_rate("c") > 0.0
     }
 
     fn error_rate(&self, name: &str) -> f64 {
@@ -205,6 +216,72 @@ async fn a_minority_is_penalized() {
     let setup = Setup::new(&answers, config()).await;
     setup.query(latest).await.expect("two upstreams agree");
     assert!(setup.error_rate("c").abs() < f64::EPSILON);
+}
+
+/// Correct upstreams get new blocks, transactions and receipts at different times.
+#[tokio::test]
+async fn nobody_is_penalized_for_not_having_new_data_yet() {
+    let block = |number: u64| {
+        let params = json!([format!("{number:#x}"), false]);
+        let data = json!({"number": format!("{number:#x}"), "hash": "0x1"});
+        (JsonRpcRequest::new("eth_getBlockByNumber", Some(params), json!(1)), data)
+    };
+    let mined = |number: u64| json!({"blockNumber": format!("{number:#x}"), "hash": "0x12"});
+    let transaction =
+        JsonRpcRequest::new("eth_getTransactionByHash", Some(json!(["0x12"])), json!(1));
+    let pending = json!({"blockNumber": null, "hash": "0x12"});
+
+    for (number, penalized) in [(TIP + 1, false), (TIP, false), (TIP - 64, false), (100, true)] {
+        let (request, data) = block(number);
+        for (request, data) in [(&request, &data), (&receipt(), &mined(number))] {
+            // Either most upstreams have it already, or only one
+            for (majority, minority) in [(data, &Value::Null), (&Value::Null, data)] {
+                assert_eq!(
+                    Setup::is_penalized(request, majority, minority).await,
+                    penalized,
+                    "{} {number}: {majority}, {minority}",
+                    request.method
+                );
+            }
+        }
+        for (majority, minority) in [(&mined(number), &pending), (&pending, &mined(number))] {
+            assert_eq!(
+                Setup::is_penalized(&transaction, majority, minority).await,
+                penalized,
+                "{number}: {majority}, {minority}"
+            );
+        }
+    }
+    assert!(!Setup::is_penalized(&transaction, &pending, &Value::Null).await);
+
+    // Different data is not a matter of time
+    let (request, data) = block(TIP - 1);
+    let other = json!({"number": data["number"], "hash": "0x2"});
+    assert!(Setup::is_penalized(&request, &data, &other).await);
+}
+
+#[tokio::test]
+async fn nobody_is_penalized_if_the_requested_block_moves() {
+    const HASH: &str = "0x00000000000000000000000000000000000000000000000000000000000000ff";
+    for (method, params, moves) in [
+        ("eth_blockNumber", json!([]), true),
+        ("eth_getBlockByNumber", json!(["pending", false]), true),
+        ("eth_getBlockByNumber", json!(["finalized", false]), true),
+        ("eth_getBlockByNumber", json!(["earliest", false]), false),
+        ("eth_getBlockByNumber", json!(["0x10", false]), false),
+        ("eth_getBalance", json!(["0x1", "latest"]), true),
+        ("eth_getBalance", json!(["0x1"]), true),
+        ("eth_getBalance", json!(["0x1", "0x10"]), false),
+        ("eth_getCode", json!(["0x1", "safe"]), true),
+        ("eth_getLogs", json!([{"fromBlock": "0x1", "toBlock": "latest"}]), true),
+        ("eth_getLogs", json!([{"fromBlock": "0x1"}]), true),
+        ("eth_getLogs", json!([{"fromBlock": "0x1", "toBlock": "0x10"}]), false),
+        ("eth_getLogs", json!([{"blockHash": HASH}]), false),
+    ] {
+        let request = JsonRpcRequest::new(method, Some(params.clone()), json!(1));
+        let penalized = Setup::is_penalized(&request, &json!("0x1"), &json!("0x2")).await;
+        assert_eq!(penalized, !moves, "{method} {params}");
+    }
 }
 
 #[tokio::test]

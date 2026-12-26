@@ -982,4 +982,4 @@ mod tests {
 - Metrics collection integration
 
 **Future Enhancements:**
-See `docs/future_features.md` for planned features.
+See the [roadmap](../../../ROADMAP.md) for planned features.

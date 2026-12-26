@@ -83,6 +83,16 @@ fn extract_request_id(payload: &Value) -> Arc<Value> {
     Arc::new(payload.get("id").cloned().unwrap_or(Value::Null))
 }
 
+/// Returns `true` for a valid request without an id. The client does not want an answer to it.
+///
+/// Without a version and a method it is an invalid request, which is answered with an error.
+fn is_notification(payload: &Value) -> bool {
+    payload.is_object() &&
+        payload.get("id").is_none() &&
+        payload.get("jsonrpc").is_some_and(|version| version == "2.0") &&
+        payload.get("method").is_some_and(Value::is_string)
+}
+
 /// Why a request has no result.
 enum RequestFailure {
     /// The body is not JSON, or could not be read.
@@ -196,6 +206,9 @@ async fn process_request(
 /// Per JSON-RPC 2.0 spec, a batch request is an array of request objects.
 /// This handler detects arrays vs objects and processes accordingly.
 ///
+/// Requests without an id are notifications, which must not be answered. All methods only read
+/// data, so there is nothing to do for them.
+///
 /// If API keys are enabled, the middleware provides the [`KeySession`] of the client.
 pub async fn handle_rpc(
     State(state): State<RpcState>,
@@ -215,6 +228,7 @@ pub async fn handle_rpc(
     let id = extract_request_id(&payload);
     let session = session.as_ref().map(|Extension(session)| session);
     match payload {
+        payload if is_notification(&payload) => StatusCode::NO_CONTENT.into_response(),
         Value::Array(items) => handle_batch_request(&state, session, deadline, items).await,
         payload => match process_request(&state, session, deadline, payload).await {
             Ok(response) => {
@@ -231,7 +245,7 @@ async fn handle_batch_request(
     state: &RpcState,
     session: Option<&KeySession>,
     deadline: Deadline,
-    items: Vec<Value>,
+    mut items: Vec<Value>,
 ) -> Response {
     let start_time = Instant::now();
     let batch_size = items.len();
@@ -243,6 +257,10 @@ async fn handle_batch_request(
     if batch_size > MAX_BATCH_ITEMS {
         let reason = format!("batch size {batch_size} exceeds maximum of {MAX_BATCH_ITEMS}");
         return RequestFailure::Invalid(reason).into_answer(Arc::default());
+    }
+    items.retain(|item| !is_notification(item));
+    if items.is_empty() {
+        return StatusCode::NO_CONTENT.into_response();
     }
 
     // Runs several requests concurrently and keeps their order
@@ -277,8 +295,9 @@ async fn handle_batch_request(
 
 #[allow(clippy::unused_async)]
 pub async fn handle_metrics(State(proxy_engine): State<Arc<ProxyEngine>>) -> impl IntoResponse {
-    let metrics_collector = proxy_engine.get_metrics_collector().clone();
-    let prometheus_metrics = metrics_collector.get_prometheus_metrics();
+    let upstreams = proxy_engine.get_upstream_manager().get_all_upstreams();
+    let names: Vec<&str> = upstreams.iter().map(|u| u.config().name.as_ref()).collect();
+    let prometheus_metrics = proxy_engine.get_metrics_collector().get_prometheus_metrics_of(&names);
 
     (
         StatusCode::OK,
@@ -419,6 +438,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_notifications_are_not_answered() {
+        let notification = serde_json::json!({"jsonrpc": "2.0", "method": "eth_chainId"});
+        for body in [notification.clone(), serde_json::json!([notification, notification])] {
+            let response = post(create_test_proxy_engine(), &body).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT, "{body}");
+            assert_eq!(body_to_bytes(response.into_body()).await, b"");
+        }
+
+        let unsupported = |id: Value| {
+            let method = "eth_unsupportedMethod";
+            serde_json::json!({"jsonrpc": "2.0", "method": method, "id": id})
+        };
+        let without_method = serde_json::json!({"jsonrpc": "2.0"});
+        let batch = serde_json::json!([
+            unsupported(1.into()),
+            notification,
+            without_method,
+            unsupported(Value::Null)
+        ]);
+        let response = post(create_test_proxy_engine(), &batch).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let answers = body_to_json(response.into_body()).await;
+        let answers: Vec<_> = answers
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|answer| (answer["id"].clone(), answer["error"]["code"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(answers, [(1.into(), -32601), (Value::Null, -32600), (Value::Null, -32601)]);
+
+        for invalid in [without_method, serde_json::json!({"method": "eth_chainId"})] {
+            let response = post(create_test_proxy_engine(), &invalid).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{invalid}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_handle_rpc_method_not_supported() {
         let proxy_engine = create_test_proxy_engine();
 
@@ -478,6 +534,40 @@ mod tests {
 
         let content_type = parts.headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap();
         assert_eq!(content_type, "text/plain; version=0.0.4; charset=utf-8");
+    }
+
+    #[tokio::test]
+    async fn test_metrics_do_not_show_the_state_of_removed_upstreams() {
+        let proxy_engine = create_test_proxy_engine();
+        let manager = proxy_engine.get_upstream_manager();
+        for name in ["metrics-kept", "metrics-removed"] {
+            manager.add_upstream(UpstreamConfig {
+                name: Arc::from(name),
+                url: "http://127.0.0.1:1".to_string(),
+                ..UpstreamConfig::default()
+            });
+            let metrics = proxy_engine.get_metrics_collector();
+            metrics.record_upstream_health(name, true);
+            metrics.record_request("eth_chainId", name, true, 5).await;
+        }
+        let lines_of = |name: &'static str| {
+            let proxy_engine = Arc::clone(&proxy_engine);
+            async move {
+                let body = handle_metrics(State(proxy_engine)).await.into_response().into_body();
+                let output = String::from_utf8(body_to_bytes(body).await).unwrap();
+                let label = format!("upstream=\"{name}\"");
+                let has = |metric: &str| {
+                    output.lines().any(|line| line.starts_with(metric) && line.contains(&label))
+                };
+                (has("rpc_upstream_health"), has("rpc_requests_total"))
+            }
+        };
+        assert_eq!(lines_of("metrics-removed").await, (true, true));
+
+        manager.remove_upstream("metrics-removed");
+        // The counters stay, because they still count for rates and totals
+        assert_eq!(lines_of("metrics-removed").await, (false, true));
+        assert_eq!(lines_of("metrics-kept").await, (true, true));
     }
 
     #[tokio::test]

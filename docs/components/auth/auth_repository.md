@@ -46,7 +46,7 @@ pub trait ApiKeyRepository: Send + Sync {
 }
 ```
 
-- `create` and `update_name` return `AuthError::KeyNameTaken` if another key has the name.
+- `create` and `update_name` return `AuthError::KeyNameTaken` if another key has the name. If that key is revoked, it is renamed instead, for example from `production-api` to `production-api (revoked #12)`, where 12 is its id.
 - `revoke`, `update_rate_limits` and `update_daily_limit` return `AuthError::KeyNotFound` if there is no key with the name.
 
 ## SQLite Implementation

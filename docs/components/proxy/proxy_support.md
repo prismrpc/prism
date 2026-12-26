@@ -166,6 +166,8 @@ pub enum ProxyError {
 
 The HTTP status applies to single requests. A batch is answered with 200, and each failed request in it has its own error. If a request in a batch takes too long, the answers of the others are still returned.
 
+A request without an `id` is a notification and gets no answer: a single one gets the status 204 without a body, and a batch contains no answer for it. `"id": null` is answered.
+
 A JSON-RPC error of the provider is passed on with its code, message and `data`, and with the status 200.
 
 ### JSON-RPC Error Response Structure

@@ -1130,13 +1130,21 @@ async fn test_answer_of_a_lagging_provider_does_not_cover_blocks_it_has_not_reac
     // Another source, such as a second provider, has already seen block 1000.
     let _ = chain_state.update_tip_simple(1000).await;
 
-    mock.mock_get_logs_for_range(850, 980, &create_test_logs(850, 900, 1));
-    let _ = get_logs(&engine, create_log_filter(850, 980)).await;
+    // Nobody is known to have the last block, so this provider may answer
+    mock.mock_get_logs_for_range(850, 1010, &create_test_logs(850, 900, 1));
+    let _ = get_logs(&engine, create_log_filter(850, 1010)).await;
 
-    mock.mock_get_logs_for_range(901, 980, &create_test_logs(901, 980, 1));
+    // Block 980 exists, so logs that are missing would look like blocks without logs
+    let response = engine.process_request(logs_request(850, 980)).await.expect("RPC error");
+    let error = response.error.expect("the logs up to block 980 are not available");
+    assert_eq!(error.code, -32000);
+    assert!(error.message.contains("block 980 is not available"), "{}", error.message);
+
+    set_tip(&mut mock, &chain_state, &engine, 1020).await;
+    mock.mock_get_logs_for_range(901, 1010, &create_test_logs(901, 1010, 1));
     assert_eq!(
-        get_logs(&engine, create_log_filter(850, 980)).await,
-        (CacheStatus::Partial, (850..=980).collect::<Vec<_>>())
+        get_logs(&engine, create_log_filter(850, 1010)).await,
+        (CacheStatus::Partial, (850..=1010).collect::<Vec<_>>())
     );
 }
 

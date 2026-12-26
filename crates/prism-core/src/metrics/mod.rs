@@ -979,6 +979,15 @@ impl MetricsCollector {
         self.prometheus_handle.render()
     }
 
+    /// Like [`Self::get_prometheus_metrics`], but without the state of other upstreams than these.
+    ///
+    /// A gauge keeps its last value forever, so an upstream that was removed would still look
+    /// healthy. Its counters and histograms stay, because queries for rates and totals need them.
+    #[must_use]
+    pub fn get_prometheus_metrics_of(&self, upstreams: &[&str]) -> String {
+        without_gauges_of_other_upstreams(&self.get_prometheus_metrics(), upstreams)
+    }
+
     /// Get internal metrics
     pub async fn get_internal_metrics(&self) -> RpcMetrics {
         let guard = self.metrics.read().await;
@@ -1129,10 +1138,65 @@ pub fn init_metrics() -> Result<Arc<MetricsCollector>, Box<dyn std::error::Error
     Ok(collector)
 }
 
+/// Removes the gauges with an `upstream` label that is not one of these names, or `none`.
+fn without_gauges_of_other_upstreams(metrics: &str, upstreams: &[&str]) -> String {
+    let known: Vec<String> = upstreams
+        .iter()
+        .chain(&["none"])
+        .map(|name| name.replace('\\', r"\\").replace('"', "\\\"").replace('\n', r"\n"))
+        .collect();
+    let is_known = |line: &str| {
+        // Quotes in the values of other labels are escaped, so this is always the label
+        let label = [r#"{upstream=""#, r#",upstream=""#]
+            .iter()
+            .find_map(|start| line.split_once(start).map(|(_, rest)| rest));
+        label.is_none_or(|rest| {
+            known
+                .iter()
+                .any(|name| rest.strip_prefix(name.as_str()).is_some_and(|r| r.starts_with('"')))
+        })
+    };
+
+    let mut result = String::with_capacity(metrics.len());
+    let mut is_gauge = false;
+    for line in metrics.split_inclusive('\n') {
+        if let Some(metric) = line.strip_prefix("# TYPE ") {
+            is_gauge = metric.trim_end().ends_with(" gauge");
+        }
+        if line.starts_with('#') || !is_gauge || is_known(line) {
+            result.push_str(line);
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 #[allow(clippy::float_cmp)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_gauges_of_other_upstreams_are_removed() {
+        let metrics = r#"# HELP health Health
+# TYPE health gauge
+health{upstream="a"} 1
+health{upstream="ab"} 1
+health{upstream="with \"quotes\" and \\"} 1
+health{method="x",upstream="gone"} 0
+health{method=",upstream=\"gone\""} 0
+health{upstream="none"} 0
+health 3
+
+# TYPE requests counter
+requests{upstream="gone"} 7
+"#;
+        let result = without_gauges_of_other_upstreams(metrics, &["a", r#"with "quotes" and \"#]);
+        let expected: String = metrics
+            .split_inclusive('\n')
+            .filter(|line| !line.contains(r#""ab""#) && !line.contains(r#"x",upstream="gone""#))
+            .collect();
+        assert_eq!(result, expected);
+    }
 
     // MetricsCollector Basic Tests
 

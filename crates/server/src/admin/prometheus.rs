@@ -73,7 +73,7 @@ struct PrometheusData {
 }
 
 /// Individual metric result.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct PrometheusResult {
     metric: HashMap<String, String>,
     values: Option<Vec<(f64, String)>>,
@@ -82,9 +82,17 @@ struct PrometheusResult {
 
 /// Cached query result.
 #[derive(Debug, Clone)]
-struct CachedResult {
-    data: Vec<TimeSeriesPoint>,
+struct CachedResult<T> {
+    data: T,
     timestamp: DateTime<Utc>,
+}
+
+/// LRU cache for query results with automatic eviction.
+type QueryCache<T> = Arc<Mutex<LruCache<String, CachedResult<T>>>>;
+
+fn new_cache<T>() -> QueryCache<T> {
+    let size = NonZeroUsize::new(PROMETHEUS_CACHE_SIZE).expect("cache size > 0");
+    Arc::new(Mutex::new(LruCache::new(size)))
 }
 
 /// Prometheus HTTP client for querying metrics.
@@ -100,8 +108,11 @@ pub struct PrometheusClient {
     /// HTTP client with configured timeouts.
     client: reqwest::Client,
 
-    /// LRU cache for query results with automatic eviction.
-    cache: Arc<Mutex<LruCache<String, CachedResult>>>,
+    /// Results of [`Self::query_range`].
+    range_cache: QueryCache<Vec<TimeSeriesPoint>>,
+
+    /// Results of [`Self::query_instant_vector`].
+    instant_cache: QueryCache<Vec<PrometheusResult>>,
 
     /// Cache TTL in seconds.
     cache_ttl: Duration,
@@ -131,9 +142,8 @@ impl PrometheusClient {
         Ok(Self {
             base_url: base_url.into(),
             client,
-            cache: Arc::new(Mutex::new(LruCache::new(
-                NonZeroUsize::new(PROMETHEUS_CACHE_SIZE).expect("cache size > 0"),
-            ))),
+            range_cache: new_cache(),
+            instant_cache: new_cache(),
             cache_ttl: Duration::from_secs(PROMETHEUS_CACHE_TTL_SECS),
         })
     }
@@ -163,44 +173,20 @@ impl PrometheusClient {
         let range_secs = (end - start).num_seconds();
         let rounded_end = end.timestamp() / self.cache_ttl.as_secs().max(1).cast_signed();
         let cache_key = format!("{query}:{range_secs}:{rounded_end}:{step}");
-        if let Some(cached) = self.get_cached(&cache_key) {
+        if let Some(cached) = self.get_cached(&self.range_cache, &cache_key) {
             return Ok(cached);
         }
 
-        // Build query URL
-        let url = format!("{}/api/v1/query_range", self.base_url);
         let params = [
             ("query", query),
             ("start", &start.timestamp().to_string()),
             ("end", &end.timestamp().to_string()),
             ("step", step),
         ];
-
-        // Execute query
-        let response = self.client.get(&url).query(&params).send().await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(PrometheusError::PrometheusError(format!("HTTP {status}: {text}")));
-        }
-
-        let prom_response: PrometheusResponse = response.json().await?;
-
-        // Check for Prometheus-level errors
-        if prom_response.status != "success" {
-            return Err(PrometheusError::PrometheusError(
-                prom_response.error.unwrap_or_else(|| "Unknown error".to_string()),
-            ));
-        }
-
-        // Parse results
-        let data = prom_response
-            .data
-            .ok_or_else(|| PrometheusError::InvalidResponse("Missing data field".to_string()))?;
+        let results = self.fetch("query_range", &params).await?;
 
         let mut points = Vec::new();
-        for result in data.result {
+        for result in results {
             if let Some(values) = result.values {
                 for (timestamp, value_str) in values {
                     let value = value_str
@@ -223,9 +209,52 @@ impl PrometheusClient {
         }
 
         // Cache the result
-        self.cache_result(&cache_key, points.clone());
+        Self::cache_result(&self.range_cache, cache_key, points.clone());
 
         Ok(points)
+    }
+
+    /// Sends a query to this endpoint of the Prometheus API.
+    async fn fetch(
+        &self,
+        endpoint: &str,
+        params: &[(&str, &str)],
+    ) -> Result<Vec<PrometheusResult>, PrometheusError> {
+        let url = format!("{}/api/v1/{endpoint}", self.base_url);
+        let response = self.client.get(&url).query(params).send().await?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            return Err(PrometheusError::PrometheusError(format!("HTTP {status}: {text}")));
+        }
+
+        let prom_response: PrometheusResponse = response.json().await?;
+
+        // Check for Prometheus-level errors
+        if prom_response.status != "success" {
+            return Err(PrometheusError::PrometheusError(
+                prom_response.error.unwrap_or_else(|| "Unknown error".to_string()),
+            ));
+        }
+
+        prom_response
+            .data
+            .map(|data| data.result)
+            .ok_or_else(|| PrometheusError::InvalidResponse("Missing data field".to_string()))
+    }
+
+    /// Queries Prometheus for the current values of a query, one for each time series.
+    async fn query_instant_vector(
+        &self,
+        query: &str,
+    ) -> Result<Vec<PrometheusResult>, PrometheusError> {
+        if let Some(cached) = self.get_cached(&self.instant_cache, query) {
+            return Ok(cached);
+        }
+        let results = self.fetch("query", &[("query", query)]).await?;
+        Self::cache_result(&self.instant_cache, query.to_string(), results.clone());
+        Ok(results)
     }
 
     /// Queries Prometheus for a single instant value.
@@ -238,38 +267,73 @@ impl PrometheusClient {
     ///
     /// Returns an error if the query fails or the response cannot be parsed.
     pub async fn query_instant(&self, query: &str) -> Result<f64, PrometheusError> {
-        let url = format!("{}/api/v1/query", self.base_url);
-        let params = [("query", query)];
-
-        let response = self.client.get(&url).query(&params).send().await?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let text = response.text().await.unwrap_or_default();
-            return Err(PrometheusError::PrometheusError(format!("HTTP {status}: {text}")));
+        let results = self.query_instant_vector(query).await?;
+        match results.first().and_then(|result| result.value.as_ref()) {
+            Some((_, value)) => {
+                value.parse().map_err(|e| PrometheusError::ParseError(format!("{e}")))
+            }
+            None => Ok(0.0),
         }
+    }
 
-        let prom_response: PrometheusResponse = response.json().await?;
+    /// Returns the count and the percentage for each value of a label, with the highest first.
+    ///
+    /// The result is empty if Prometheus answers with an error.
+    async fn query_distribution(
+        &self,
+        query: &str,
+        label: &str,
+        missing_label: &str,
+    ) -> Result<Vec<(String, u64, f64)>, PrometheusError> {
+        let results = match self.query_instant_vector(query).await {
+            Err(PrometheusError::PrometheusError(_) | PrometheusError::InvalidResponse(_)) => {
+                return Ok(Vec::new());
+            }
+            results => results?,
+        };
 
-        if prom_response.status != "success" {
-            return Err(PrometheusError::PrometheusError(
-                prom_response.error.unwrap_or_else(|| "Unknown error".to_string()),
-            ));
-        }
-
-        let data = prom_response
-            .data
-            .ok_or_else(|| PrometheusError::InvalidResponse("Missing data field".to_string()))?;
-
-        if let Some(result) = data.result.first() {
-            if let Some((_, value_str)) = &result.value {
-                return value_str
-                    .parse::<f64>()
-                    .map_err(|e| PrometheusError::ParseError(e.to_string()));
+        let mut counts: HashMap<String, u64> = HashMap::new();
+        for result in results {
+            let value = result.value.and_then(|(_, value)| value.parse::<f64>().ok());
+            if let Some(count) = value {
+                let name =
+                    result.metric.get(label).map_or_else(|| missing_label.into(), Clone::clone);
+                *counts.entry(name).or_insert(0) += count as u64;
             }
         }
 
-        Ok(0.0)
+        let total: u64 = counts.values().sum();
+        let mut distribution: Vec<_> = counts
+            .into_iter()
+            .map(|(name, count)| {
+                let percentage = if total > 0 {
+                    (count as f64 / total as f64) * 100.0
+                } else {
+                    0.0
+                };
+                (name, count, percentage)
+            })
+            .collect();
+        distribution.sort_by_key(|(_, count, _)| std::cmp::Reverse(*count));
+        Ok(distribution)
+    }
+
+    /// Returns how many requests each method had, for the time series with this selector.
+    async fn query_requests_by_method(
+        &self,
+        selector: &str,
+        time_range: Duration,
+    ) -> Result<Vec<RequestMethodData>, PrometheusError> {
+        // Note: metric name is "rpc_requests_total" (exported by MetricsCollector)
+        let query = format!(
+            "sum by (method) (increase(rpc_requests_total{selector}[{}s]))",
+            time_range.as_secs()
+        );
+        let distribution = self.query_distribution(&query, "method", "unknown").await?;
+        Ok(distribution
+            .into_iter()
+            .map(|(method, count, percentage)| RequestMethodData { method, count, percentage })
+            .collect())
     }
 
     /// Gets the request rate time series for the specified time range.
@@ -458,70 +522,21 @@ impl PrometheusClient {
         &self,
         time_range: Duration,
     ) -> Result<Vec<ErrorDistribution>, PrometheusError> {
-        let _end = Utc::now();
-        let _start = chrono::Duration::from_std(time_range).unwrap_or_default();
-
         // Query error counts by type
         // Note: metric name is "rpc_upstream_errors_by_type_total" (exported by MetricsCollector)
         let query = format!(
             r"sum by (error_type) (increase(rpc_upstream_errors_by_type_total[{}s]))",
             time_range.as_secs()
         );
-
-        let url = format!("{}/api/v1/query", self.base_url);
-        let params = [("query", query.as_str())];
-
-        let response = self.client.get(&url).query(&params).send().await?;
-
-        if !response.status().is_success() {
-            return Ok(Vec::new()); // Return empty on error
-        }
-
-        let prom_response: PrometheusResponse = response.json().await?;
-
-        if prom_response.status != "success" {
-            return Ok(Vec::new());
-        }
-
-        let Some(data) = prom_response.data else {
-            return Ok(Vec::new());
-        };
-
-        let mut total_errors = 0u64;
-        let mut error_counts: HashMap<String, u64> = HashMap::new();
-
-        for result in &data.result {
-            if let Some((_, value_str)) = &result.value {
-                if let Ok(count) = value_str.parse::<f64>() {
-                    let count = count as u64;
-                    let error_type = result
-                        .metric
-                        .get("error_type")
-                        .cloned()
-                        .unwrap_or_else(|| "Unknown".to_string());
-
-                    *error_counts.entry(error_type).or_insert(0) += count;
-                    total_errors += count;
-                }
-            }
-        }
-
-        let mut distribution: Vec<ErrorDistribution> = error_counts
+        let distribution = self.query_distribution(&query, "error_type", "Unknown").await?;
+        Ok(distribution
             .into_iter()
-            .map(|(error_type, count)| {
-                let percentage = if total_errors > 0 {
-                    (count as f64 / total_errors as f64) * 100.0
-                } else {
-                    0.0
-                };
-
-                ErrorDistribution { error_type, count, percentage }
+            .map(|(error_type, count, percentage)| ErrorDistribution {
+                error_type,
+                count,
+                percentage,
             })
-            .collect();
-
-        distribution.sort_by_key(|entry| std::cmp::Reverse(entry.count));
-
-        Ok(distribution)
+            .collect())
     }
 
     /// Gets request distribution by method over the specified time range.
@@ -537,68 +552,7 @@ impl PrometheusClient {
         &self,
         time_range: Duration,
     ) -> Result<Vec<RequestMethodData>, PrometheusError> {
-        let _end = Utc::now();
-        let _start = chrono::Duration::from_std(time_range).unwrap_or_default();
-
-        // Query request counts by method
-        // Note: metric name is "rpc_requests_total" (exported by MetricsCollector)
-        let query =
-            format!(r"sum by (method) (increase(rpc_requests_total[{}s]))", time_range.as_secs());
-
-        let url = format!("{}/api/v1/query", self.base_url);
-        let params = [("query", query.as_str())];
-
-        let response = self.client.get(&url).query(&params).send().await?;
-
-        if !response.status().is_success() {
-            return Ok(Vec::new());
-        }
-
-        let prom_response: PrometheusResponse = response.json().await?;
-
-        if prom_response.status != "success" {
-            return Ok(Vec::new());
-        }
-
-        let Some(data) = prom_response.data else {
-            return Ok(Vec::new());
-        };
-
-        let mut total_requests = 0u64;
-        let mut method_counts: HashMap<String, u64> = HashMap::new();
-
-        for result in &data.result {
-            if let Some((_, value_str)) = &result.value {
-                if let Ok(count) = value_str.parse::<f64>() {
-                    let count = count as u64;
-                    let method = result
-                        .metric
-                        .get("method")
-                        .cloned()
-                        .unwrap_or_else(|| "unknown".to_string());
-
-                    *method_counts.entry(method).or_insert(0) += count;
-                    total_requests += count;
-                }
-            }
-        }
-
-        let mut distribution: Vec<RequestMethodData> = method_counts
-            .into_iter()
-            .map(|(method, count)| {
-                let percentage = if total_requests > 0 {
-                    (count as f64 / total_requests as f64) * 100.0
-                } else {
-                    0.0
-                };
-
-                RequestMethodData { method, count, percentage }
-            })
-            .collect();
-
-        distribution.sort_by_key(|entry| std::cmp::Reverse(entry.count));
-
-        Ok(distribution)
+        self.query_requests_by_method("", time_range).await
     }
 
     /// Gets request distribution by method for a specific upstream over the specified time range.
@@ -616,72 +570,8 @@ impl PrometheusClient {
         upstream: &str,
         time_range: Duration,
     ) -> Result<Vec<RequestMethodData>, PrometheusError> {
-        let _end = Utc::now();
-        let _start = chrono::Duration::from_std(time_range).unwrap_or_default();
-
-        // Query request counts by method filtered by upstream label
-        // Note: metric name is "rpc_requests_total" (exported by MetricsCollector)
-        let escaped_upstream = escape_label_value(upstream);
-        let query = format!(
-            r#"sum by (method) (increase(rpc_requests_total{{upstream="{}"}}[{}s]))"#,
-            escaped_upstream,
-            time_range.as_secs()
-        );
-
-        let url = format!("{}/api/v1/query", self.base_url);
-        let params = [("query", query.as_str())];
-
-        let response = self.client.get(&url).query(&params).send().await?;
-
-        if !response.status().is_success() {
-            return Ok(Vec::new());
-        }
-
-        let prom_response: PrometheusResponse = response.json().await?;
-
-        if prom_response.status != "success" {
-            return Ok(Vec::new());
-        }
-
-        let Some(data) = prom_response.data else {
-            return Ok(Vec::new());
-        };
-
-        let mut total_requests = 0u64;
-        let mut method_counts: HashMap<String, u64> = HashMap::new();
-
-        for result in &data.result {
-            if let Some((_, value_str)) = &result.value {
-                if let Ok(count) = value_str.parse::<f64>() {
-                    let count = count as u64;
-                    let method = result
-                        .metric
-                        .get("method")
-                        .cloned()
-                        .unwrap_or_else(|| "unknown".to_string());
-
-                    *method_counts.entry(method).or_insert(0) += count;
-                    total_requests += count;
-                }
-            }
-        }
-
-        let mut distribution: Vec<RequestMethodData> = method_counts
-            .into_iter()
-            .map(|(method, count)| {
-                let percentage = if total_requests > 0 {
-                    (count as f64 / total_requests as f64) * 100.0
-                } else {
-                    0.0
-                };
-
-                RequestMethodData { method, count, percentage }
-            })
-            .collect();
-
-        distribution.sort_by_key(|entry| std::cmp::Reverse(entry.count));
-
-        Ok(distribution)
+        let selector = format!(r#"{{upstream="{}"}}"#, escape_label_value(upstream));
+        self.query_requests_by_method(&selector, time_range).await
     }
 
     /// Gets hedging statistics over the specified time range.
@@ -762,8 +652,8 @@ impl PrometheusClient {
     }
 
     /// Gets a cached result if it exists and is still fresh.
-    fn get_cached(&self, key: &str) -> Option<Vec<TimeSeriesPoint>> {
-        let mut cache = self.cache.lock();
+    fn get_cached<T: Clone>(&self, cache: &QueryCache<T>, key: &str) -> Option<T> {
+        let mut cache = cache.lock();
         cache.get(key).and_then(|cached| {
             if Utc::now() - cached.timestamp < chrono::Duration::from_std(self.cache_ttl).ok()? {
                 Some(cached.data.clone())
@@ -776,9 +666,8 @@ impl PrometheusClient {
     /// Caches a query result.
     ///
     /// The LRU cache automatically evicts the least recently used entry when capacity is exceeded.
-    fn cache_result(&self, key: &str, data: Vec<TimeSeriesPoint>) {
-        let mut cache = self.cache.lock();
-        cache.put(key.to_string(), CachedResult { data, timestamp: Utc::now() });
+    fn cache_result<T>(cache: &QueryCache<T>, key: String, data: T) {
+        cache.lock().put(key, CachedResult { data, timestamp: Utc::now() });
     }
 }
 
@@ -891,6 +780,63 @@ mod tests {
             "((sum(rate(rpc_cache_hits_total[5m])) or vector(0)) - {partial}) / "
         )));
         assert!(queries[5].starts_with(&format!("{partial} / ")));
+    }
+
+    #[tokio::test]
+    async fn test_instant_queries_are_cached() {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+        let app = axum::Router::new().route(
+            "/api/v1/query",
+            axum::routing::get(
+                move |axum::extract::Query(params): axum::extract::Query<
+                    HashMap<String, String>,
+                >| async move {
+                    let query = params["query"].clone();
+                    recorded.lock().push(query.clone());
+                    if query.contains("errors_by_type") {
+                        return axum::Json(serde_json::json!({"status": "error"}));
+                    }
+                    axum::Json(serde_json::json!({"status": "success", "data": {"result": [
+                        {"metric": {"method": "eth_chainId"}, "value": [1_700_000_000, "1.2"]},
+                        {"metric": {"method": "eth_getLogs"}, "value": [1_700_000_000, "3"]},
+                        {"metric": {}, "value": [1_700_000_000, "NaN"]}
+                    ]}}))
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let client = PrometheusClient::new(url).unwrap();
+        let hour = Duration::from_secs(3600);
+
+        for _ in 0..3 {
+            let methods = client.get_request_by_method(hour).await.unwrap();
+            let methods: Vec<_> =
+                methods.iter().map(|m| (m.method.as_str(), m.count, m.percentage)).collect();
+            assert_eq!(
+                methods,
+                [("eth_getLogs", 3, 75.0), ("eth_chainId", 1, 25.0), ("unknown", 0, 0.0)]
+            );
+            client.get_upstream_request_by_method("no\"de", hour).await.unwrap();
+            client.get_hedging_stats(hour).await.unwrap();
+        }
+        assert_eq!(
+            queries.lock()[..2],
+            [
+                "sum by (method) (increase(rpc_requests_total[3600s]))",
+                r#"sum by (method) (increase(rpc_requests_total{upstream="no\"de"}[3600s]))"#
+            ]
+        );
+        assert_eq!(queries.lock().len(), 6, "each query is sent once");
+
+        // Another time range is another query, and errors are not cached
+        client.get_request_by_method(hour * 2).await.unwrap();
+        for _ in 0..2 {
+            assert!(client.get_error_distribution(hour).await.unwrap().is_empty());
+        }
+        assert_eq!(queries.lock().len(), 9);
     }
 
     #[tokio::test]
