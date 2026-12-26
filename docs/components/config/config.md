@@ -124,7 +124,7 @@ Server binding configuration and request handling parameters.
 - `request_timeout_seconds`: 90 seconds
 
 **Functionality:**
-Controls server socket binding and request concurrency limits. The `bind_address` defaults to localhost for security, requiring explicit configuration for external access. The `max_concurrent_requests` parameter provides backpressure protection against overload. Further requests wait.
+Controls server socket binding and request concurrency limits. The `bind_address` defaults to localhost for security, requiring explicit configuration for external access. The `max_concurrent_requests` parameter provides backpressure protection against overload. Further requests wait. Each request of a batch counts, and one batch uses at most half of the limit, so that other clients are answered meanwhile.
 
 `request_timeout_seconds` covers the whole request, including the wait for other requests and attempts with several providers. It should be longer than `timeout_seconds` of the providers. Otherwise a request that times out at one provider cannot be sent to another one, and Prism logs a warning at the start.
 

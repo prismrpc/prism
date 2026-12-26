@@ -221,7 +221,6 @@ impl UpstreamEndpoint {
             return Err(UpstreamError::CircuitBreakerOpen);
         }
 
-        let start_time = std::time::Instant::now();
         let is_cheap = Self::is_cheap_method(&request.method);
         let timeout = self.get_timeout_for_method(&request.method);
 
@@ -229,9 +228,12 @@ impl UpstreamEndpoint {
             UpstreamError::InvalidRequest(format!("Failed to serialize request: {e}"))
         })?;
 
+        // The wait for other requests says nothing about how fast the upstream is
+        let permit = self.http_client.wait_for_permit(&self.config.url).await?;
+        let start_time = std::time::Instant::now();
         let response_bytes = match self
             .http_client
-            .send_request(&self.config.url, bytes::Bytes::from(body), timeout)
+            .send_with_permit(permit, &self.config.url, bytes::Bytes::from(body), timeout)
             .await
         {
             Ok(bytes) => bytes,
