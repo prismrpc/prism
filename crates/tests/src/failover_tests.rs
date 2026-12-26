@@ -435,6 +435,27 @@ async fn missing_data_is_looked_up_at_one_other_provider() {
 }
 
 #[tokio::test]
+async fn first_answer_is_awaited_if_there_is_no_connection_for_a_hedge() {
+    let (a, b) = (Provider::start(Answer::Slow(900)).await, Provider::start(ok()).await);
+    // The request to the first provider takes the only connection
+    let client = Arc::new(HttpClient::with_concurrency_limit(1).unwrap());
+    let upstreams = [(&a, "a"), (&b, "b")]
+        .map(|(provider, name)| {
+            Arc::new(UpstreamEndpoint::new(provider.config(name), Arc::clone(&client)))
+        })
+        .to_vec();
+    let executor = HedgeExecutor::new(HedgeConfig { enabled: true, ..HedgeConfig::default() });
+    for _ in 0..20 {
+        executor.record_latency("a", 60);
+    }
+
+    let result = executor.execute_hedged(Arc::new(call()), upstreams).await;
+
+    assert_eq!(served_by(&result), "a");
+    assert_eq!(b.requests(), 0);
+}
+
+#[tokio::test]
 async fn provider_that_hangs_is_avoided_if_the_client_gives_up() {
     for (patience, expected) in [(300, "a"), (3200, "b")] {
         let (a, b) = (Provider::start(Answer::Hang).await, Provider::start(ok()).await);

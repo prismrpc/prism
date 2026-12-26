@@ -17,6 +17,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 * Building Prism needs Rust 1.102 (nightly). `rust-toolchain.toml` sets the version, and rustup installs it by itself
+* Prism does not start if the file in `PRISM_CONFIG` does not exist. It used to start with example providers that do not work, and without the settings of the file, also those for authentication. `prism-cli config show` and `test-upstreams` report a missing file as well
+* All providers must have the same `chain_id`, in the configuration and in the admin API. Otherwise clients could get answers of different chains. Prism also asks each provider for its chain, and logs an error if it is not the configured one
+* Prism does not start with `timeout_seconds = 0` for a provider or with `chunk_size = 0` for the log cache, which broke requests
+* The two development configurations do not need an API key anymore, so that the commands in the README work
+* `GET /admin/logs` rejects timestamps that it cannot read with HTTP 400, instead of returning the logs of all times
+* `features` in `GET /admin/system/info` lists only what is enabled
 
 ### Fixed
 * `request_timeout_seconds` is 90 if the configuration does not set it, as documented. It was still 30 in version 0.1.0, which is as long as a provider may take for `eth_getLogs`. If a provider did not answer such a request, the client got a timeout instead of the answer of another provider
@@ -25,12 +31,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Data of a block that a reorg replaced is not cached anymore if a provider lags behind, or if the reorg happens while a request is running. `eth_getLogs` could answer with logs of the replaced block, also for a wrong address, and receipts, transactions and blocks could be outdated
 * `eth_getLogs` requests for the newest blocks are sent to a provider that has them. One that was a bit behind could answer with an empty list, so that a client missed events. If the provider with the requested block fails, others that got the block after their last health check are tried as well
 * If a provider does not answer a request because of its own limits or does not offer the method, up to two others are asked. For example, some accept `eth_getLogs` only with an address, or only for small ranges. The client used to get the error although another provider would have answered
+* A provider that does not answer is avoided after a client has given up on it, if it had at least 3 seconds. Clients with a short timeout got the same provider with every attempt
+* Prism recovers if a test network is reset, or if a provider with another chain is removed. If all providers are below the finalized block in three health checks, Prism empties the cache and starts over. The old chain tip used to stay until a restart
+* Requests for logs of old blocks cannot use up the memory anymore. At most about 100,000 logs of blocks older than `retain_blocks` are kept until the next cleanup
+* `cleanup_every_n_blocks` works without a WebSocket connection, and `cleanup_interval_seconds = 0` turns the cleanup by time off without an error
+* Alert rules for an upstream still work after it was renamed. They never fired again, and open alerts were closed
+* The library can connect to `wss://` providers without a default provider for `rustls`. The subscription ended with a panic. The server was not affected
+* With hedging, a request does not fail anymore because there is no free connection for the second provider while the first one is still working
+* Consensus does not penalize providers for `safe` and `finalized` blocks that are a moment old
+* New blocks of providers that send `"error": null` are cached in advance
+* Requests that end after `request_timeout_seconds` are counted in `/metrics`
+* A key that is revoked at the moment it is checked does not work for another minute
+* Changing the allowed methods of a key keeps the daily limits of the other methods
+* The usage of an API key covers 7 days if the request does not set `timeRange`, as documented
+* The admin API shows charts of providers with spaces and other special characters in their name
+* `prism-cli config validate` shows warnings, and `fetch-endpoints --concurrency 0` does not hang
 
 ### Security
 * Updated dependencies with known vulnerabilities, among them the libraries for TLS, HTTP/2 and JSON
 * The API key database uses SQLite with the fix for [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html). Existing databases work as before
 * TLS connections of the server to providers use `aws-lc-rs` instead of `ring`, which `rustls` no longer recommends. They support post-quantum key exchange now
 * Every pull request is checked for dependencies with known vulnerabilities, and the released code once a day
+
+### Documentation
+* Several examples for consensus had methods that Prism does not support, and the environment variables for hedging were wrong
+* `safety_depth` of the block cache and the transaction cache has no effect. It is not in the example configurations anymore
+* Not mentioned for version 0.1.0: Grafana needs the environment variable `PROMETHEUS_URL` if it uses the files in `deploy/grafana/provisioning`. In the library, the trait `ApiKeyRepository` has other functions to store usage and limits, and unused functions of the block cache, the transaction cache, `converter` and `ApiKey` were removed
 
 ## [Version 0.1.0](https://github.com/prismrpc/prism/releases/tag/v0.1.0)
 

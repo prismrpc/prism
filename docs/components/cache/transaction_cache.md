@@ -30,7 +30,7 @@ pub struct TransactionCacheConfig {
 |-------|------|---------|-------------|
 | `max_transactions` | `usize` | `50000` | Maximum number of transactions to cache |
 | `max_receipts` | `usize` | `50000` | Maximum number of receipts to cache |
-| `safety_depth` | `u64` | `12` | Number of blocks behind chain tip to consider safe from reorgs |
+| `safety_depth` | `u64` | `12` | Has no effect |
 
 ### Default Configuration
 
@@ -814,24 +814,7 @@ Removes all cached transactions and receipts of a block and its entries in both 
 
 ### Safety Depth
 
-The `safety_depth` configuration parameter (default: 12 blocks) determines which blocks are considered safe from reorganization:
-
-```rust
-// Only cache transactions that are beyond safety depth
-let safe_block = current_tip - config.safety_depth;
-
-if transaction.block_number.unwrap() <= safe_block {
-    // Safe to cache - unlikely to be reorganized
-    cache.insert_transaction(transaction).await;
-} else {
-    // Near chain tip - higher reorg risk
-    // May choose to cache anyway but be prepared to invalidate
-}
-```
-
-**Purpose**: Balances cache effectiveness with reorg handling overhead. Blocks older than `safety_depth` are very unlikely to be reorganized on Ethereum mainnet.
-
-**Reference**: Line 13 in `crates/prism-core/src/cache/transaction_cache.rs`
+`safety_depth` of this cache has no effect. Blocks are removed as soon as a reorg replaces them, see [`ReorgManager`](reorg_manager.md).
 
 ## Integration with Other Components
 

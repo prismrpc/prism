@@ -41,7 +41,7 @@ A block number alone says nothing, as providers are not equally fast. So a head 
 
 "All blocks that can be replaced" are the blocks after the finalized one. If no block is known to be finalized, they start `safety_depth` blocks below the head. They never go back more than `max_reorg_depth` blocks.
 
-Finalized blocks are never invalidated, and heads at or below the finalized block are ignored.
+Finalized blocks are never invalidated, and heads at or below the finalized block are ignored. There is one exception: if all providers are at or below the finalized block in three health checks in a row, they have another chain than before, for example because a test network was reset. Then `reset_chain` forgets the finalized block and empties the cache.
 
 If the health check finds that heights were skipped, it also asks the same provider for the last block that Prism knows. If its hash is still the same, only the blocks above it are invalidated.
 

@@ -558,7 +558,7 @@ List of RPC methods that require consensus validation.
 ```toml
 [consensus]
 methods = [
-    "eth_call"  # Only validate smart contract reads
+    "eth_getLogs"
 ]
 ```
 
@@ -571,10 +571,8 @@ methods = [
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getLogs",
-    "eth_call",
     "eth_getBalance",
     "eth_getCode",
-    "eth_getStorageAt",
     "trace_block",
     "trace_transaction"
 ]
@@ -606,7 +604,7 @@ Whether upstreams that disagree with a consensus are penalized.
 - **0**: No penalty
 - **Above 0**: The disagreement counts as one failed request for the score of the upstream. The size of the value makes no difference. How much errors matter is set by `scoring.weights.error_rate`.
 
-Upstreams are only penalized if at least `min_count` others agreed on a different answer, and never for requests for the latest block, because correct upstreams see new blocks at different times.
+Upstreams are only penalized if at least `min_count` others agreed on a different answer, and never for requests for the latest, safe or finalized block, because correct upstreams see new blocks at different times.
 
 `dispute_threshold` is independent of this setting. It excludes upstreams from consensus queries for a while if they disagree too often.
 
@@ -696,14 +694,12 @@ disagreement_penalty = 25.0
 timeout_seconds = 15
 
 methods = [
-    "eth_call",
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getLogs",
     "eth_getBalance",
-    "eth_getStorageAt"
 ]
 ```
 
@@ -747,7 +743,7 @@ disagreement_penalty = 5.0
 timeout_seconds = 5
 
 methods = [
-    "eth_call"  # Only critical contract reads
+    "eth_getLogs"
 ]
 ```
 

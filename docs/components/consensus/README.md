@@ -146,7 +146,6 @@ failure_behavior = "ReturnError"
 low_participants_behavior = "ReturnError"
 
 methods = [
-    "eth_call",
     "eth_getBlockByNumber",
     "eth_getLogs"
 ]
@@ -238,7 +237,6 @@ timeout_seconds = 10
 
 # Only validate critical state-changing queries
 methods = [
-    "eth_call",           # Smart contract reads (price quotes, balances)
     "eth_getLogs"         # Event logs (critical for DeFi)
 ]
 

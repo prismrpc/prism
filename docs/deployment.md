@@ -136,6 +136,9 @@ sha256sum -c prism-linux-x86_64.tar.gz.sha256
 # Extract
 tar xzf prism-linux-x86_64.tar.gz
 
+# Create the configuration, then set the URLs of your providers in it
+mkdir -p config && cp config.example.toml config/config.toml
+
 # Run
 ./prism-server
 ```
@@ -219,7 +222,7 @@ sudo systemctl status prism
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `PRISM_CONFIG` | Path to configuration file | `config/config.toml` |
+| `PRISM_CONFIG` | Path to configuration file. Prism does not start if this file is missing | `config/config.toml` |
 | `RUST_LOG` | Log filter, replaces `logging.level` | not set |
 | `RUST_BACKTRACE` | Enable backtraces | `0` |
 

@@ -49,7 +49,7 @@ pub struct CacheManagerConfig {
 - **`reorg_manager`**: Configuration for reorganization detection
   - Default: 12 block safety depth
 
-- **`retain_blocks`**: Number of blocks to retain in cache from current tip
+- **`retain_blocks`**: Number of blocks to retain in cache from current tip. Logs of older blocks are cached until the next cleanup, but at most about 100,000 of them, then the cleanup runs early
   - Default: 1000 blocks
 
 - **`enable_auto_cleanup`**: Enable automatic background cleanup tasks

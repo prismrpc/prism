@@ -5,6 +5,7 @@ datasources:
     uid: prometheus
     type: prometheus
     access: proxy
+    # Set this environment variable for Grafana, for example to http://localhost:9090
     url: $PROMETHEUS_URL
     isDefault: true
     editable: true

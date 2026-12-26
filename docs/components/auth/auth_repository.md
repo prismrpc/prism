@@ -898,10 +898,10 @@ If you implement application-level caching where cached responses include user-s
 **CLI Integration:**
 
 The CLI tool uses this repository for administrative commands:
-- `prism-cli api-key create`: Creates new API keys
-- `prism-cli api-key list`: Lists all keys
-- `prism-cli api-key revoke`: Revokes keys
-- `prism-cli api-key update-limits`: Updates rate limits
+- `prism-cli auth create`: Creates new API keys
+- `prism-cli auth list`: Lists all keys
+- `prism-cli auth revoke`: Revokes keys
+- `prism-cli auth update-limits`: Updates rate limits
 
 ## Testing
 

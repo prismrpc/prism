@@ -93,9 +93,13 @@ jobs:
             ```
 
             **Binary:**
-            Download the appropriate binary for your platform below, extract, and run:
+            Download the appropriate binary for your platform below, and extract it:
             ```bash
             tar xzf prism-<platform>.tar.gz
+            mkdir -p config && cp config.example.toml config/config.toml
+            ```
+            Set the URLs of your providers in `config/config.toml`, then run:
+            ```bash
             ./prism-server
             ```
 
