@@ -56,6 +56,10 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getCode",
+    "eth_getTransactionCount",
+    "eth_call",
+    "eth_estimateGas",
+    "eth_sendRawTransaction",
 ];
 
 /// Pre-computed `HashSet` for O(1) method lookups

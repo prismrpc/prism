@@ -13,8 +13,10 @@
 //!
 //! # Running Tests
 //!
+//! The tests share an HTTP client, so each of them needs its own process, as with nextest:
+//!
 //! ```bash
-//! cargo test --package tests --features e2e e2e_tests
+//! cargo nextest run --package tests --features e2e -E 'test(e2e::)' --test-threads 1
 //! ```
 
 pub mod client;
@@ -35,6 +37,8 @@ pub mod load_balancing_tests;
 pub mod metrics_tests;
 #[cfg(all(test, feature = "e2e"))]
 pub mod reorg_tests;
+#[cfg(all(test, feature = "e2e"))]
+pub mod transaction_tests;
 
 pub use client::E2eClient;
 pub use config::E2eConfig;

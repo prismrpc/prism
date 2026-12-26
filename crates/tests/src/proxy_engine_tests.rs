@@ -139,7 +139,7 @@ async fn test_unsupported_method_rejected() {
     let mock = RpcMockBuilder::new().await;
     let engine = create_test_proxy_engine(&mock.url());
 
-    let request = JsonRpcRequest::new("eth_sendRawTransaction", Some(json!(["0xabc"])), json!(1));
+    let request = JsonRpcRequest::new("eth_sendTransaction", Some(json!(["0xabc"])), json!(1));
 
     let result = engine.process_request(request).await;
 
@@ -149,7 +149,7 @@ async fn test_unsupported_method_rejected() {
             // Expected - validation checks method allowlist and returns Validation error
         }
         ProxyError::MethodNotSupported(method) => {
-            assert_eq!(method, "eth_sendRawTransaction");
+            assert_eq!(method, "eth_sendTransaction");
         }
         e => panic!("Expected Validation or MethodNotSupported, got: {e:?}"),
     }
@@ -591,7 +591,7 @@ fn test_is_method_supported_for_allowed_methods() {
 
 #[test]
 fn test_is_method_supported_for_disallowed_methods() {
-    assert!(!ProxyEngine::is_method_supported("eth_sendRawTransaction"));
+    assert!(!ProxyEngine::is_method_supported("eth_sendTransaction"));
     assert!(!ProxyEngine::is_method_supported("eth_sendTransaction"));
     assert!(!ProxyEngine::is_method_supported("debug_traceTransaction"));
     assert!(!ProxyEngine::is_method_supported(""));

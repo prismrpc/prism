@@ -914,6 +914,19 @@ mod tests {
     }
 
     #[test]
+    fn test_consensus_methods() {
+        let mut config = AppConfig::default();
+        config.consensus.enabled = true;
+        config.consensus.methods = vec!["eth_call".to_string()];
+        assert_eq!(config.consensus.validate(), Ok(()));
+
+        for method in ["eth_sendRawTransaction", "eth_unknown"] {
+            config.consensus.methods = vec![method.to_string()];
+            assert!(config.consensus.validate().unwrap_err().contains(method));
+        }
+    }
+
+    #[test]
     fn test_config_defaults() {
         let config = AppConfig::default();
         assert_eq!(config.environment, "development");

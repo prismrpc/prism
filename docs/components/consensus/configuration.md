@@ -549,10 +549,10 @@ List of RPC methods that require consensus validation.
 - Methods where incorrect data has significant downstream impact
 
 **Methods to EXCLUDE** (never require consensus):
-- **Write methods**: `eth_sendRawTransaction`, `eth_sendTransaction` (NEVER send multiple times!)
+- **Sending**: `eth_sendRawTransaction` (Prism does not start with it in this list, because a transaction is sent to one provider)
 - **Chain metadata**: `eth_chainId`, `net_version` (static values)
 - **Current state**: `eth_blockNumber` (changes constantly, no benefit from consensus)
-- **Gas estimation**: `eth_estimateGas` (varies by node configuration)
+- **Gas estimation**: `eth_estimateGas` (differs between clients, so there is no penalty for it)
 
 **Example - Minimal**:
 ```toml
