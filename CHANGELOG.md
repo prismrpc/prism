@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Released]
+
+## [Version 0.2.0](https://github.com/prismrpc/prism/releases/tag/v0.2.0)
+
 ### Added
 * `eth_call`, `eth_estimateGas` and `eth_getTransactionCount`. They are sent to a provider that has the requested block, and are not cached. Reverts reach the client with their data
 * `eth_sendRawTransaction`. A transaction is sent to one provider, and to the next one if that fails. If a provider already has the transaction, the client gets its hash and not an error, so it can safely send it again. API keys without a list of allowed methods can send transactions as well
@@ -17,8 +21,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 * `eth_getBalance` and `eth_getCode` are sent to a provider that has the requested block also if the block is given as an object with `blockNumber` (EIP-1898)
-
-## [Released]
 
 ## [Version 0.1.2](https://github.com/prismrpc/prism/releases/tag/v0.1.2)
 

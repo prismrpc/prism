@@ -82,7 +82,7 @@ ENTRYPOINT ["/usr/local/bin/prism-server"]
 # Build metadata
 LABEL org.opencontainers.image.title="Prism RPC Aggregator" \
       org.opencontainers.image.description="High-performance Ethereum RPC aggregator with intelligent caching and load balancing" \
-      org.opencontainers.image.version="0.1.2" \
+      org.opencontainers.image.version="0.2.0" \
       org.opencontainers.image.vendor="Prism" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.source="https://github.com/prismrpc/prism"

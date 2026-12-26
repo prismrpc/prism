@@ -542,19 +542,11 @@ max_parallel = 10  # Sends up to 10 parallel requests!
 
 ---
 
-### Mistake 6: Hedging on Write Methods
+### Mistake 6: Hedging of Transactions
 
-```toml
-#  DANGEROUS if applied to write methods
-enabled = true
-```
+Prism never hedges `eth_sendRawTransaction`, also with `enabled = true`, so nothing has to be configured. The second provider could answer with an error such as "already known", although the first one accepted the transaction.
 
-**Important**: Hedging should only be used for **read methods**. Applying hedging to write methods like `eth_sendRawTransaction` can cause:
-- Double spending attempts
-- Wasted gas fees
-- Nonce conflicts
-
-**Fix**: Ensure hedging is only applied to read methods via application logic (not configurable directly in HedgeConfig, must be handled by caller)
+If you use `HedgeExecutor` in your own code, do not call it for `eth_sendRawTransaction`.
 
 ---
 
