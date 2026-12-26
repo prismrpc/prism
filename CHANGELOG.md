@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Released]
+
+## [Version 0.1.0](https://github.com/prismrpc/prism/releases/tag/v0.1.0)
+
+First release that is not a pre-release. Read the behavior changes before you update from an alpha version, because several settings that had no effect now apply.
+
 ### Behavior changes
 * `admin_token` is enforced. The admin API used to accept every request, also with a wrong token or none
 * The limits of API keys are enforced: allowed methods, rate limit and daily limit. They were stored but never checked. Requests over a limit get HTTP 429 with the JSON-RPC error `-32005`, other methods get HTTP 403 with `-32001`
@@ -73,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The admin API can set the limits of a new API key and returns the limits of existing ones
 
 ### Fixed
+* The example configurations no longer have a WebSocket address for mevblocker, which does not offer one. Prism logged a warning about it every few minutes
 * Clients got `null` for existing transactions, receipts and blocks if the provider that was asked did not have them, for example because it only has recent data
 * Changes of several upstreams via the admin API at the same time no longer damage the file in which they are stored
 * The Grafana panel for circuit breaker transitions shows data
@@ -173,8 +180,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `/admin/system/info` showed a wrong maximum batch size and WebSocket support that does not exist, and `/admin/system/settings` a `keepAliveTimeout` that does not exist
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
 * When an address or a topic had more than `max_bitmap_entries` logs in 1,000 blocks, each further log wrote an error to the log, thousands within minutes for busy tokens. There is now one warning
-
-## [Released]
 
 ## [Version 0.1.0-alpha.4](https://github.com/prismrpc/prism/releases/tag/v0.1.0-alpha.4)
 
