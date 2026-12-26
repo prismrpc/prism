@@ -23,7 +23,8 @@ pub struct LogCacheConfig {
     pub chunk_size: u64,
     /// Maximum number of exact filter results to cache (default: 10,000)
     pub max_exact_results: usize,
-    /// Maximum entries per bitmap index before new entries are dropped (default: 100,000)
+    /// Maximum entries per bitmap index (default: 100,000). If there are more logs for an address
+    /// or topic in a chunk, queries compare the log records instead, which is slower
     pub max_bitmap_entries: usize,
     /// Blocks from chain tip considered unsafe due to reorg risk (default: 12)
     pub safety_depth: u64,

@@ -12,6 +12,14 @@ use std::{
 };
 use tracing::{debug, trace};
 
+/// How to find the logs of one chunk that match a filter.
+#[derive(Default)]
+struct ChunkFilter {
+    bitmaps: Vec<Arc<RoaringBitmap>>,
+    unindexed_address: Option<[u8; 20]>,
+    unindexed_topics: [Option<[u8; 32]>; 4],
+}
+
 impl LogCache {
     /// Query logs matching the filter.
     ///
@@ -58,17 +66,14 @@ impl LogCache {
         let coverage_keys = CoverageKey::covering(filter);
 
         for chunk_id in start_chunk..=end_chunk {
-            // An overflowed index does not know all logs, so leave the chunk uncovered.
-            if !self.is_index_overflowed(chunk_id, filter) {
-                self.add_chunk_coverage(
-                    chunk_id,
-                    filter.from_block,
-                    effective_to_block,
-                    &coverage_keys,
-                    &mut covered_blocks,
-                );
-            }
-
+            // Has to come first: blocks are marked as covered after their logs were indexed.
+            self.add_chunk_coverage(
+                chunk_id,
+                filter.from_block,
+                effective_to_block,
+                &coverage_keys,
+                &mut covered_blocks,
+            );
             self.collect_cached_logs(chunk_id, filter, &mut log_ids);
         }
 
@@ -103,12 +108,14 @@ impl LogCache {
         let Some(chunk_bitmap) = self.chunk_index.get(&chunk_id) else {
             return;
         };
-        let Some(mut bitmaps) = self.prepare_filter_bitmaps(chunk_id, filter) else {
+        let Some(mut chunk_filter) = self.prepare_chunk_filter(chunk_id, filter) else {
             return;
         };
 
-        let filtered = Self::intersect_filters_in_order(&chunk_bitmap, &mut bitmaps);
-        self.collect_matching_logs_for_chunk(chunk_id, &filtered, filter, out);
+        let filtered = Self::intersect_filters_in_order(&chunk_bitmap, &mut chunk_filter.bitmaps);
+        // The records are read without the lock on the chunk
+        drop(chunk_bitmap);
+        self.collect_matching_logs_for_chunk(chunk_id, &filtered, filter, &chunk_filter, out);
     }
 
     /// Finds blocks whose cached logs contradict the logs that were just fetched for a filter.
@@ -168,50 +175,34 @@ impl LogCache {
         }
     }
 
-    /// Checks if an index that the filter needs has overflowed in this chunk.
-    fn is_index_overflowed(&self, chunk_id: u64, filter: &LogFilter) -> bool {
-        let address_overflowed = filter
-            .address
-            .is_some_and(|addr| self.overflow_addresses.contains(&(chunk_id, addr)));
+    /// Looks up the indexes that a filter needs in this chunk.
+    ///
+    /// Returns `None` if no cached log can match. An overflowed index does not know all logs, so
+    /// its value is compared with the log records instead.
+    fn prepare_chunk_filter(&self, chunk_id: u64, filter: &LogFilter) -> Option<ChunkFilter> {
+        let mut chunk_filter = ChunkFilter::default();
 
-        address_overflowed ||
-            (0u8..).zip(&filter.topics).any(|(position, topic)| {
-                topic.is_some_and(|t| self.overflow_topics.contains(&(chunk_id, position, t)))
-            })
-    }
-
-    fn prepare_filter_bitmaps(
-        &self,
-        chunk_id: u64,
-        filter: &LogFilter,
-    ) -> Option<Vec<(usize, Arc<RoaringBitmap>)>> {
-        let mut filters: Vec<(usize, Arc<RoaringBitmap>)> = Vec::new();
-
-        if let Some(addr) = filter.address {
-            if let Some(addr_bitmap) = self.address_index.get(&(chunk_id, addr)) {
-                filters.push((
-                    usize::try_from(addr_bitmap.len()).unwrap_or(usize::MAX),
-                    Arc::clone(&addr_bitmap),
-                ));
+        if let Some(address) = filter.address {
+            if self.overflow_addresses.contains(&(chunk_id, address)) {
+                chunk_filter.unindexed_address = Some(address);
             } else {
-                return None;
+                let bitmap = self.address_index.get(&(chunk_id, address))?;
+                chunk_filter.bitmaps.push(Arc::clone(&bitmap));
             }
         }
 
-        for (i, filter_topic) in filter.topics.iter().enumerate() {
-            if let Some(topic) = filter_topic {
-                if let Some(topic_bitmap) = self.topic_indexes[i].get(&(chunk_id, *topic)) {
-                    filters.push((
-                        usize::try_from(topic_bitmap.len()).unwrap_or(usize::MAX),
-                        Arc::clone(&topic_bitmap),
-                    ));
-                } else {
-                    return None;
-                }
+        for (position, topic) in (0u8..).zip(&filter.topics) {
+            let Some(topic) = *topic else { continue };
+            let i = usize::from(position);
+            if self.overflow_topics.contains(&(chunk_id, position, topic)) {
+                chunk_filter.unindexed_topics[i] = Some(topic);
+            } else {
+                let bitmap = self.topic_indexes[i].get(&(chunk_id, topic))?;
+                chunk_filter.bitmaps.push(Arc::clone(&bitmap));
             }
         }
 
-        Some(filters)
+        Some(chunk_filter)
     }
 
     /// Adds covered blocks from the explicit coverage bitmaps for a chunk.
@@ -250,15 +241,15 @@ impl LogCache {
 
     fn intersect_filters_in_order(
         base: &RoaringBitmap,
-        filters: &mut [(usize, Arc<RoaringBitmap>)],
+        filters: &mut [Arc<RoaringBitmap>],
     ) -> RoaringBitmap {
         if filters.is_empty() {
             return base.clone();
         }
-        filters.sort_by_key(|(len, _)| *len);
+        filters.sort_by_cached_key(|bitmap| bitmap.len());
 
         let mut result = base.clone();
-        for (_, bm) in filters.iter() {
+        for bm in filters.iter() {
             result &= bm.as_ref();
             if result.is_empty() {
                 break;
@@ -272,15 +263,48 @@ impl LogCache {
         chunk_id: u64,
         bitmap: &RoaringBitmap,
         filter: &LogFilter,
+        chunk_filter: &ChunkFilter,
         out: &mut Vec<LogId>,
     ) {
-        for packed_id in bitmap {
+        let (chunk_start, chunk_end) = self.get_chunk_range(chunk_id);
+        let first = LogId { block_number: filter.from_block.max(chunk_start), log_index: 0 };
+        let last =
+            LogId { block_number: filter.to_block.min(chunk_end), log_index: LogId::MAX_LOG_INDEX };
+        if first.block_number > last.block_number {
+            return;
+        }
+        let (Ok(first), Ok(last)) = (
+            first.pack_with_chunk_size(self.config.chunk_size),
+            last.pack_with_chunk_size(self.config.chunk_size),
+        ) else {
+            return;
+        };
+
+        for packed_id in bitmap.range(first..=last) {
             let log_id =
                 LogId::unpack_with_chunk_and_size(packed_id, chunk_id, self.config.chunk_size);
-            if log_id.block_number >= filter.from_block && log_id.block_number <= filter.to_block {
+            if self.matches_unindexed(&log_id, chunk_filter) {
                 out.push(log_id);
             }
         }
+    }
+
+    /// Compares a log with the values whose index has overflowed.
+    ///
+    /// A log without a record counts as a match, so that the caller notices that it is missing.
+    fn matches_unindexed(&self, log_id: &LogId, chunk_filter: &ChunkFilter) -> bool {
+        let ChunkFilter { unindexed_address, unindexed_topics, .. } = chunk_filter;
+        if unindexed_address.is_none() && unindexed_topics.iter().all(Option::is_none) {
+            return true;
+        }
+
+        self.log_store.get(log_id).is_none_or(|log| {
+            unindexed_address.is_none_or(|address| log.address == address) &&
+                unindexed_topics
+                    .iter()
+                    .zip(&log.topics)
+                    .all(|(wanted, topic)| wanted.is_none() || wanted == topic)
+        })
     }
 
     /// Computes missing ranges from coverage.

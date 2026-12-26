@@ -121,7 +121,7 @@ impl LogId {
     pub const DEFAULT_CHUNK_SIZE: u64 = 1000;
 
     const MAX_BLOCK_OFFSET: u32 = 1023;
-    const MAX_LOG_INDEX: u32 = 0x3F_FFFF;
+    pub(crate) const MAX_LOG_INDEX: u32 = 0x3F_FFFF;
 
     #[must_use]
     pub fn new(block_number: u64, log_index: u32) -> Self {

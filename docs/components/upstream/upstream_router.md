@@ -52,11 +52,11 @@ if !ctx.has_healthy_upstreams().await {
 
 **Location**: `route_with_failover()` in `router/smart.rs`
 
-With scoring and with response-time selection, a request that fails because of the upstream is sent to the next one. Clients only see an error if all attempts fail.
+With scoring and with response-time selection, a request that an upstream cannot answer is sent to the next one. Clients only see an error if all attempts fail.
 
 - At most 3 upstreams are tried for one request, each of them once
 - Each upstream has its own timeout for the method, see [Upstream Endpoint](./upstream_endpoint_health.md#single-request). After 45 seconds, no further upstream is tried
-- If all attempts fail, the client gets the last error
+- If all attempts fail, the client gets the last error. An error about data or ranges that an upstream does not serve is preferred, because the client can react to it, for example with a smaller range
 
 | Error | Next upstream | Counts towards the circuit breaker and the score |
 |-------|---------------|--------------------------------------------------|
@@ -67,8 +67,8 @@ With scoring and with response-time selection, a request that fails because of t
 | Timeout of other methods, such as `eth_call` or `eth_getLogs` | Yes | Score only. The upstream is avoided for 5 seconds, and a health check finds out if it still works |
 | HTTP 429, JSON-RPC `-32005` or messages about a rate limit | Yes | No. The upstream is avoided for 5 seconds, and its throttle rate rises |
 | Reverts, invalid parameters, unknown methods | No | No |
-| Data or ranges that the upstream does not serve, such as "header not found", "missing trie node" or "query returned more than 10000 results" | No | No |
-| Other JSON-RPC errors | No | No |
+| Data or ranges that the upstream does not serve, such as "header not found", "missing trie node" or "query returned more than 10000 results" | Yes | No |
+| Other JSON-RPC errors, for example that a provider wants an address in `eth_getLogs` | Yes | No |
 | Prism's own limit for concurrent requests | No | No |
 
 An upstream that is avoided still gets requests if there is no other one.

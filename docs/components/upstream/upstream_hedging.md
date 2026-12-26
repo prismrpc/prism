@@ -282,7 +282,8 @@ Executes a request with hedging across multiple upstreams.
 **Returns:**
 - `Ok(JsonRpcResponse)`: First successful response
 - `Err(UpstreamError::NoHealthyUpstreams)`: No upstreams provided
-- The last error if all requests failed, or an error caused by the request itself
+- The last error if all requests failed, preferably one of an upstream that does not serve the request
+- The error of an invalid request or a revert, without asking other upstreams
 
 **Behavior:**
 1. If hedging disabled or only one upstream: uses simple execution

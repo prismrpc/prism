@@ -277,8 +277,7 @@ async fn errors_caused_by_the_request_do_not_count_against_the_provider() {
         (500, -32000, "execution reverted"),
     ] {
         let a = Provider::start(Answer::RpcError(status, code, message)).await;
-        let b = Provider::start(ok()).await;
-        let manager = manager(&[&a, &b]);
+        let manager = manager(&[&a]);
 
         for _ in 0..3 {
             match manager.send_request_auto(&call()).await {
@@ -289,7 +288,13 @@ async fn errors_caused_by_the_request_do_not_count_against_the_provider() {
             }
         }
         assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Closed, "{message}");
-        assert_eq!((a.requests(), b.requests()), (3, 0), "{message}");
+        assert_eq!(a.requests(), 3, "{message}");
+
+        // Reverts and invalid parameters are the same everywhere, other limits are not
+        let b = Provider::start(ok()).await;
+        let result = self::manager(&[&a, &b]).send_request_auto(&call()).await;
+        let is_same_everywhere = message.contains("reverted") || code == -32602;
+        assert_eq!(b.requests(), usize::from(!is_same_everywhere), "{message}: {result:?}");
     }
 }
 
@@ -495,6 +500,27 @@ async fn hedging_returns_errors_caused_by_the_request() {
     let (_, result) = hedged(&[&a, &b], 2).await;
     assert!(matches!(result, Err(UpstreamError::RpcError(-32602, ..))), "{result:?}");
     assert_eq!(b.requests(), 0, "the error is the same everywhere");
+}
+
+#[tokio::test]
+async fn another_provider_is_asked_if_one_does_not_serve_the_request() {
+    let refusal = Answer::RpcError(200, -32701, "Please specify an address in your request");
+    let a = Provider::start(refusal).await;
+    let b = Provider::start(ok()).await;
+    let down = Provider::start(Answer::Status(503)).await;
+
+    assert_eq!(served_by(&manager(&[&a, &b]).send_request_auto(&call()).await), "b");
+    let (_, result) = hedged(&[&a, &b], 2).await;
+    assert_eq!(served_by(&result), "b");
+    assert_eq!(a.requests(), 2);
+
+    // The client can do something about the refusal, but not about the other error
+    for providers in [[&a, &down], [&down, &a]] {
+        let result = manager(&providers).send_request_auto(&call()).await;
+        assert!(matches!(result, Err(UpstreamError::RpcError(-32701, ..))), "{result:?}");
+        let (_, result) = hedged(&providers, 2).await;
+        assert!(matches!(result, Err(UpstreamError::RpcError(-32701, ..))), "{result:?}");
+    }
 }
 
 #[tokio::test]
