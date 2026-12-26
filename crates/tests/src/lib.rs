@@ -54,6 +54,9 @@
 //! Tests run against a local 4-node Geth `PoA` devnet (1 sealer + 3 RPC nodes) with
 //! the Prism proxy configured to aggregate requests across all nodes.
 
+// `assert!(list.is_empty())` reads better than the comparison with a typed empty array
+#![allow(clippy::assert_is_empty)]
+
 #[cfg(test)]
 mod cache_cleanup_tests;
 

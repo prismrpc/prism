@@ -133,8 +133,7 @@ impl LatencyTracker {
         #[allow(clippy::cast_possible_truncation)]
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_millis() as u64);
 
         let elapsed_secs = (now_ms.saturating_sub(last_ms)) / 1000;
         elapsed_secs > self.staleness_threshold_secs
@@ -151,7 +150,7 @@ impl LatencyTracker {
         // Increment count up to max_samples (only if this was an empty slot)
         if old_value == EMPTY {
             self.count
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
                     Some(c.saturating_add(1).min(self.max_samples))
                 })
                 .ok();
@@ -161,8 +160,7 @@ impl LatencyTracker {
         #[allow(clippy::cast_possible_truncation)]
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_millis() as u64);
         self.last_updated_ms.store(now_ms, Ordering::Relaxed);
     }
 
@@ -256,8 +254,7 @@ impl LatencyTracker {
         #[allow(clippy::cast_possible_truncation)]
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
+            .map_or(0, |d| d.as_millis() as u64);
 
         Some(std::time::Duration::from_millis(now_ms.saturating_sub(last_ms)))
     }

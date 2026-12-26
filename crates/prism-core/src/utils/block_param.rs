@@ -50,11 +50,10 @@ impl BlockTag {
     }
 }
 
-/// Implement `TryFrom` for idiomatic Rust conversion
-impl TryFrom<&str> for BlockRef {
-    type Error = ParseError;
+impl std::str::FromStr for BlockRef {
+    type Err = ParseError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         BlockParameter::parse(value)
     }
 }

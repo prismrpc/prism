@@ -12,8 +12,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `eth_getLogs` requests for an address or topic with more than `max_bitmap_entries` logs in 1000 blocks are answered from the cache. They were always sent to a provider. On mainnet this affected `Transfer` events after about 500 cached blocks
 * If a provider does not answer a request because of its own limits, up to two others are asked. For example, some accept `eth_getLogs` only with an address, or only for small ranges. The client used to get the error although another provider would have answered
 
+### Changed
+* Building Prism needs Rust 1.102 (nightly). `rust-toolchain.toml` sets the version, and rustup installs it by itself
+
 ### Security
 * Updated dependencies with known vulnerabilities, among them the libraries for TLS, HTTP/2 and JSON
+* The API key database uses SQLite with the fix for [RUSTSEC-2026-0459](https://rustsec.org/advisories/RUSTSEC-2026-0459.html). Existing databases work as before
 * TLS connections of the server to providers use `aws-lc-rs` instead of `ring`, which `rustls` no longer recommends. They support post-quantum key exchange now
 * Every pull request is checked for dependencies with known vulnerabilities, and the released code once a day
 

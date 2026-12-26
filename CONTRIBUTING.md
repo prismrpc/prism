@@ -27,11 +27,7 @@ This project adheres to the Rust Code of Conduct. By participating, you are expe
 
 Before you begin, ensure you have the following installed:
 
-- **Rust nightly toolchain** - Required for specific feature flags used in the project
-  ```bash
-  rustup toolchain install nightly
-  rustup default nightly
-  ```
+- **[rustup](https://rustup.rs)** - Prism needs a nightly version of Rust. `rust-toolchain.toml` sets the version, and rustup installs it with the first `cargo` command
 - **[cargo-make](https://github.com/sagiegurari/cargo-make)** - Task runner used throughout the project
   ```bash
   cargo install cargo-make

@@ -24,7 +24,7 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@nightly
         with:
-          toolchain: nightly-2025-12-03
+          toolchain: nightly-2026-12-15
           components: llvm-tools-preview
 
       - name: Install cargo-llvm-cov

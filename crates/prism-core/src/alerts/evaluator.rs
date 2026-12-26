@@ -30,7 +30,7 @@ use crate::{
 const MIN_REQUESTS: u64 = 10;
 
 /// How long the evaluator waits for [`MIN_REQUESTS`] before it starts to count again.
-const MAX_WINDOW: Duration = Duration::from_secs(5 * 60);
+const MAX_WINDOW: Duration = Duration::from_mins(5);
 
 /// Result of the evaluation of a rule.
 #[derive(Debug, PartialEq, Eq)]

@@ -792,9 +792,12 @@ mod tests {
 
         // Check allowed methods
         assert_eq!(authenticated.allowed_methods.len(), 3);
-        assert!(authenticated.allowed_methods.contains(&"eth_blockNumber".to_string()));
-        assert!(authenticated.allowed_methods.contains(&"eth_getLogs".to_string()));
-        assert!(authenticated.allowed_methods.contains(&"eth_getBlockByNumber".to_string()));
+        assert!(authenticated.allowed_methods.iter().any(|i: &String| i == "eth_blockNumber"));
+        assert!(authenticated.allowed_methods.iter().any(|i: &String| i == "eth_getLogs"));
+        assert!(authenticated
+            .allowed_methods
+            .iter()
+            .any(|i: &String| i == "eth_getBlockByNumber"));
 
         assert_eq!(authenticated.method_limits.len(), 2);
         assert_eq!(authenticated.method_limits.get("eth_getLogs"), Some(&500));

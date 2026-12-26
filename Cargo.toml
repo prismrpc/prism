@@ -1,13 +1,11 @@
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.93.0"
+rust-version = "1.102.0"
 authors = ["Redisun <anon@anon.anon>"]
-description = "Prism - A high-performance blockchain RPC proxy with caching and load balancing"
 license = "MIT OR Apache-2.0"
 homepage = "https://prismrpc.dev"
 repository = "https://github.com/prismrpc/prism"
-exclude = [".github/"]
 
 [workspace]
 resolver = "2"
@@ -44,7 +42,6 @@ roaring = "0.11.2"
 dashmap = "6.1.0"
 lru = "0.18.2"
 hex = "0.4"
-md5 = "0.8.0"
 futures = "0.3.31"
 tokio-tungstenite = { version = "0.27.0", features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots"] }
 rustls = { version = "0.23", features = ["ring"] }
@@ -53,7 +50,7 @@ bytes = "1.10.1"
 winnow = "0.7.12"
 rayon = "1.8"
 rand = "0.9.2"
-sqlx = { version = "0.8.6", features = ["runtime-tokio-rustls", "sqlite", "chrono"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "chrono"] }
 sha2 = "0.10.9"
 argon2 = "0.5"
 ring = "0.17.8"
@@ -69,7 +66,6 @@ insta = "1.0"
 criterion = "0.7.0"
 proptest = "1.0"
 serial_test = "3.2"
-cargo-nextest = "0.9.102"
 
 [profile.test]
 opt-level = 0

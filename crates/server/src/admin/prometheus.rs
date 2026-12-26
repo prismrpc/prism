@@ -523,7 +523,7 @@ impl PrometheusClient {
             })
             .collect();
 
-        distribution.sort_by(|a, b| b.count.cmp(&a.count));
+        distribution.sort_by_key(|entry| std::cmp::Reverse(entry.count));
 
         Ok(distribution)
     }
@@ -600,7 +600,7 @@ impl PrometheusClient {
             })
             .collect();
 
-        distribution.sort_by(|a, b| b.count.cmp(&a.count));
+        distribution.sort_by_key(|entry| std::cmp::Reverse(entry.count));
 
         Ok(distribution)
     }
@@ -683,7 +683,7 @@ impl PrometheusClient {
             })
             .collect();
 
-        distribution.sort_by(|a, b| b.count.cmp(&a.count));
+        distribution.sort_by_key(|entry| std::cmp::Reverse(entry.count));
 
         Ok(distribution)
     }
@@ -801,25 +801,25 @@ pub fn parse_time_range(time_range: &str) -> Duration {
     let time_range = time_range.trim();
 
     if time_range.is_empty() {
-        return Duration::from_secs(86400); // Default to 24h
+        return Duration::from_hours(24); // Default to 24h
     }
 
     let (num_str, unit) = if let Some(pos) = time_range.find(|c: char| !c.is_ascii_digit()) {
         time_range.split_at(pos)
     } else {
-        return Duration::from_secs(86400);
+        return Duration::from_hours(24);
     };
 
     // Only fails if the number is too large, or missing, which the unit check handles
     let num: u64 = num_str.parse().unwrap_or(u64::MAX);
 
     let unit_secs = match unit {
-        _ if num_str.is_empty() => return Duration::from_secs(86400),
+        _ if num_str.is_empty() => return Duration::from_hours(24),
         "m" | "min" => 60,
         "h" | "hr" | "hour" => 3600,
         "d" | "day" => 86400,
         "w" | "week" => 604_800,
-        _ => return Duration::from_secs(86400), // Default to 24h
+        _ => return Duration::from_hours(24), // Default to 24h
     };
 
     Duration::from_secs(
@@ -924,12 +924,12 @@ mod tests {
 
     #[test]
     fn test_calculate_step() {
-        assert_eq!(PrometheusClient::calculate_step(Duration::from_secs(1800)), "1m");
+        assert_eq!(PrometheusClient::calculate_step(Duration::from_mins(30)), "1m");
         assert_eq!(PrometheusClient::calculate_step(Duration::from_secs(7200)), "5m");
-        assert_eq!(PrometheusClient::calculate_step(Duration::from_secs(86400)), "5m");
-        assert_eq!(PrometheusClient::calculate_step(Duration::from_secs(259_200)), "1h");
-        assert_eq!(PrometheusClient::calculate_step(Duration::from_secs(604_800)), "1h");
-        assert_eq!(PrometheusClient::calculate_step(Duration::from_secs(1_209_600)), "6h");
+        assert_eq!(PrometheusClient::calculate_step(Duration::from_hours(24)), "5m");
+        assert_eq!(PrometheusClient::calculate_step(Duration::from_hours(72)), "1h");
+        assert_eq!(PrometheusClient::calculate_step(Duration::from_hours(168)), "1h");
+        assert_eq!(PrometheusClient::calculate_step(Duration::from_hours(336)), "6h");
     }
 
     #[test]

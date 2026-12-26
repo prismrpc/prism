@@ -18,7 +18,7 @@
 //! # Authentication Flow
 //!
 //! ```text
-//! 
+//!
 //!   HTTP Request                    Repository Layer           Authorization
 //!   ============                    ================           =============
 //!

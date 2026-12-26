@@ -37,7 +37,7 @@ The goal is to move all the messy RPC logic into one place and keep your applica
 
 ### Requirements
 
-* Rust nightly toolchain
+* [rustup](https://rustup.rs), which installs the nightly version of Rust that `rust-toolchain.toml` sets
 * `cargo make`
 * Optional:
   * `cargo nextest` for tests
