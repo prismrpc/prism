@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Released]
 
+## [Version 0.1.2](https://github.com/prismrpc/prism/releases/tag/v0.1.2)
+
+### Added
+* A [roadmap](ROADMAP.md) with the plans for the next version
+
+### Changed
+* The name of a revoked API key can be used again. The revoked key is then renamed, for example to `production-api (revoked #12)`, and keeps its usage statistics
+
+### Fixed
+* `eth_getLogs` returns an error instead of an empty list if the requested block exists, but no working provider has it. This happened if the only provider with a new block failed, and clients missed events. Prism now gives the others half a second to get the block, and then answers with code -32000, so that the client can try again
+* Consensus does not penalize providers anymore if they get a new block, transaction or receipt a bit earlier or later than the others. The same applies to balances, code and logs up to the latest block. Repeated differences could exclude a working provider for a while
+* Requests without an id are not answered anymore, as JSON-RPC demands. A single one gets HTTP 204 without a body, and a batch contains no answer for them. They used to get an error
+* `/metrics` does not show the state of a provider anymore after it was removed. It looked healthy until a restart. Its counters stay, because queries for rates and totals need them
+* All Prometheus queries of the admin API are cached for a minute. Those for errors, methods and hedging were sent with every refresh of the dashboard
+
 ## [Version 0.1.1](https://github.com/prismrpc/prism/releases/tag/v0.1.1)
 
 ### Added

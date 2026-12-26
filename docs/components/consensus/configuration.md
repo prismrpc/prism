@@ -604,7 +604,10 @@ Whether upstreams that disagree with a consensus are penalized.
 - **0**: No penalty
 - **Above 0**: The disagreement counts as one failed request for the score of the upstream. The size of the value makes no difference. How much errors matter is set by `scoring.weights.error_rate`.
 
-Upstreams are only penalized if at least `min_count` others agreed on a different answer, and never for requests for the latest, safe or finalized block, because correct upstreams see new blocks at different times.
+Upstreams are only penalized if at least `min_count` others agreed on a different answer, and never if the difference can come from timing, because correct upstreams see new blocks at different times:
+
+- The request depends on the latest, pending, safe or finalized block, or on a block above the known chain tip.
+- One side does not have a block, transaction or receipt, or only has it as pending, and it is at most 64 blocks old.
 
 `dispute_threshold` is independent of this setting. It excludes upstreams from consensus queries for a while if they disagree too often.
 

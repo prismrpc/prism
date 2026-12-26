@@ -20,7 +20,7 @@ The fastest way to get Prism running:
 
 ```bash
 # Pull the Docker image
-docker pull ghcr.io/prismrpc/prism:0.1.1
+docker pull ghcr.io/prismrpc/prism:0.1.2
 
 # Create a config file, then replace the example provider URLs in it with yours
 curl -o config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config/docker.toml
@@ -31,7 +31,7 @@ docker run -d \
   -p 3030:3030 \
   -v $(pwd)/config.toml:/app/config/config.toml:ro \
   -v prism-db:/app/db \
-  ghcr.io/prismrpc/prism:0.1.1
+  ghcr.io/prismrpc/prism:0.1.2
 
 # Create an API key. It is shown only once
 docker exec prism prism-cli auth create --name my-app
@@ -58,7 +58,7 @@ curl -X POST http://localhost:3030/ \
 
 ```bash
 # Pull the image
-docker pull ghcr.io/prismrpc/prism:0.1.1
+docker pull ghcr.io/prismrpc/prism:0.1.2
 
 # Create directories
 mkdir -p config db
@@ -74,7 +74,7 @@ docker run -d \
   -p 3030:3030 \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
   -v $(pwd)/db:/app/db \
-  ghcr.io/prismrpc/prism:0.1.1
+  ghcr.io/prismrpc/prism:0.1.2
 ```
 
 ### Using Docker Compose
@@ -127,10 +127,10 @@ Download from [GitHub Releases](https://github.com/prismrpc/prism/releases):
 
 ```bash
 # Linux x86_64
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.1/prism-linux-x86_64.tar.gz
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.2/prism-linux-x86_64.tar.gz
 
 # Verify checksum
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.1/prism-linux-x86_64.tar.gz.sha256
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.2/prism-linux-x86_64.tar.gz.sha256
 sha256sum -c prism-linux-x86_64.tar.gz.sha256
 
 # Extract
@@ -270,7 +270,7 @@ cargo run --bin cli -- config validate
 # Or with Docker
 docker run --rm --entrypoint prism-cli \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
-  ghcr.io/prismrpc/prism:0.1.1 \
+  ghcr.io/prismrpc/prism:0.1.2 \
   config validate
 ```
 

@@ -10,7 +10,7 @@
 [![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Ethereum](https://img.shields.io/badge/Ethereum-3C3C3D?style=for-the-badge&logo=Ethereum&logoColor=white)](https://ethereum.org/)
 
-[**Homepage**](https://prismrpc.dev) · [**Docs**](https://docs.prismrpc.dev) · [**Architecture**](docs/architecture.md)
+[**Homepage**](https://prismrpc.dev) · [**Docs**](https://docs.prismrpc.dev) · [**Architecture**](docs/architecture.md) · [**Roadmap**](ROADMAP.md)
 </div>
 
 ## What is Prism
@@ -227,11 +227,7 @@ cargo run --bin cli -- auth revoke --name "production-api"
 
 A running server notices changes made with the CLI after up to a minute.
 
-###  Revoke a key
-
-```bash
-cargo run --bin cli -- auth revoke --name "production-api"
-```
+The name can be used again for a new key. The revoked one is then renamed to `production-api (revoked #12)`, where 12 is its id, and keeps its usage statistics.
 
 >  By default the CLI uses `sqlite://db/auth.db`. You can change this with the `--database` flag or with the `DATABASE_URL` environment variable.
 

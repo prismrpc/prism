@@ -942,6 +942,8 @@ async fn test_consensus_penalty_application() {
         create_upstream_endpoint("byzantine", &byzantine_server.url()),
     ];
 
+    // The requested block is not a new one, for which upstreams may disagree
+    scoring_engine.record_block_number("correct-1", 0x1000).await;
     let request = Arc::new(create_test_request("eth_getBlockByNumber"));
     let result = engine.execute_consensus(request, upstreams, &scoring_engine).await;
 

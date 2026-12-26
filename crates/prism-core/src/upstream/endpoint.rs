@@ -51,7 +51,7 @@ const PAUSE_MS: u64 = 5_000;
 const CANCELLED_AS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long an answer to [`UpstreamEndpoint::has_block`] is valid.
-const HEIGHT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+pub(super) const HEIGHT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// How long [`UpstreamEndpoint::has_block`] waits for the upstream.
 const HEIGHT_CHECK_TIMEOUT: Duration = Duration::from_secs(2);

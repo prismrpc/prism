@@ -7,7 +7,7 @@
 use super::{
     config::{ConsensusConfig, DisputeBehavior, FailureBehavior, LowParticipantsBehavior},
     quorum,
-    types::{ConsensusResult, SelectionMethod},
+    types::{ConsensusResult, ResponseGroup, SelectionMethod},
     validation,
 };
 use crate::{
@@ -15,9 +15,10 @@ use crate::{
     upstream::{
         endpoint::UpstreamEndpoint,
         errors::UpstreamError,
-        router::{asks_for_head, extract_block_number},
+        router::{asks_for_head, extract_block_number, extract_requested_block},
         scoring::ScoringEngine,
     },
+    utils::BlockParameter,
 };
 use std::{
     sync::Arc,
@@ -42,15 +43,69 @@ pub struct ConsensusEngine {
     query_semaphore: Arc<Semaphore>,
 }
 
-/// Returns `true` for the blocks `safe` and `finalized`, which move on like the latest one.
-fn asks_for_finality(request: &JsonRpcRequest) -> bool {
-    request.method == "eth_getBlockByNumber" &&
-        request
-            .params
-            .as_ref()
-            .and_then(|params| params.get(0))
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|block| matches!(block, "safe" | "finalized"))
+/// Blocks up to this far below the chain tip are so new that a correct upstream may not have them
+/// yet.
+const RECENT_BLOCKS: u64 = 64;
+
+/// Returns `true` if the answer depends on a block that moves on, like the latest or the finalized
+/// one. Without a block, upstreams use the latest one.
+fn asks_for_moving_block(request: &JsonRpcRequest) -> bool {
+    let param = |index: usize| request.params.as_ref().and_then(|params| params.get(index));
+    let block = match request.method.as_str() {
+        "eth_blockNumber" => return true,
+        "eth_getBlockByNumber" => param(0),
+        "eth_getBalance" | "eth_getCode" => param(1),
+        "eth_getLogs" => match param(0) {
+            Some(filter) if filter.get("blockHash").is_some_and(|hash| !hash.is_null()) => {
+                return false;
+            }
+            filter => filter.and_then(|filter| filter.get("toBlock")),
+        },
+        _ => return false,
+    };
+    match block {
+        None | Some(serde_json::Value::Null) => true,
+        Some(block) => block
+            .as_str()
+            .is_some_and(|tag| matches!(tag, "latest" | "pending" | "safe" | "finalized")),
+    }
+}
+
+/// Returns the block that the block, transaction or receipt in this answer belongs to.
+fn block_of_data(response: &JsonRpcResponse) -> Option<u64> {
+    let result = response.result.as_ref()?;
+    let number = result.get("number").or_else(|| result.get("blockNumber"))?;
+    BlockParameter::from_json_value(number)
+}
+
+/// Returns `true` if the upstream does not know the data, or only as a pending transaction.
+fn is_not_in_a_block(response: &JsonRpcResponse) -> bool {
+    match &response.result {
+        None | Some(serde_json::Value::Null) => response.error.is_none(),
+        Some(result) => result.get("blockNumber").is_some_and(serde_json::Value::is_null),
+    }
+}
+
+/// Returns `true` if two correct upstreams can give these answers because one of them got a new
+/// block or transaction earlier than the other.
+fn may_be_timing(
+    request: &JsonRpcRequest,
+    first: &JsonRpcResponse,
+    second: &JsonRpcResponse,
+    tip: u64,
+) -> bool {
+    let requested = extract_requested_block(request);
+    if requested.is_some_and(|block| block > tip) {
+        return true;
+    }
+    if !is_not_in_a_block(first) && !is_not_in_a_block(second) {
+        return false;
+    }
+    // If no block is known, for example for a pending transaction, the data is new
+    requested
+        .or_else(|| block_of_data(first))
+        .or_else(|| block_of_data(second))
+        .is_none_or(|block| block.saturating_add(RECENT_BLOCKS) >= tip)
 }
 
 impl ConsensusEngine {
@@ -367,9 +422,11 @@ impl ConsensusEngine {
     /// 2. **Misbehavior tracking** (`record_disputes`): After `dispute_threshold` disputes, the
     ///    upstream is temporarily excluded from consensus queries.
     ///
-    /// Without a quorum nothing shows which upstream is wrong, so nobody is penalized. The same
-    /// applies to requests for the latest, safe or finalized block: correct upstreams see new
-    /// blocks at different times.
+    /// Without a quorum nothing shows which upstream is wrong, so nobody is penalized.
+    ///
+    /// Correct upstreams see new blocks and transactions at different times. So there is no penalty
+    /// for requests that depend on the latest, safe or finalized block, and none if one side does
+    /// not have a block, transaction or receipt that is new.
     async fn penalize(
         &self,
         result: &ConsensusResult,
@@ -379,19 +436,32 @@ impl ConsensusEngine {
     ) {
         if result.disagreeing_upstreams.is_empty() ||
             !matches!(result.metadata.selection_method, SelectionMethod::Consensus) ||
-            asks_for_head(request) ||
-            asks_for_finality(request)
+            asks_for_moving_block(request)
         {
             return;
         }
 
+        // The group of the selected response comes first
+        let Some((selected, others)) = result.metadata.response_groups.split_first() else {
+            return;
+        };
+        let tip = scoring_engine.chain_tip();
+        let is_wrong = |group: &&ResponseGroup| {
+            !may_be_timing(request, &selected.response, &group.response, tip)
+        };
+        let wrong: Vec<Arc<str>> = others
+            .iter()
+            .filter(is_wrong)
+            .flat_map(|group| group.upstreams.iter().map(Arc::clone))
+            .collect();
+
         if config.disagreement_penalty > 0.0 {
-            for upstream_name in &result.disagreeing_upstreams {
+            for upstream_name in &wrong {
                 scoring_engine.record_error(upstream_name);
                 debug!(upstream = %upstream_name, "penalizing disagreeing upstream (scoring)");
             }
         }
-        self.record_disputes(&result.disagreeing_upstreams, &request.method).await;
+        self.record_disputes(&wrong, &request.method).await;
     }
 
     /// Selects the upstream with the highest block number.

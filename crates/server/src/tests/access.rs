@@ -276,6 +276,15 @@ async fn admin_api_manages_keys() {
     let (status, _) = servers.admin(Method::DELETE, &path, token, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
     assert_eq!(servers.rpc(&key, &call(1, "eth_chainId")).await.0, StatusCode::UNAUTHORIZED);
+
+    // The name of a revoked key can be used again
+    let (status, new) = servers.admin(Method::POST, "/admin/apikeys", token, Some(&request)).await;
+    assert_eq!(status, StatusCode::OK);
+    let new_key = new["key"].as_str().expect("plaintext key");
+    assert_ne!(servers.rpc(new_key, &call(1, "eth_blockNumber")).await.0, StatusCode::UNAUTHORIZED);
+    assert_eq!(servers.rpc(&key, &call(1, "eth_chainId")).await.0, StatusCode::UNAUTHORIZED);
+    let (_, details) = servers.admin(Method::GET, &path, token, None).await;
+    assert_eq!(details["name"], format!("app (revoked #{})", created["id"]));
 }
 
 #[tokio::test]
