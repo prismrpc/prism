@@ -37,7 +37,7 @@ pub struct LogCacheConfig {
 |-------|------|---------|---------|
 | `chunk_size` | `u64` | `1000` | Number of blocks per chunk. Logs are organized into chunks for efficient indexing and invalidation. |
 | `max_exact_results` | `usize` | `10_000` | Maximum number of exact query results to cache. Uses Moka cache for LRU eviction. |
-| `max_bitmap_entries` | `usize` | `100_000` | Maximum entries per bitmap in inverted indexes. Prevents unbounded memory growth. If an address or topic has more logs in a chunk, queries for it fetch that chunk from the upstream, and one warning is logged. |
+| `max_bitmap_entries` | `usize` | `100_000` | Maximum entries per bitmap in inverted indexes. Prevents unbounded memory growth. If an address or topic has more logs in a chunk, queries compare it with the cached logs of the chunk instead, which is slower. This is logged once. |
 | `safety_depth` | `u64` | `12` | Blocks from chain tip considered unsafe to cache (may be reorganized). |
 
 **Implementation**: Lines 13-28 in `log_cache.rs` (`LogCacheConfig` struct)
@@ -461,10 +461,11 @@ for chunk_id in start_chunk..=end_chunk {
 
 **4. Filter Intersection Strategy** (Lines 234-256, 334-350)
 ```rust
-let filter_bitmaps = self.prepare_filter_bitmaps(chunk_id, filter);
-let filtered = Self::intersect_filters_in_order(&chunk_bitmap, bitmaps);
+let mut chunk_filter = self.prepare_chunk_filter(chunk_id, filter)?;
+let filtered = Self::intersect_filters_in_order(&chunk_bitmap, &mut chunk_filter.bitmaps);
 ```
 - Prepare bitmaps for address and topic filters
+- If the index for the address or a topic has overflowed, it does not know all logs. The address or topic is compared with the log records that are left after the intersection
 - Sort by cardinality (smallest first) for efficient intersection
 - Early termination if intersection becomes empty
 - **Optimization**: Smallest bitmaps first reduces computation
@@ -472,14 +473,11 @@ let filtered = Self::intersect_filters_in_order(&chunk_bitmap, bitmaps);
 **5. Coverage Detection**
 ```rust
 let coverage_keys = CoverageKey::covering(filter);
-if !self.is_index_overflowed(chunk_id, filter) {
-    self.add_chunk_coverage(chunk_id, filter.from_block, effective_to_block,
-                            &coverage_keys, &mut covered_blocks);
-}
+self.add_chunk_coverage(chunk_id, filter.from_block, effective_to_block,
+                        &coverage_keys, &mut covered_blocks);
 ```
 - A block is covered if it was fetched with the same filter or a broader one: without any filter, or with only some of the conditions
 - A cached log says nothing about its block. For example, a cached receipt holds the logs of a single transaction
-- A chunk stays uncovered if the index for the address or a topic has overflowed, because that index does not know all logs
 
 **6. Missing Range Detection** (Lines 260-261, 366-395)
 ```rust

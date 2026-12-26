@@ -11,7 +11,7 @@ use crate::{
 };
 use roaring::RoaringBitmap;
 use std::sync::{atomic::Ordering, Arc};
-use tracing::{error, info, trace, warn};
+use tracing::{error, info, trace};
 
 impl LogCache {
     // ===== Insert Operations =====
@@ -87,12 +87,12 @@ impl LogCache {
                     Arc::make_mut(&mut entry).insert(packed_id);
                 } else if self.overflow_addresses.insert(key) {
                     // Only for the first log that does not fit, because thousands can follow
-                    warn!(
+                    info!(
                         address = %format_address(&log_record.address),
                         cap = self.config.max_bitmap_entries,
                         block = log_id.block_number,
                         chunk_size = self.config.chunk_size,
-                        "address index is full, queries for this address do not use the cache for this chunk of blocks"
+                        "address index is full, queries for this address compare the cached logs of this chunk of blocks one by one"
                     );
                 }
             }
@@ -122,13 +122,13 @@ impl LogCache {
                         #[allow(clippy::cast_possible_truncation)]
                         let is_first = self.overflow_topics.insert((chunk_id, i as u8, *topic));
                         if is_first {
-                            warn!(
+                            info!(
                                 topic = %format_hash32(topic),
                                 topic_position = i,
                                 cap = self.config.max_bitmap_entries,
                                 block = log_id.block_number,
                                 chunk_size = self.config.chunk_size,
-                                "topic index is full, queries for this topic do not use the cache for this chunk of blocks"
+                                "topic index is full, queries for this topic compare the cached logs of this chunk of blocks one by one"
                             );
                         }
                     }
@@ -167,7 +167,7 @@ impl LogCache {
     /// Checks if an address index has overflowed its bitmap capacity.
     ///
     /// Returns `true` if the address bitmap of any chunk exceeded `max_bitmap_entries`. Queries
-    /// for this address do not use the cache for those chunks.
+    /// for this address compare it with the cached logs of those chunks.
     #[must_use]
     pub fn is_address_overflowed(&self, address: &[u8; 20]) -> bool {
         self.overflow_addresses.iter().any(|entry| entry.1 == *address)
@@ -176,7 +176,7 @@ impl LogCache {
     /// Checks if a topic index has overflowed its bitmap capacity.
     ///
     /// Returns `true` if the topic bitmap of any chunk exceeded `max_bitmap_entries`. Queries for
-    /// this topic do not use the cache for those chunks.
+    /// this topic compare it with the cached logs of those chunks.
     ///
     /// # Arguments
     /// * `position` - Topic position (0-3)
