@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Released]
+
+## [Version 0.1.2](https://github.com/prismrpc/prism/releases/tag/v0.1.2)
+
 ### Added
 * A [roadmap](ROADMAP.md) with the plans for the next version
 
@@ -19,8 +23,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Requests without an id are not answered anymore, as JSON-RPC demands. A single one gets HTTP 204 without a body, and a batch contains no answer for them. They used to get an error
 * `/metrics` does not show the state of a provider anymore after it was removed. It looked healthy until a restart. Its counters stay, because queries for rates and totals need them
 * All Prometheus queries of the admin API are cached for a minute. Those for errors, methods and hedging were sent with every refresh of the dashboard
-
-## [Released]
 
 ## [Version 0.1.1](https://github.com/prismrpc/prism/releases/tag/v0.1.1)
 
