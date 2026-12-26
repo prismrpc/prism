@@ -562,7 +562,7 @@ PRISM__CONSENSUS__TIMEOUT_SECONDS=10
 - **Compliance**: Audit trails of validated RPC responses
 
 **Important Notes:**
-- **Never use consensus for write methods** (`eth_sendRawTransaction`) - would send duplicate transactions
+- **Consensus does not work for `eth_sendRawTransaction`**: Prism does not start with it in `methods`, because a transaction is sent to one provider
 - **Consider load impact**: Consensus multiplies upstream load by `max_count`
 - **Balance safety vs availability**: Conservative settings may reduce availability during outages
 

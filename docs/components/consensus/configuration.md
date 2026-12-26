@@ -854,16 +854,13 @@ min_count = 3  # Cannot require more agreements than upstreams queried!
 ### Mistake 2: Including Write Methods
 
 ```toml
-#  DANGEROUS
+#  INVALID
 methods = [
-    "eth_sendRawTransaction"  # NEVER use consensus for writes!
+    "eth_sendRawTransaction"  # Prism does not start with this
 ]
 ```
 
-**Why**: Sending the same transaction to multiple upstreams can cause:
-- Double spending attempts
-- Wasted gas fees
-- Nonce conflicts
+**Why**: There is nothing to compare. The first upstream accepts the transaction, and the others may answer with an error such as "already known", because they got it from the network. A chain executes a signed transaction only once, so sending it twice does not cost anything, but the client could get a misleading error.
 
 **Fix**: Only include read methods
 
