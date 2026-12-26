@@ -1,5 +1,3 @@
-#![feature(stmt_expr_attributes)]
-
 use anyhow::Result;
 use axum::{
     middleware as axum_middleware,

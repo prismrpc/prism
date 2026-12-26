@@ -212,7 +212,7 @@ impl LogCache {
         self.update_stats().await;
     }
 
-    #[deprecated(note = "Use get_stats() which handles dirty flag automatically")]
+    #[deprecated(since = "0.1.0", note = "Use get_stats() which handles dirty flag automatically")]
     pub fn get_changes_since_last_stats(&self) -> usize {
         usize::from(self.stats_dirty.load(Ordering::Relaxed))
     }

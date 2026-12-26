@@ -103,6 +103,8 @@
 //! - `benchmarks`: Benchmark utilities (enabled in bench builds)
 
 #![feature(stmt_expr_attributes)]
+// `assert!(list.is_empty())` reads better than the comparison with a typed empty array
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 pub mod alerts;
 pub mod auth;

@@ -325,7 +325,7 @@ pub async fn get_request_methods(
         .collect();
 
     // Sort by count descending for better presentation
-    data.sort_by(|a, b| b.count.cmp(&a.count));
+    data.sort_by_key(|entry| std::cmp::Reverse(entry.count));
 
     let warning = if state.prometheus_client.is_some() {
         "Prometheus query failed, showing in-memory method counts"
@@ -394,7 +394,7 @@ pub async fn get_error_distribution(
         .collect();
 
     // Sort by count descending for better presentation
-    data.sort_by(|a, b| b.count.cmp(&a.count));
+    data.sort_by_key(|entry| std::cmp::Reverse(entry.count));
 
     let warning = if state.prometheus_client.is_some() {
         "Prometheus query failed, showing in-memory errors by upstream"

@@ -307,7 +307,7 @@ mod tests {
         let router = SmartRouter::new();
         let default_router = SmartRouter;
         // Both should create valid routers
-        assert!(std::mem::size_of_val(&router) == std::mem::size_of_val(&default_router));
+        assert_eq!(std::mem::size_of_val(&router), std::mem::size_of_val(&default_router));
     }
 }
 

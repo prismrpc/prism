@@ -163,7 +163,8 @@ impl CacheManager {
     /// Starts the cleanup worker that processes `FetchGuard` drop requests.
     ///
     /// See [`crate::cache::manager::background::run_cleanup_worker`] for implementation details.
-    #[allow(clippy::expect_used)] // Panics are intentional: mutex poisoning or double-start are programmer errors
+    // Panics are intentional: mutex poisoning or double-start are programmer errors
+    #[allow(clippy::expect_used)]
     fn start_fetch_guard_cleanup_worker(&self, shutdown_rx: broadcast::Receiver<()>) {
         // Take the receiver (can only be taken once)
         let cleanup_rx = self

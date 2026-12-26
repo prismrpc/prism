@@ -537,11 +537,7 @@ impl LoadBalancer {
             }
         }
 
-        let avg_response_time = if response_count > 0 {
-            total_response_time / response_count
-        } else {
-            0
-        };
+        let avg_response_time = total_response_time.checked_div(response_count).unwrap_or(0);
 
         LoadBalancerStats {
             total_upstreams: total,
@@ -985,7 +981,8 @@ mod tests {
 
         failing_upstream.circuit_breaker().on_failure().await;
         failing_upstream.circuit_breaker().on_failure().await;
-        failing_upstream.invalidate_health_cache(); // Cache invalidation needed after direct circuit breaker manipulation
+        // Needed after changing the circuit breaker directly
+        failing_upstream.invalidate_health_cache();
 
         let healthy_upstreams = balancer.get_healthy_upstreams().await;
         assert_eq!(healthy_upstreams.len(), 1);

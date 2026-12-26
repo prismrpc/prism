@@ -150,9 +150,7 @@ Available platforms:
 ### Build from Source
 
 ```bash
-# Prerequisites
-rustup install nightly
-rustup default nightly
+# Prerequisites. rustup installs the Rust version that Prism needs with the first build
 cargo install cargo-make
 
 # Clone and build

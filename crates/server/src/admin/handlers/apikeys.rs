@@ -139,7 +139,7 @@ fn to_api_key_response(key: &ApiKey, methods: &[MethodPermission]) -> ApiKeyResp
     let key_prefix = if key.blind_index.len() >= 8 {
         format!("rpc_{}...", &key.blind_index[..8])
     } else {
-        format!("rpc_{}...", &key.blind_index)
+        format!("rpc_{}...", key.blind_index)
     };
 
     ApiKeyResponse {
@@ -513,7 +513,7 @@ pub async fn get_api_key_usage(
             MethodUsage { method, count, percentage }
         })
         .collect();
-    usage_by_method.sort_by(|a, b| b.count.cmp(&a.count));
+    usage_by_method.sort_by_key(|entry| std::cmp::Reverse(entry.count));
 
     // Build daily usage aggregates
     let mut daily_totals: HashMap<String, u64> = HashMap::new();

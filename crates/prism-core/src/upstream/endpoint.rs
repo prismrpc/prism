@@ -750,13 +750,15 @@ mod tests {
 
         endpoint.circuit_breaker().on_failure().await;
         endpoint.circuit_breaker().on_failure().await;
-        endpoint.invalidate_health_cache(); // Cache invalidation needed after direct circuit breaker manipulation
+        // Needed after changing the circuit breaker directly
+        endpoint.invalidate_health_cache();
 
         assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Open);
         assert!(!endpoint.is_healthy().await);
 
         endpoint.circuit_breaker().on_success().await;
-        endpoint.invalidate_health_cache(); // Cache invalidation needed after direct circuit breaker manipulation
+        // Needed after changing the circuit breaker directly
+        endpoint.invalidate_health_cache();
         assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Closed);
         assert!(endpoint.is_healthy().await);
     }
@@ -778,18 +780,21 @@ mod tests {
         assert_eq!(endpoint.get_circuit_breaker_failure_count().await, 0);
 
         endpoint.circuit_breaker().on_failure().await;
-        endpoint.invalidate_health_cache(); // Cache invalidation needed after direct circuit breaker manipulation
+        // Needed after changing the circuit breaker directly
+        endpoint.invalidate_health_cache();
         assert_eq!(endpoint.get_circuit_breaker_failure_count().await, 1);
         assert!(endpoint.is_healthy().await);
 
         endpoint.circuit_breaker().on_failure().await;
-        endpoint.invalidate_health_cache(); // Cache invalidation needed after direct circuit breaker manipulation
+        // Needed after changing the circuit breaker directly
+        endpoint.invalidate_health_cache();
         assert_eq!(endpoint.get_circuit_breaker_failure_count().await, 2);
         assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Open);
         assert!(!endpoint.is_healthy().await);
 
         endpoint.circuit_breaker().on_success().await;
-        endpoint.invalidate_health_cache(); // Cache invalidation needed after direct circuit breaker manipulation
+        // Needed after changing the circuit breaker directly
+        endpoint.invalidate_health_cache();
         assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Closed);
         assert!(endpoint.is_healthy().await);
         assert_eq!(endpoint.get_circuit_breaker_failure_count().await, 0);

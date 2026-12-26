@@ -382,8 +382,8 @@ async fn test_method_permissions_enforced_at_auth() {
     let authenticated = auth.authenticate("rpc_limited_methods_key_12345").await.unwrap();
 
     // Check method permissions in AuthenticatedKey
-    assert!(authenticated.allowed_methods.contains(&"eth_blockNumber".to_string()));
-    assert!(!authenticated.allowed_methods.contains(&"eth_getLogs".to_string()));
+    assert!(authenticated.allowed_methods.iter().any(|i: &String| i == "eth_blockNumber"));
+    assert!(!authenticated.allowed_methods.iter().any(|i: &String| i == "eth_getLogs"));
 
     // Validation of eth_getLogs would pass at the validation layer...
     let logs_request = create_test_request("eth_getLogs");
