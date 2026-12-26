@@ -630,9 +630,11 @@ All handlers use the `?` operator to propagate errors up to the `ProxyEngine`, w
 | `eth_chainId` | ProxyEngine | `forward_to_upstream` | No caching (static value) |
 | `eth_gasPrice` | ProxyEngine | `forward_to_upstream` | No caching (volatile) |
 | `eth_getBalance` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
+| `eth_getCode` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
 | `net_version` | ProxyEngine | `forward_to_upstream` | No caching (static value) |
+| `web3_clientVersion` | ProxyEngine | `forward_to_upstream` | No caching (differs between providers) |
 
-**Allowed Methods List**: Defined in `crates/prism-core/src/types.rs:5-16`
+**Allowed Methods List**: `ALLOWED_METHODS` in `crates/prism-core/src/types.rs`
 
 ### Method Selection Criteria
 

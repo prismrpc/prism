@@ -412,20 +412,20 @@ While TOML configuration is primary, environment variables can override settings
 
 ```bash
 # Enable/disable hedging
-export PRISM_HEDGING_ENABLED=true
+export PRISM__HEDGING__ENABLED=true
 
 # Latency percentile (0.0-1.0)
-export PRISM_HEDGING_LATENCY_QUANTILE=0.95
+export PRISM__HEDGING__LATENCY_QUANTILE=0.95
 
 # Delays in milliseconds
-export PRISM_HEDGING_MIN_DELAY_MS=50
-export PRISM_HEDGING_MAX_DELAY_MS=2000
+export PRISM__HEDGING__MIN_DELAY_MS=50
+export PRISM__HEDGING__MAX_DELAY_MS=2000
 
 # Maximum parallel requests
-export PRISM_HEDGING_MAX_PARALLEL=2
+export PRISM__HEDGING__MAX_PARALLEL=2
 ```
 
-**Note**: Exact environment variable names depend on the config loading implementation. Check `crates/prism-core/src/config/` for specifics.
+The two underscores separate the section from the setting.
 
 ## Runtime Configuration Updates
 

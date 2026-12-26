@@ -17,6 +17,8 @@ WORKDIR /build
 
 # Copy workspace manifests first for better layer caching
 COPY Cargo.toml Cargo.lock ./
+# rustup installs the compiler that the tests use
+COPY rust-toolchain.toml ./
 COPY crates/ ./crates/
 # Compiled into the binaries, which create the API key database with it
 COPY db/init.sql ./db/init.sql
@@ -80,7 +82,7 @@ ENTRYPOINT ["/usr/local/bin/prism-server"]
 # Build metadata
 LABEL org.opencontainers.image.title="Prism RPC Aggregator" \
       org.opencontainers.image.description="High-performance Ethereum RPC aggregator with intelligent caching and load balancing" \
-      org.opencontainers.image.version="0.1.0" \
+      org.opencontainers.image.version="0.1.1" \
       org.opencontainers.image.vendor="Prism" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.source="https://github.com/prismrpc/prism"

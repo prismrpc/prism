@@ -10,8 +10,6 @@ reduce_output = false
 [env]
 # Project environment variables
 CARGO_MAKE_EXTEND_WORKSPACE_MAKEFILE = true
-# Default log level for development
-RUST_LOG = "warn,prism_core=info,server=info,cli=info,tests=info"
 
 [tasks.format]
 description = "Format all code using rustfmt"
@@ -149,7 +147,7 @@ args = ["run", "--release", "--bin", "server"]
 description = "Run server with admin API enabled on port 3031"
 command = "cargo"
 args = ["run", "--bin", "server"]
-env = { "PRISM_CONFIG" = "config/development.admin.toml", "RUST_LOG" = "warn,prism_core=info,server=info,admin=debug" }
+env = { "PRISM_CONFIG" = "config/development.admin.toml" }
 
 [tasks.run-server-admin-release]
 description = "Run server in release mode with admin API enabled"
@@ -220,8 +218,8 @@ install_crate = "cargo-outdated"
 [tasks.audit]
 description = "Audit dependencies for security vulnerabilities"
 command = "cargo"
-args = ["audit"]
-install_crate = "cargo-audit"
+args = ["deny", "--all-features", "check", "advisories"]
+install_crate = "cargo-deny"
 
 [tasks.bloat]
 description = "Analyze binary size and dependencies"

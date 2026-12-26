@@ -935,8 +935,9 @@ pub async fn update_upstream(
     let manager = state.proxy_engine.get_upstream_manager();
     let id = find_dynamic_upstream(manager, &id)?;
 
+    let old_name = resolve_name(manager, &id);
     if let Some(name) = request.name.as_deref() {
-        if resolve_name(manager, &id).as_deref() != Some(name) {
+        if old_name.as_deref() != Some(name) {
             reject_used_name(manager, name)?;
         }
     }
@@ -957,6 +958,13 @@ pub async fn update_upstream(
             (StatusCode::BAD_REQUEST, e.to_string())
         }
     })?;
+
+    if let Some(old_name) = old_name.filter(|name| *name != dynamic_config.name) {
+        state
+            .proxy_engine
+            .get_alert_manager()
+            .rename_upstream(&old_name, &dynamic_config.name);
+    }
 
     // Convert to response
     let response = UpstreamResponse {

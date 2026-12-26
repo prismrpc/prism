@@ -1,0 +1,32 @@
+name: Advisories
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    branches: [main, develop]
+  schedule:
+    # Every day, because advisories are also published while nobody changes the code
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  advisories:
+    name: Known Vulnerabilities
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.20.2
+
+      - name: Check dependencies for known vulnerabilities
+        run: cargo deny --all-features check advisories

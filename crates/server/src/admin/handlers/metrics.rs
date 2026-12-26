@@ -197,9 +197,9 @@ pub async fn get_latency(
     }];
 
     let warning = if state.prometheus_client.is_some() {
-        "Prometheus query failed, showing in-memory snapshot"
+        "Prometheus query failed. All three values are the average latency since the start"
     } else {
-        "Prometheus not configured, showing in-memory snapshot"
+        "Prometheus not configured. All three values are the average latency since the start"
     };
 
     Json(MetricsDataResponse {
@@ -325,7 +325,7 @@ pub async fn get_request_methods(
         .collect();
 
     // Sort by count descending for better presentation
-    data.sort_by(|a, b| b.count.cmp(&a.count));
+    data.sort_by_key(|entry| std::cmp::Reverse(entry.count));
 
     let warning = if state.prometheus_client.is_some() {
         "Prometheus query failed, showing in-memory method counts"
@@ -394,7 +394,7 @@ pub async fn get_error_distribution(
         .collect();
 
     // Sort by count descending for better presentation
-    data.sort_by(|a, b| b.count.cmp(&a.count));
+    data.sort_by_key(|entry| std::cmp::Reverse(entry.count));
 
     let warning = if state.prometheus_client.is_some() {
         "Prometheus query failed, showing in-memory errors by upstream"

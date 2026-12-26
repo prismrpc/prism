@@ -277,8 +277,7 @@ async fn errors_caused_by_the_request_do_not_count_against_the_provider() {
         (500, -32000, "execution reverted"),
     ] {
         let a = Provider::start(Answer::RpcError(status, code, message)).await;
-        let b = Provider::start(ok()).await;
-        let manager = manager(&[&a, &b]);
+        let manager = manager(&[&a]);
 
         for _ in 0..3 {
             match manager.send_request_auto(&call()).await {
@@ -289,7 +288,13 @@ async fn errors_caused_by_the_request_do_not_count_against_the_provider() {
             }
         }
         assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Closed, "{message}");
-        assert_eq!((a.requests(), b.requests()), (3, 0), "{message}");
+        assert_eq!(a.requests(), 3, "{message}");
+
+        // Reverts and invalid parameters are the same everywhere, other limits are not
+        let b = Provider::start(ok()).await;
+        let result = self::manager(&[&a, &b]).send_request_auto(&call()).await;
+        let is_same_everywhere = message.contains("reverted") || code == -32602;
+        assert_eq!(b.requests(), usize::from(!is_same_everywhere), "{message}: {result:?}");
     }
 }
 
@@ -417,7 +422,58 @@ async fn missing_data_is_looked_up_at_one_other_provider() {
             let result = manager.send_request_auto(&request).await;
 
             assert_eq!(served_by(&result), "b", "{method}, hedging: {hedging}");
-            assert_eq!((a.requests(), b.requests()), (1, 1), "{method}, hedging: {hedging}");
+            let requests = (a.requests(), b.requests());
+            if *method == "eth_getBlockByNumber" {
+                // Their heights are not known, so both are asked for it before. After that, the
+                // faster one comes first
+                assert!(matches!(requests, (1 | 2, 2)), "{requests:?}, hedging: {hedging}");
+            } else {
+                assert_eq!(requests, (1, 1), "{method}, hedging: {hedging}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn first_answer_is_awaited_if_there_is_no_connection_for_a_hedge() {
+    let (a, b) = (Provider::start(Answer::Slow(900)).await, Provider::start(ok()).await);
+    // The request to the first provider takes the only connection
+    let client = Arc::new(HttpClient::with_concurrency_limit(1).unwrap());
+    let upstreams = [(&a, "a"), (&b, "b")]
+        .map(|(provider, name)| {
+            Arc::new(UpstreamEndpoint::new(provider.config(name), Arc::clone(&client)))
+        })
+        .to_vec();
+    let executor = HedgeExecutor::new(HedgeConfig { enabled: true, ..HedgeConfig::default() });
+    for _ in 0..20 {
+        executor.record_latency("a", 60);
+    }
+
+    let result = executor.execute_hedged(Arc::new(call()), upstreams).await;
+
+    assert_eq!(served_by(&result), "a");
+    assert_eq!(b.requests(), 0);
+}
+
+#[tokio::test]
+async fn provider_that_hangs_is_avoided_if_the_client_gives_up() {
+    for (patience, expected) in [(300, "a"), (3200, "b")] {
+        let (a, b) = (Provider::start(Answer::Hang).await, Provider::start(ok()).await);
+        let manager = manager(&[&a, &b]);
+        // Prism waits 30 seconds for logs, much longer than this client
+        let request = JsonRpcRequest::new("eth_getLogs", Some(json!([{}])), json!(7));
+        let patience = Duration::from_millis(patience);
+
+        let first = tokio::time::timeout(patience, manager.send_request_auto(&request)).await;
+        assert!(first.is_err(), "the first provider should have been asked, and not answer");
+        let _ = tokio::time::timeout(patience, manager.send_request_auto(&request)).await;
+
+        let failed = manager.get_all_upstreams()[0].failed_requests();
+        if expected == "a" {
+            // Every client may give up quickly. This says nothing about the provider
+            assert_eq!((a.requests(), b.requests(), failed), (2, 0, 0));
+        } else {
+            assert_eq!((a.requests(), b.requests(), failed), (1, 1, 1));
         }
     }
 }
@@ -495,6 +551,48 @@ async fn hedging_returns_errors_caused_by_the_request() {
     let (_, result) = hedged(&[&a, &b], 2).await;
     assert!(matches!(result, Err(UpstreamError::RpcError(-32602, ..))), "{result:?}");
     assert_eq!(b.requests(), 0, "the error is the same everywhere");
+}
+
+#[tokio::test]
+async fn another_provider_is_asked_if_one_reports_its_limits_as_invalid_request() {
+    for (status, code, message) in [
+        (200, -32602, "query returned more than 10000 results"),
+        (200, -32602, "Log response size exceeded"),
+        (400, -32600, "eth_getLogs is limited to a 10 block range"),
+        (200, -32601, "the method eth_call does not exist/is not available"),
+    ] {
+        let a = Provider::start(Answer::RpcError(status, code, message)).await;
+        let b = Provider::start(ok()).await;
+        let manager = manager(&[&a, &b]);
+
+        for _ in 0..3 {
+            assert_eq!(served_by(&manager.send_request_auto(&call()).await), "b", "{message}");
+        }
+        assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Closed, "{message}");
+        let (_, result) = hedged(&[&a, &b], 2).await;
+        assert_eq!(served_by(&result), "b", "{message}");
+    }
+}
+
+#[tokio::test]
+async fn another_provider_is_asked_if_one_does_not_serve_the_request() {
+    let refusal = Answer::RpcError(200, -32701, "Please specify an address in your request");
+    let a = Provider::start(refusal).await;
+    let b = Provider::start(ok()).await;
+    let down = Provider::start(Answer::Status(503)).await;
+
+    assert_eq!(served_by(&manager(&[&a, &b]).send_request_auto(&call()).await), "b");
+    let (_, result) = hedged(&[&a, &b], 2).await;
+    assert_eq!(served_by(&result), "b");
+    assert_eq!(a.requests(), 2);
+
+    // The client can do something about the refusal, but not about the other error
+    for providers in [[&a, &down], [&down, &a]] {
+        let result = manager(&providers).send_request_auto(&call()).await;
+        assert!(matches!(result, Err(UpstreamError::RpcError(-32701, ..))), "{result:?}");
+        let (_, result) = hedged(&providers, 2).await;
+        assert!(matches!(result, Err(UpstreamError::RpcError(-32701, ..))), "{result:?}");
+    }
 }
 
 #[tokio::test]
@@ -607,5 +705,112 @@ async fn weights_decide_between_providers_of_similar_speed() {
             assert_eq!(served_by(&result), preferred, "and not {other}");
         }
         manager.set_weight(preferred, 1);
+    }
+}
+
+/// A provider that only has blocks up to `height`. It counts the requests for logs.
+struct Node {
+    provider: Provider,
+    height: Arc<AtomicUsize>,
+    logs_fail: Arc<AtomicUsize>,
+}
+
+impl Node {
+    async fn start(height: usize, delay_ms: u64) -> Self {
+        let height = Arc::new(AtomicUsize::new(height));
+        let logs_fail = Arc::new(AtomicUsize::new(0));
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (head, fail, counter) = (height.clone(), logs_fail.clone(), requests.clone());
+        let app = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let head = head.load(Ordering::SeqCst);
+                let fail = fail.load(Ordering::SeqCst) > 0;
+                let counter = Arc::clone(&counter);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    let id = request["id"].clone();
+                    if request["method"] != "eth_getLogs" {
+                        return Json(
+                            json!({"jsonrpc": "2.0", "id": id, "result": format!("{head:#x}")}),
+                        );
+                    }
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    if fail {
+                        let error = json!({"code": -32603, "message": "Internal error"});
+                        return Json(json!({"jsonrpc": "2.0", "id": id, "error": error}));
+                    }
+                    let block = request["params"][0]["toBlock"].as_str().unwrap();
+                    let block = usize::from_str_radix(&block[2..], 16).unwrap();
+                    let logs = if block <= head {
+                        json!(["a log"])
+                    } else {
+                        json!([])
+                    };
+                    Json(json!({"jsonrpc": "2.0", "id": id, "result": logs}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { provider: Provider { url, requests }, height, logs_fail }
+    }
+}
+
+fn logs_of(block: u64) -> JsonRpcRequest {
+    let block = format!("{block:#x}");
+    JsonRpcRequest::new(
+        "eth_getLogs",
+        Some(json!([{"fromBlock": block, "toBlock": block}])),
+        json!(7),
+    )
+}
+
+async fn checked_manager(nodes: &[&Node], hedging: bool) -> UpstreamManager {
+    let manager = UpstreamManagerBuilder::new()
+        .chain_state(Arc::new(ChainState::new()))
+        .hedge_config(HedgeConfig { enabled: hedging, ..HedgeConfig::default() })
+        .build()
+        .unwrap();
+    for (node, name) in nodes.iter().zip('a'..) {
+        manager.add_upstream(node.provider.config(&name.to_string()));
+    }
+    for upstream in manager.get_all_upstreams().iter() {
+        assert!(upstream.health_check().await);
+    }
+    manager
+}
+
+/// The newest block is above the heights of the last health checks. The fast provider does not
+/// have it and would answer with an empty list.
+#[tokio::test]
+async fn logs_of_the_newest_block_come_from_a_provider_that_has_it() {
+    for hedging in [false, true] {
+        let (behind, current) = (Node::start(1000, 0).await, Node::start(1000, 30).await);
+        let manager = checked_manager(&[&behind, &current], hedging).await;
+        current.height.store(1005, Ordering::SeqCst);
+
+        for block in [1005, 1003] {
+            let result = manager.send_request_auto(&logs_of(block)).await;
+            assert_eq!(served_by(&result), "b");
+            assert_eq!(result.unwrap().result, Some(json!(["a log"])));
+        }
+        assert_eq!(behind.provider.requests(), 0);
+    }
+}
+
+/// `b` got the block after its last health check, and `c` does not have it yet.
+#[tokio::test]
+async fn failover_finds_providers_that_have_the_block_by_now() {
+    for hedging in [false, true] {
+        let (a, b, c) =
+            (Node::start(1000, 0).await, Node::start(999, 0).await, Node::start(999, 0).await);
+        let manager = checked_manager(&[&a, &b, &c], hedging).await;
+        b.height.store(1000, Ordering::SeqCst);
+        a.logs_fail.store(1, Ordering::SeqCst);
+
+        assert_eq!(served_by(&manager.send_request_auto(&logs_of(1000)).await), "b");
+        assert_eq!((a.provider.requests(), c.provider.requests()), (1, 0));
     }
 }

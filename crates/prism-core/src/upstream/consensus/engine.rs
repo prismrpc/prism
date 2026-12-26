@@ -42,6 +42,17 @@ pub struct ConsensusEngine {
     query_semaphore: Arc<Semaphore>,
 }
 
+/// Returns `true` for the blocks `safe` and `finalized`, which move on like the latest one.
+fn asks_for_finality(request: &JsonRpcRequest) -> bool {
+    request.method == "eth_getBlockByNumber" &&
+        request
+            .params
+            .as_ref()
+            .and_then(|params| params.get(0))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|block| matches!(block, "safe" | "finalized"))
+}
+
 impl ConsensusEngine {
     /// Creates a new consensus engine with the given configuration.
     ///
@@ -357,8 +368,8 @@ impl ConsensusEngine {
     ///    upstream is temporarily excluded from consensus queries.
     ///
     /// Without a quorum nothing shows which upstream is wrong, so nobody is penalized. The same
-    /// applies to requests for the latest block: correct upstreams see new blocks at different
-    /// times.
+    /// applies to requests for the latest, safe or finalized block: correct upstreams see new
+    /// blocks at different times.
     async fn penalize(
         &self,
         result: &ConsensusResult,
@@ -368,7 +379,8 @@ impl ConsensusEngine {
     ) {
         if result.disagreeing_upstreams.is_empty() ||
             !matches!(result.metadata.selection_method, SelectionMethod::Consensus) ||
-            asks_for_head(request)
+            asks_for_head(request) ||
+            asks_for_finality(request)
         {
             return;
         }

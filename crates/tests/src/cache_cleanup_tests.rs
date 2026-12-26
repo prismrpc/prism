@@ -21,7 +21,10 @@
 use std::sync::Arc;
 
 use prism_core::{
-    cache::{CacheManager, CacheManagerConfig},
+    cache::{
+        types::{LogFilter, LogId, LogRecord},
+        CacheManager, CacheManagerConfig,
+    },
     chain::ChainState,
 };
 use std::future::Future;
@@ -294,4 +297,33 @@ async fn test_chain_state_reorg_foundation() {
     let (num, hash) = chain_state.current_tip_with_hash();
     assert_eq!(num, 1000);
     assert_eq!(hash, hash_c, "Hash should be the new reorg hash");
+}
+
+#[tokio::test]
+async fn test_old_logs_do_not_pile_up_until_the_next_cleanup() {
+    const TIP: u64 = 1_000_000;
+    let chain_state = Arc::new(ChainState::new());
+    chain_state.update_tip(TIP, [1; 32]).await;
+    let cache = CacheManager::new(&CacheManagerConfig::default(), chain_state).unwrap();
+    let logs = |block: u64, count: u32| {
+        (0..count)
+            .map(|index| {
+                let log = LogRecord::new([1; 20], [None; 4], vec![], [2; 32], [3; 32], 0, false);
+                (LogId::new(block, index), log)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    cache.insert_logs_bulk_no_stats(logs(TIP, 5)).await;
+    cache.log_cache.mark_range_covered(TIP, TIP);
+    let mut largest = 0;
+    for block in 0..30 {
+        cache.insert_logs_bulk_no_stats(logs(block, 10_000)).await;
+        largest = largest.max(cache.get_stats().await.log_store_size);
+    }
+
+    assert!((50_000..=110_005).contains(&largest), "{largest} logs");
+    let filter = LogFilter::new(TIP, TIP);
+    let (recent, _) = cache.get_logs(&filter, TIP).await;
+    assert_eq!(recent.len(), 5, "logs of recent blocks stay in the cache");
 }

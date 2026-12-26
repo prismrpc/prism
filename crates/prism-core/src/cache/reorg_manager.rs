@@ -250,6 +250,7 @@ pub struct ReorgManager {
     /// See [`crate::chain`] module docs for the ownership pattern explanation.
     chain_state: Arc<ChainState>,
 
+    /// The hashes in `chain_state`, which the caches check before they store something.
     block_hash_history: Arc<DashMap<u64, [u8; 32]>>,
 
     cache_manager: Arc<CacheManager>,
@@ -269,8 +270,8 @@ impl ReorgManager {
     ) -> Self {
         Self {
             config,
+            block_hash_history: Arc::clone(chain_state.block_hashes()),
             chain_state,
-            block_hash_history: Arc::new(DashMap::new()),
             cache_manager,
             update_lock: Mutex::new(()),
         }
@@ -337,6 +338,11 @@ impl ReorgManager {
 
         self.chain_state.advance_head(number, hash).await;
         self.block_hash_history.insert(number, hash);
+        // After the hash is known, so that nothing else of a replaced block is cached
+        self.cache_manager.drop_other_blocks(number, &hash).await;
+        if let Some((parent, parent_hash)) = number.checked_sub(1).zip(head.parent_hash) {
+            self.cache_manager.drop_other_blocks(parent, &parent_hash).await;
+        }
         self.cleanup_old_history(number);
     }
 
@@ -521,6 +527,11 @@ impl ReorgManager {
         self.chain_state.finalized_block()
     }
 
+    /// Cleans up the cache if enough blocks have passed since the last cleanup.
+    pub(crate) fn trigger_cleanup(&self) {
+        self.cache_manager.check_and_trigger_cleanup(self.get_current_tip());
+    }
+
     /// Updates the chain tip if only its number is known. Its hash is unknown afterwards.
     ///
     /// A lower number rolls the chain back: the tip is lowered, and the blocks from this number on
@@ -540,6 +551,31 @@ impl ReorgManager {
         if self.chain_state.current_tip() == expected_tip {
             self.set_tip_number(block_number.min(expected_tip)).await;
         }
+    }
+
+    /// Starts over with a shorter chain, unless the tip is not `expected_tip` anymore. Drops the
+    /// whole cache and forgets the finalized block.
+    ///
+    /// This is for providers that have another chain than before: a test network was reset, or a
+    /// provider with another chain was removed. The caller has to be sure that no provider has the
+    /// old chain anymore.
+    pub async fn reset_chain(&self, expected_tip: u64, block_number: u64) {
+        let _guard = self.update_lock.lock().await;
+        let finalized = self.chain_state.finalized_block();
+        if self.chain_state.current_tip() != expected_tip {
+            return;
+        }
+        warn!(
+            tip = expected_tip,
+            finalized, block_number, "all providers are below the finalized block, starting over"
+        );
+        record_reorg(block_number, expected_tip);
+        self.chain_state.reset(block_number).await;
+        self.block_hash_history.clear();
+        self.cache_manager
+            .last_cleanup_block
+            .store(block_number, std::sync::atomic::Ordering::Release);
+        self.cache_manager.clear_cache().await;
     }
 
     /// The caller has to hold `update_lock`.

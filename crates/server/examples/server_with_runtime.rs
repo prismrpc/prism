@@ -11,7 +11,7 @@ use prism_core::{
     config::AppConfig,
     runtime::{shutdown_signal, PrismRuntime},
 };
-use rustls::crypto::{ring::default_provider, CryptoProvider};
+use rustls::crypto::{aws_lc_rs::default_provider, CryptoProvider};
 use server::router::{self, RpcState};
 use std::net::SocketAddr;
 

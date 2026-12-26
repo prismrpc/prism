@@ -1,4 +1,3 @@
-msrv = "1.88"
 too-large-for-stack = 128
 avoid-breaking-exported-api = true
 too-many-arguments-threshold = 7

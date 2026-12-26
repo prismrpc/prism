@@ -17,8 +17,9 @@ use crate::{
 use dashmap::{DashMap, DashSet};
 use std::{
     collections::BTreeSet,
+    future::Future,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
 };
@@ -69,6 +70,8 @@ pub struct CacheManager {
 
     pub config: CacheManagerConfig,
     pub last_cleanup_block: Arc<AtomicU64>,
+    /// Logs of blocks older than `retain_blocks` that were stored since the last cleanup
+    pub(crate) old_logs: Arc<AtomicUsize>,
     cleanup_in_progress: Arc<AtomicBool>,
 
     /// Channel for `FetchGuard` cleanup requests.
@@ -122,6 +125,7 @@ impl CacheManager {
             enabled: true,
             config: config.clone(),
             last_cleanup_block: Arc::new(AtomicU64::new(0)),
+            old_logs: Arc::new(AtomicUsize::new(0)),
             cleanup_in_progress: Arc::new(AtomicBool::new(false)),
             cleanup_tx,
             cleanup_rx: Arc::new(std::sync::Mutex::new(Some(cleanup_rx))),
@@ -163,7 +167,8 @@ impl CacheManager {
     /// Starts the cleanup worker that processes `FetchGuard` drop requests.
     ///
     /// See [`crate::cache::manager::background::run_cleanup_worker`] for implementation details.
-    #[allow(clippy::expect_used)] // Panics are intentional: mutex poisoning or double-start are programmer errors
+    // Panics are intentional: mutex poisoning or double-start are programmer errors
+    #[allow(clippy::expect_used)]
     fn start_fetch_guard_cleanup_worker(&self, shutdown_rx: broadcast::Receiver<()>) {
         // Take the receiver (can only be taken once)
         let cleanup_rx = self
@@ -547,8 +552,30 @@ impl CacheManager {
     /// performance.
     pub async fn insert_logs(&self, logs: Vec<(LogId, LogRecord)>) {
         trace!(count = logs.len(), "inserting logs");
+        let old_logs = self.count_old_logs(&logs);
         for (log_id, log_record) in logs {
             self.log_cache.insert_log(log_id, log_record).await;
+        }
+        self.limit_old_logs(old_logs).await;
+    }
+
+    /// Returns how many of these logs the next cleanup will remove.
+    fn count_old_logs<T>(&self, logs: &[(LogId, T)]) -> usize {
+        let keep_from = self.get_current_tip().saturating_sub(self.config.retain_blocks);
+        let keep_chunk = self.log_cache.get_chunk_id(keep_from);
+        logs.iter()
+            .filter(|(id, _)| self.log_cache.get_chunk_id(id.block_number) < keep_chunk)
+            .count()
+    }
+
+    /// Cleans up early if too many old logs were stored since the last cleanup.
+    async fn limit_old_logs(&self, added: usize) {
+        use crate::cache::manager::background::MAX_OLD_LOGS;
+
+        let before = self.old_logs.fetch_add(added, Ordering::Relaxed);
+        let is_exceeded = before <= MAX_OLD_LOGS && before + added > MAX_OLD_LOGS;
+        if self.config.enable_auto_cleanup && is_exceeded {
+            self.perform_cleanup().await;
         }
     }
 
@@ -562,7 +589,9 @@ impl CacheManager {
     /// - Updates stats once at the end
     pub async fn insert_logs_bulk(&self, logs: Vec<(LogId, LogRecord)>) {
         trace!(count = logs.len(), "bulk inserting logs");
+        let old_logs = self.count_old_logs(&logs);
         self.log_cache.insert_logs_bulk(logs).await;
+        self.limit_old_logs(old_logs).await;
     }
 
     /// Inserts multiple log entries without updating statistics.
@@ -575,7 +604,9 @@ impl CacheManager {
     /// stats-updating method is called.
     pub async fn insert_logs_bulk_no_stats(&self, logs: Vec<(LogId, impl Into<Arc<LogRecord>>)>) {
         trace!(count = logs.len(), "bulk inserting logs (skip stats)");
+        let old_logs = self.count_old_logs(&logs);
         self.log_cache.insert_logs_bulk_no_stats(logs).await;
+        self.limit_old_logs(old_logs).await;
     }
 
     /// Validates and inserts logs, filtering out any with invalid block hashes.
@@ -606,7 +637,7 @@ impl CacheManager {
 
         let valid_count = valid_logs.len();
         if !valid_logs.is_empty() {
-            self.log_cache.insert_logs_bulk(valid_logs).await;
+            self.insert_logs_bulk(valid_logs).await;
         }
 
         valid_count
@@ -636,7 +667,7 @@ impl CacheManager {
 
         let valid_count = valid_logs.len();
         if !valid_logs.is_empty() {
-            self.log_cache.insert_logs_bulk_no_stats(valid_logs).await;
+            self.insert_logs_bulk_no_stats(valid_logs).await;
         }
 
         valid_count
@@ -813,6 +844,48 @@ impl CacheManager {
         self.log_cache.invalidate_block(block_number);
         self.block_cache.invalidate_block(block_number).await;
         self.transaction_cache.invalidate_block(block_number).await;
+    }
+
+    /// Stores data of a block that a client requested, unless the block was replaced.
+    ///
+    /// A provider can lag behind after a reorg, and blocks can be replaced while the request is
+    /// running. `snapshot` has to be from before the request.
+    pub async fn store_if_current(
+        &self,
+        snapshot: CacheSnapshot,
+        block_number: u64,
+        block_hash: &[u8; 32],
+        store: impl Future<Output = ()>,
+    ) {
+        let is_current = || {
+            self.log_cache.is_unchanged_since(snapshot) &&
+                !self.chain_state.is_replaced_block(block_number, block_hash)
+        };
+        if !is_current() {
+            debug!(block = block_number, "block can have been replaced, not caching it");
+            return;
+        }
+        store.await;
+        // The block can also be replaced while it is stored
+        if !is_current() {
+            self.invalidate_block(block_number).await;
+        }
+    }
+
+    /// Checks if the providers reported another block at this height.
+    #[must_use]
+    pub fn is_replaced_block(&self, block_number: u64, block_hash: &[u8; 32]) -> bool {
+        self.chain_state.is_replaced_block(block_number, block_hash)
+    }
+
+    /// Invalidates a block if logs, transactions or receipts of another block are cached for its
+    /// height.
+    pub(crate) async fn drop_other_blocks(&self, block_number: u64, block_hash: &[u8; 32]) {
+        if self.log_cache.has_other_block(block_number, block_hash) ||
+            self.transaction_cache.has_other_block(block_number, block_hash)
+        {
+            self.invalidate_block(block_number).await;
+        }
     }
 
     /// Removes blocks whose logs turned out to be replaced, as [`Self::invalidate_block`] does.

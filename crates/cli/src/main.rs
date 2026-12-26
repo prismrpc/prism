@@ -1,3 +1,6 @@
+// `assert!(list.is_empty())` reads better than the comparison with a typed empty array
+#![cfg_attr(test, allow(clippy::assert_is_empty))]
+
 use clap::{Parser, Subcommand};
 use prism_core::auth::repository::SqliteRepository;
 use std::process::ExitCode;
@@ -9,7 +12,7 @@ use commands::{
 };
 
 #[derive(Parser)]
-#[command(name = "prism-cli")]
+#[command(name = "prism-cli", version)]
 #[command(about = "Prism CLI - Comprehensive management tool for the Prism RPC Aggregator")]
 struct Cli {
     #[command(subcommand)]

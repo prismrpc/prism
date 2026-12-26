@@ -327,7 +327,7 @@ RpcError(i32, String, Option<Value>)
 
 **Handling**:
 - Parse errors (-32700): May indicate serialization issues
-- Invalid request (-32600, -32601, -32602): Client error, don't fail circuit
+- Invalid request (-32600, -32602): Client error, don't fail circuit. If the message is about a limit of the provider, or if it does not know the method (-32601), the next upstream is tried
 - Internal errors (-32603): Provider issue, count as failure
 - Reverts, missing data, ranges that are too large and unknown errors: Don't count as failure
 

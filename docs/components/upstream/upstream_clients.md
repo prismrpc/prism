@@ -26,7 +26,7 @@ The `HttpClient` wraps `reqwest::Client` with production-ready features for high
 - **Connection Pooling**: Persistent HTTP/2 connections with configurable idle timeouts
 - **Concurrency Limiting**: Semaphore-based permits prevent overwhelming upstream providers
 - **Automatic Retries**: Exponential backoff for server errors (500-599)
-- **Adaptive Timeouts**: Shorter permit acquisition timeouts when permits are scarce
+- **Waiting in Order**: Requests over the limit wait for a permit, in the order they arrived
 - **RAII Permit Guards**: Ensures semaphore permits are always released, even during panics
 
 ### Configuration
@@ -50,12 +50,12 @@ pub struct HttpClientConfig {
   - Controls memory usage and upstream load
 
 - **`permit_timeout_ms`**: Normal permit acquisition timeout in milliseconds
-  - Default: 500ms (increased from 100ms to handle high concurrency)
+  - Default: 10000ms
   - How long to wait for a permit when permits are available
 
 - **`permit_timeout_scarce_ms`**: Permit timeout when permits are scarce
-  - Default: 200ms (increased from 50ms)
-  - Shorter timeout prevents permit accumulation during high load
+  - Default: 10000ms
+  - Can be shorter than the normal timeout, to fail faster during high load
 
 - **`scarce_permit_threshold`**: Available permits below this are considered "scarce"
   - Default: 100
@@ -67,8 +67,8 @@ impl Default for HttpClientConfig {
     fn default() -> Self {
         Self {
             concurrent_limit: 1000,
-            permit_timeout_ms: 500,
-            permit_timeout_scarce_ms: 200,
+            permit_timeout_ms: 10_000,
+            permit_timeout_scarce_ms: 10_000,
             scarce_permit_threshold: 100,
         }
     }
@@ -233,14 +233,12 @@ If a non-success answer contains a JSON-RPC error that the request caused, such 
 1. **Adaptive Timeout Selection** (lines 136-141):
    ```rust
    let permit_timeout = if self.concurrent_limit.available_permits() < self.config.scarce_permit_threshold {
-       Duration::from_millis(self.config.permit_timeout_scarce_ms)  // 200ms when scarce
+       Duration::from_millis(self.config.permit_timeout_scarce_ms)
    } else {
-       Duration::from_millis(self.config.permit_timeout_ms)  // 500ms normally
+       Duration::from_millis(self.config.permit_timeout_ms)
    };
    ```
-   - When `available_permits < 100`: Use shorter 200ms timeout
-   - Otherwise: Use normal 500ms timeout
-   - Prevents permit queue buildup during high load
+   - Both are 10 seconds by default. The time spent waiting does not count as response time of the upstream
 
 2. **Permit Acquisition** (lines 144-165):
    ```rust

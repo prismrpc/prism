@@ -20,7 +20,7 @@ The fastest way to get Prism running:
 
 ```bash
 # Pull the Docker image
-docker pull ghcr.io/prismrpc/prism:0.1.0
+docker pull ghcr.io/prismrpc/prism:0.1.1
 
 # Create a config file, then replace the example provider URLs in it with yours
 curl -o config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config/docker.toml
@@ -31,7 +31,7 @@ docker run -d \
   -p 3030:3030 \
   -v $(pwd)/config.toml:/app/config/config.toml:ro \
   -v prism-db:/app/db \
-  ghcr.io/prismrpc/prism:0.1.0
+  ghcr.io/prismrpc/prism:0.1.1
 
 # Create an API key. It is shown only once
 docker exec prism prism-cli auth create --name my-app
@@ -58,7 +58,7 @@ curl -X POST http://localhost:3030/ \
 
 ```bash
 # Pull the image
-docker pull ghcr.io/prismrpc/prism:0.1.0
+docker pull ghcr.io/prismrpc/prism:0.1.1
 
 # Create directories
 mkdir -p config db
@@ -74,7 +74,7 @@ docker run -d \
   -p 3030:3030 \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
   -v $(pwd)/db:/app/db \
-  ghcr.io/prismrpc/prism:0.1.0
+  ghcr.io/prismrpc/prism:0.1.1
 ```
 
 ### Using Docker Compose
@@ -127,14 +127,17 @@ Download from [GitHub Releases](https://github.com/prismrpc/prism/releases):
 
 ```bash
 # Linux x86_64
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0/prism-linux-x86_64.tar.gz
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.1/prism-linux-x86_64.tar.gz
 
 # Verify checksum
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.0/prism-linux-x86_64.tar.gz.sha256
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.1.1/prism-linux-x86_64.tar.gz.sha256
 sha256sum -c prism-linux-x86_64.tar.gz.sha256
 
 # Extract
 tar xzf prism-linux-x86_64.tar.gz
+
+# Create the configuration, then set the URLs of your providers in it
+mkdir -p config && cp config.example.toml config/config.toml
 
 # Run
 ./prism-server
@@ -150,9 +153,7 @@ Available platforms:
 ### Build from Source
 
 ```bash
-# Prerequisites
-rustup install nightly
-rustup default nightly
+# Prerequisites. rustup installs the Rust version that Prism needs with the first build
 cargo install cargo-make
 
 # Clone and build
@@ -221,7 +222,7 @@ sudo systemctl status prism
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `PRISM_CONFIG` | Path to configuration file | `config/config.toml` |
+| `PRISM_CONFIG` | Path to configuration file. Prism does not start if this file is missing | `config/config.toml` |
 | `RUST_LOG` | Log filter, replaces `logging.level` | not set |
 | `RUST_BACKTRACE` | Enable backtraces | `0` |
 
@@ -269,7 +270,7 @@ cargo run --bin cli -- config validate
 # Or with Docker
 docker run --rm --entrypoint prism-cli \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
-  ghcr.io/prismrpc/prism:0.1.0 \
+  ghcr.io/prismrpc/prism:0.1.1 \
   config validate
 ```
 

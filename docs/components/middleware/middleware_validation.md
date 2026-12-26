@@ -606,6 +606,7 @@ The allowed methods list is defined in the types module and referenced by valida
 ```rust
 pub const ALLOWED_METHODS: &[&str] = &[
     "net_version",
+    "web3_clientVersion",
     "eth_blockNumber",
     "eth_chainId",
     "eth_gasPrice",
@@ -615,15 +616,17 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "eth_getLogs",
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
+    "eth_getCode",
 ];
 ```
-**File Reference:** Lines 5-16 in `crates/prism-core/src/types.rs`
+**File Reference:** `crates/prism-core/src/types.rs`
 
 **Method Categories:**
 
 **Network Information (Read-Only):**
 - `net_version`: Network ID (1 for mainnet, 5 for goerli, etc.)
 - `eth_chainId`: Chain ID (1 for mainnet, matches EIP-155)
+- `web3_clientVersion`: Name and version of the client of the provider that answers
 
 **Chain State (Read-Only):**
 - `eth_blockNumber`: Current block height
@@ -631,6 +634,7 @@ pub const ALLOWED_METHODS: &[&str] = &[
 
 **Account Queries (Read-Only):**
 - `eth_getBalance`: Get ETH balance for address
+- `eth_getCode`: Get code of a contract
 
 **Block Queries (Cacheable):**
 - `eth_getBlockByNumber`: Get block by number or tag

@@ -44,7 +44,10 @@ impl SmartRouter {
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        let capable_upstreams = ctx.get_capable_upstreams(request).await;
+        let mut capable_upstreams = ctx.get_capable_upstreams(request).await;
+        // One upstream that has the block is not enough here
+        let known = Self::names(&capable_upstreams);
+        capable_upstreams.extend(ctx.find_other_upstreams(request, &known).await);
 
         if capable_upstreams.is_empty() {
             return Err(UpstreamError::NoHealthyUpstreams);
@@ -74,46 +77,66 @@ impl SmartRouter {
 
     /// Sends the request to one upstream after the other until one of them answers.
     ///
-    /// The next upstream is only tried if the previous one failed or limits its requests. Errors
-    /// caused by the request are returned, because they are the same everywhere. The upstream is
-    /// selected by score if scoring is enabled, and by response time otherwise.
+    /// The next upstream is tried if the previous one failed, limits its requests or does not
+    /// serve this one. Invalid requests and reverts are returned, because they are the same
+    /// everywhere. The upstream is selected by score if scoring is enabled, and by response time
+    /// otherwise.
     async fn route_with_failover(
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
+        let candidates = ctx.get_capable_upstreams(request).await;
+        Self::try_upstreams(request, candidates, UpstreamError::NoHealthyUpstreams, ctx).await
+    }
+
+    /// Sends the request to these upstreams until one of them answers. If all of them fail, the
+    /// others that also have the requested block are tried.
+    async fn try_upstreams(
+        request: &JsonRpcRequest,
+        mut candidates: Vec<Arc<UpstreamEndpoint>>,
+        mut last_error: UpstreamError,
+        ctx: &RoutingContext,
+    ) -> Result<JsonRpcResponse, UpstreamError> {
         let start = Instant::now();
-        let mut candidates = ctx.get_capable_upstreams(request).await;
+        let known = Self::names(&candidates);
+        let mut has_searched = false;
         let mut attempts = 0;
-        let mut last_error = None;
 
         while attempts < MAX_ATTEMPTS && start.elapsed() < FAILOVER_WINDOW {
             let Some(upstream) = Self::select_upstream(&candidates, ctx).await else {
-                break;
+                if has_searched {
+                    break;
+                }
+                has_searched = true;
+                candidates = ctx.find_other_upstreams(request, &known).await;
+                continue;
             };
             candidates.retain(|candidate| !Arc::ptr_eq(candidate, &upstream));
 
             match Self::send_to_upstream(&upstream, request, ctx).await {
                 Ok(response) => return Ok(response),
-                // Nothing was sent, so this is not an attempt and says less than earlier errors
-                Err(UpstreamError::CircuitBreakerOpen) => {
-                    last_error.get_or_insert(UpstreamError::CircuitBreakerOpen);
-                }
                 Err(e) if e.should_try_next_upstream() => {
-                    warn!(
-                        upstream = %upstream.config().name,
-                        method = %request.method,
-                        error = %e,
-                        other_upstreams = candidates.len(),
-                        "request to upstream failed"
-                    );
-                    attempts += 1;
-                    last_error = Some(e);
+                    let upstream = &upstream.config().name;
+                    let (method, others) = (&request.method, candidates.len());
+                    if e.is_request_error() {
+                        // Clients can cause these at will
+                        debug!(%upstream, %method, error = %e, others, "upstream refused the request");
+                    } else if !matches!(e, UpstreamError::CircuitBreakerOpen) {
+                        warn!(%upstream, %method, error = %e, others, "request to upstream failed");
+                    }
+                    // Nothing is sent if the circuit breaker is open, so that is not an attempt
+                    attempts += usize::from(!matches!(e, UpstreamError::CircuitBreakerOpen));
+                    last_error = last_error.or_more_useful(e);
                 }
                 Err(e) => return Err(e),
             }
         }
 
-        Err(last_error.unwrap_or(UpstreamError::NoHealthyUpstreams))
+        Err(last_error)
+    }
+
+    fn names(upstreams: &[Arc<UpstreamEndpoint>]) -> Vec<Arc<str>> {
+        upstreams.iter().map(|upstream| Arc::clone(&upstream.config().name)).collect()
     }
 
     /// Selects the best of the given upstreams. One that should be avoided at the moment is only
@@ -213,6 +236,7 @@ impl SmartRouter {
         };
 
         let primary_name = Arc::clone(&primary.config().name);
+        let known = Self::names(&upstreams);
         let start = Instant::now();
         let result = ctx.hedger.execute_hedged(Arc::new(request.clone()), upstreams).await;
 
@@ -221,7 +245,16 @@ impl SmartRouter {
             Err(_) => &primary_name,
         };
         Self::record_outcome(serving_name, request, start.elapsed(), &result, ctx).await;
-        result
+        match result {
+            Err(e) if e.should_try_next_upstream() && start.elapsed() < FAILOVER_WINDOW => {
+                let others = ctx.find_other_upstreams(request, &known).await;
+                if others.is_empty() {
+                    return Err(e);
+                }
+                Self::try_upstreams(request, others, e, ctx).await
+            }
+            result => result,
+        }
     }
 
     /// Asks another upstream if the first one does not have what was requested.
@@ -237,6 +270,9 @@ impl SmartRouter {
         }
         let mut others = ctx.get_capable_upstreams(request).await;
         others.retain(|other| Some(&other.config().name) != response.serving_upstream.as_ref());
+        if others.is_empty() {
+            others = ctx.find_other_upstreams(request, response.serving_upstream.as_slice()).await;
+        }
         let Some(other) = Self::select_upstream(&others, ctx).await else {
             return response;
         };
@@ -308,7 +344,7 @@ mod tests {
         let router = SmartRouter::new();
         let default_router = SmartRouter;
         // Both should create valid routers
-        assert!(std::mem::size_of_val(&router) == std::mem::size_of_val(&default_router));
+        assert_eq!(std::mem::size_of_val(&router), std::mem::size_of_val(&default_router));
     }
 }
 

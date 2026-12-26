@@ -7,7 +7,7 @@ use crate::admin::{
     audit,
     types::{
         ApiKeyCreatedResponse, ApiKeyResponse, ApiKeyUsageResponse, CreateApiKeyRequest,
-        DailyUsage, MethodUsage, TimeRangeQuery, UpdateApiKeyRequest,
+        DailyUsage, MethodUsage, UpdateApiKeyRequest,
     },
     AdminState,
 };
@@ -53,10 +53,11 @@ impl IntoResponse for ApiKeyError {
                     .into_response()
             }
             ApiKeyError::NotFound => (StatusCode::NOT_FOUND, "API key not found").into_response(),
-            ApiKeyError::NameTaken(name) => {
-                (StatusCode::CONFLICT, format!("An API key named '{name}' already exists"))
-                    .into_response()
-            }
+            ApiKeyError::NameTaken(name) => (
+                StatusCode::CONFLICT,
+                format!("An API key named '{name}' already exists. Revoked keys keep their name"),
+            )
+                .into_response(),
             ApiKeyError::DatabaseError(msg) | ApiKeyError::KeyGenerationError(msg) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response()
             }
@@ -139,7 +140,7 @@ fn to_api_key_response(key: &ApiKey, methods: &[MethodPermission]) -> ApiKeyResp
     let key_prefix = if key.blind_index.len() >= 8 {
         format!("rpc_{}...", &key.blind_index[..8])
     } else {
-        format!("rpc_{}...", &key.blind_index)
+        format!("rpc_{}...", key.blind_index)
     };
 
     ApiKeyResponse {
@@ -449,6 +450,13 @@ pub async fn revoke_api_key(
     Ok(StatusCode::OK)
 }
 
+/// Query parameters for the usage of an API key.
+#[derive(Debug, serde::Deserialize)]
+pub struct UsageQuery {
+    #[serde(rename = "timeRange")]
+    pub time_range: Option<String>,
+}
+
 /// GET /admin/apikeys/:id/usage - Get usage statistics for an API key.
 #[utoipa::path(
     get,
@@ -467,7 +475,7 @@ pub async fn revoke_api_key(
 pub async fn get_api_key_usage(
     State(state): State<AdminState>,
     Path(id): Path<i64>,
-    Query(query): Query<TimeRangeQuery>,
+    Query(query): Query<UsageQuery>,
 ) -> Result<Json<ApiKeyUsageResponse>, ApiKeyError> {
     let repo = state.api_key_repo.as_ref().ok_or(ApiKeyError::AuthDisabled)?;
     save_usage(&state).await;
@@ -478,10 +486,10 @@ pub async fn get_api_key_usage(
     let key = keys.iter().find(|k| k.id == id).ok_or(ApiKeyError::NotFound)?;
 
     // Parse time range (default to 7 days)
-    let days = match query.time_range.as_str() {
-        "24h" => 1,
-        "30d" => 30,
-        "90d" => 90,
+    let days = match query.time_range.as_deref() {
+        Some("24h") => 1,
+        Some("30d") => 30,
+        Some("90d") => 90,
         _ => 7, // default (covers "7d" and unknown values)
     };
 
@@ -513,7 +521,7 @@ pub async fn get_api_key_usage(
             MethodUsage { method, count, percentage }
         })
         .collect();
-    usage_by_method.sort_by(|a, b| b.count.cmp(&a.count));
+    usage_by_method.sort_by_key(|entry| std::cmp::Reverse(entry.count));
 
     // Build daily usage aggregates
     let mut daily_totals: HashMap<String, u64> = HashMap::new();

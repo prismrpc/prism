@@ -571,7 +571,6 @@ fn bench_concurrent_access(c: &mut Criterion) {
                                         let block = 300 + (thread_id * OPS_PER_THREAD + i) as u64;
                                         let log_id = LogId::new(block, 0);
                                         #[allow(clippy::cast_possible_truncation)]
-                                        #[allow(clippy::cast_possible_truncation)]
                                         let record = generate_log_record(block, 0, thread_id as u8);
                                         cache.insert_log(log_id, record).await;
                                     } else {

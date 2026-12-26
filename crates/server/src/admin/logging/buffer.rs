@@ -450,8 +450,8 @@ mod tests {
 
         let targets = buffer.get_targets();
         assert_eq!(targets.len(), 2);
-        assert!(targets.contains(&"prism::core".to_string()));
-        assert!(targets.contains(&"prism::server".to_string()));
+        assert!(targets.iter().any(|i| i == "prism::core"));
+        assert!(targets.iter().any(|i| i == "prism::server"));
     }
 
     #[test]

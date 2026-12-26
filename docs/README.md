@@ -132,7 +132,7 @@ Client Request → Middleware (Auth, Rate Limit, Validation)
 - **Consensus**: Multi-upstream validation for critical methods ensuring data integrity
 - **Hedging**: Parallel request execution to optimize P99 latency
 - **Scoring**: Multi-factor upstream ranking based on latency, error rates, and reputation
-- **Health Checking**: Background `eth_blockNumber` polling (default: 30s intervals)
+- **Health Checking**: Background `eth_blockNumber` polling (default: 60s intervals)
 - **Load Balancer**: Round-robin or response-time-based endpoint selection (fallback strategy)
 - **Circuit Breaker**: Automatic endpoint isolation on repeated failures
 - **WebSocket Support**: Chain tip subscription for cache invalidation and ChainState updates
@@ -214,10 +214,12 @@ See [config.md](components/config/config.md) for complete configuration referenc
 
 ### Forwarded Methods (no caching)
 - `net_version`
+- `web3_clientVersion`
 - `eth_blockNumber`
 - `eth_chainId`
 - `eth_gasPrice`
 - `eth_getBalance`
+- `eth_getCode`
 
 ## Metrics & Observability
 

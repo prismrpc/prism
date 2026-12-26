@@ -28,8 +28,8 @@ impl Default for HttpClientConfig {
     fn default() -> Self {
         Self {
             concurrent_limit: 1000,
-            permit_timeout_ms: 500,
-            permit_timeout_scarce_ms: 200,
+            permit_timeout_ms: 10_000,
+            permit_timeout_scarce_ms: 10_000,
             scarce_permit_threshold: 100,
         }
     }
@@ -49,7 +49,7 @@ pub struct HttpClient {
 ///
 /// Uses [`OwnedSemaphorePermit`] which owns an `Arc` to the semaphore,
 /// making it safe to hold across async boundaries.
-struct PermitGuard {
+pub(super) struct PermitGuard {
     _permit: OwnedSemaphorePermit,
     semaphore: Arc<Semaphore>,
 }
@@ -129,7 +129,7 @@ impl HttpClient {
             .http2_adaptive_window(true)
             .use_rustls_tls()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("rpc-aggregator/0.1.0")
+            .user_agent(concat!("rpc-aggregator/", env!("CARGO_PKG_VERSION")))
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
             .build()
@@ -163,6 +163,17 @@ impl HttpClient {
         body: bytes::Bytes,
         timeout: Duration,
     ) -> Result<bytes::Bytes, UpstreamError> {
+        let permit = self.wait_for_permit(url).await?;
+        self.send_with_permit(permit, url, body, timeout).await
+    }
+
+    /// Waits until a request may be sent. Requests get their permits in the order they asked.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`UpstreamError::ConcurrencyLimit`] if other requests take up the limit for too
+    /// long.
+    pub(super) async fn wait_for_permit(&self, url: &str) -> Result<PermitGuard, UpstreamError> {
         let permit_timeout =
             if self.concurrent_limit.available_permits() < self.config.scarce_permit_threshold {
                 Duration::from_millis(self.config.permit_timeout_scarce_ms)
@@ -186,8 +197,17 @@ impl HttpClient {
             UpstreamError::ConcurrencyLimit("too many concurrent requests to upstreams".to_string())
         })?;
 
-        let permit_guard = PermitGuard::new(permit, self.concurrent_limit.clone());
+        Ok(PermitGuard::new(permit, self.concurrent_limit.clone()))
+    }
 
+    /// Like [`Self::send_request`], with a permit from [`Self::wait_for_permit`].
+    pub(super) async fn send_with_permit(
+        &self,
+        permit_guard: PermitGuard,
+        url: &str,
+        body: bytes::Bytes,
+        timeout: Duration,
+    ) -> Result<bytes::Bytes, UpstreamError> {
         tracing::trace!(
             available_permits = permit_guard.available_permits(),
             "http request started"
@@ -319,8 +339,8 @@ mod tests {
     fn test_http_client_config_default() {
         let config = HttpClientConfig::default();
         assert_eq!(config.concurrent_limit, 1000);
-        assert_eq!(config.permit_timeout_ms, 500);
-        assert_eq!(config.permit_timeout_scarce_ms, 200);
+        assert_eq!(config.permit_timeout_ms, 10_000);
+        assert_eq!(config.permit_timeout_scarce_ms, 10_000);
         assert_eq!(config.scarce_permit_threshold, 100);
     }
 

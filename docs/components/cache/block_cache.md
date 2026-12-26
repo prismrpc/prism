@@ -37,7 +37,7 @@ pub struct BlockCacheConfig {
 | `hot_window_size` | `usize` | `200` | Number of recent blocks to keep in the circular buffer hot window for O(1) access |
 | `max_headers` | `usize` | `10000` | Maximum number of block headers to cache before LRU eviction (must be non-zero) |
 | `max_bodies` | `usize` | `10000` | Maximum number of block bodies to cache before LRU eviction (must be non-zero) |
-| `safety_depth` | `u64` | `12` | Number of blocks from safe head to retain during pruning (prevents premature eviction) |
+| `safety_depth` | `u64` | `12` | Has no effect |
 
 **Default Configuration:**
 ```rust

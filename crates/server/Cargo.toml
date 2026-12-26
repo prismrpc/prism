@@ -2,6 +2,7 @@
 name = "server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 description = "Prism Server"
 license.workspace = true
@@ -19,7 +20,6 @@ path = "src/main.rs"
 [dependencies]
 prism-core = { path = "../prism-core" }
 axum = { workspace = true }
-axum-server = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true }
 rustls = { workspace = true }
@@ -34,12 +34,12 @@ url = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 uuid = { workspace = true }
-utoipa = { version = "5", features = ["axum_extras"] }
-utoipa-swagger-ui = { version = "9.0.2", features = ["axum"] }
+utoipa = { version = "6", features = ["axum_extras"] }
+utoipa-swagger-ui = { version = "10.0.2", features = ["axum"] }
 reqwest = { workspace = true }
 parking_lot = { workspace = true }
 thiserror = { workspace = true }
-lru = "0.12"
+lru = { workspace = true }
 subtle = "2.5"
 dashmap = { workspace = true }
 toml = { workspace = true }

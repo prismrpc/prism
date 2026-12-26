@@ -195,18 +195,15 @@ pub async fn run_background_cleanup(
     cache_manager: Arc<CacheManager>,
     mut shutdown_rx: broadcast::Receiver<()>,
 ) {
-    if !cache_manager.config.enable_auto_cleanup {
+    let interval_seconds = cache_manager.config.cleanup_interval_seconds;
+    if !cache_manager.config.enable_auto_cleanup || interval_seconds == 0 {
         info!("background cleanup disabled");
         return;
     }
 
-    info!(
-        interval_secs = cache_manager.config.cleanup_interval_seconds,
-        "starting background cleanup task"
-    );
+    info!(interval_seconds, "starting background cleanup task");
 
-    let mut interval =
-        tokio::time::interval(Duration::from_secs(cache_manager.config.cleanup_interval_seconds));
+    let mut interval = tokio::time::interval(Duration::from_secs(interval_seconds));
 
     loop {
         tokio::select! {
@@ -222,7 +219,12 @@ pub async fn run_background_cleanup(
     }
 }
 
-/// Performs the periodic cache cleanup.
+/// Number of logs of blocks older than `retain_blocks` that are kept until the next cleanup.
+///
+/// Requests for old blocks can return far more logs than fit into memory in this time.
+pub(crate) const MAX_OLD_LOGS: usize = 100_000;
+
+/// Performs the cache cleanup.
 ///
 /// Prunes old chunks of the log cache according to `retain_blocks`.
 ///
@@ -235,6 +237,7 @@ pub async fn perform_cleanup(cache_manager: &CacheManager) {
     }
 
     let retain_blocks = cache_manager.config.retain_blocks;
+    cache_manager.old_logs.store(0, std::sync::atomic::Ordering::Relaxed);
     cache_manager.log_cache.prune_old_chunks(current_tip, retain_blocks).await;
     info!(current_tip, retain_blocks, "cache cleanup complete");
 }
@@ -242,6 +245,17 @@ pub async fn perform_cleanup(cache_manager: &CacheManager) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn test_no_cleanup_with_an_interval_of_zero() {
+        let config =
+            crate::cache::CacheManagerConfig { cleanup_interval_seconds: 0, ..Default::default() };
+        let state = Arc::new(crate::chain::ChainState::new());
+        let cache_manager = Arc::new(CacheManager::new(&config, state).unwrap());
+        let (_shutdown, shutdown_rx) = broadcast::channel(1);
+        // Returns at once instead of waiting for the shutdown
+        run_background_cleanup(cache_manager, shutdown_rx).await;
+    }
 
     #[test]
     fn test_process_cleanup_batch_clears_batch() {

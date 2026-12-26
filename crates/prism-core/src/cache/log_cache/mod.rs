@@ -141,12 +141,12 @@ pub struct LogCache {
     pub(crate) stats_dirty: AtomicBool,
 
     /// Track which addresses have exceeded bitmap capacity, as (`chunk_id`, `address`).
-    /// The index is incomplete then, so queries for that address treat the chunk as missing.
+    /// The index is incomplete then, so queries compare the address with the log records.
     pub(crate) overflow_addresses: DashSet<(u64, [u8; 20]), RandomState>,
 
     /// Track which topics have exceeded bitmap capacity.
     /// Format: (`chunk_id`, `topic_position`, `topic_value`). The index is incomplete then, so
-    /// queries for that topic treat the chunk as missing.
+    /// queries compare the topic with the log records.
     pub(crate) overflow_topics: DashSet<(u64, u8, [u8; 32]), RandomState>,
 }
 
@@ -911,11 +911,11 @@ mod tests {
         let addr2 = [2u8; 20];
 
         insert_logs_for_blocks(&cache, &[100, 101, 102], addr1, None).await;
-        insert_logs_for_blocks(&cache, &[100, 101, 102], addr2, None).await;
+        insert_logs_for_blocks(&cache, &[103, 104, 105], addr2, None).await;
 
         // Query for addr1 only
-        let filter = LogFilter::new(100, 102).with_address(addr1);
-        let (result, _) = cache.query_logs(&filter, 102).await;
+        let filter = LogFilter::new(100, 105).with_address(addr1);
+        let (result, _) = cache.query_logs(&filter, 105).await;
 
         assert_eq!(result.len(), 3);
     }
@@ -1258,12 +1258,12 @@ mod tests {
             .await;
 
         // Wildcard filter (no address/topic specified) should match nothing from indexes
-        // but if there are no filters, it returns empty because prepare_filter_bitmaps returns
+        // but if there are no filters, it returns empty because prepare_chunk_filter returns
         // Some([])
         let filter = LogFilter::new(100, 100);
         let (result, _) = cache.query_logs(&filter, 100).await;
 
-        // With no filters, prepare_filter_bitmaps returns Some(empty vec),
+        // With no filters, prepare_chunk_filter returns no bitmaps,
         // and intersect_filters_in_order with empty filters returns chunk_bitmap.clone()
         // So we should get all logs in that chunk matching the block range
         assert_eq!(result.len(), 2);
@@ -1825,26 +1825,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_overflowed_index_leaves_its_chunk_uncovered() {
+    async fn test_overflowed_index_is_replaced_by_the_log_records() {
         let config =
             LogCacheConfig { safety_depth: 0, max_bitmap_entries: 2, ..Default::default() };
         let cache = LogCache::new(&config).expect("valid test config");
         let (address, topic) = ([1u8; 20], [7u8; 32]);
-        insert_logs_for_blocks(&cache, &[100, 101, 102], address, Some(topic)).await;
-        insert_logs_for_blocks(&cache, &[1100], address, Some(topic)).await;
+        insert_logs_for_blocks(&cache, &[100, 101, 102, 103], address, Some(topic)).await;
+        insert_logs_for_blocks(&cache, &[104], [2u8; 20], Some(topic)).await;
+        insert_logs_for_blocks(&cache, &[105], address, Some([8u8; 32])).await;
 
-        for filter in [
-            LogFilter::new(100, 102).with_address(address),
-            LogFilter::new(100, 102).with_topic(0, topic),
+        let range = LogFilter::new(101, 105);
+        for (filter, expected) in [
+            (range.clone().with_address(address), vec![101, 102, 103, 105]),
+            (range.clone().with_topic(0, topic), vec![101, 102, 103, 104]),
+            (range.clone().with_address(address).with_topic(0, topic), vec![101, 102, 103]),
+            (range.clone().with_address([2u8; 20]).with_topic(0, topic), vec![104]),
+            (range.clone().with_address(address).with_topic(0, [8u8; 32]), vec![105]),
+            (range.clone().with_topic(1, topic), vec![]),
         ] {
-            let (_, missing) = cache.query_logs(&filter, 5000).await;
-            assert_eq!(missing, vec![(100, 102)], "the index misses a log: {filter:?}");
+            let (logs, missing) = cache.query_logs(&filter, 5000).await;
+            let blocks: Vec<u64> = logs.iter().map(|log_id| log_id.block_number).collect();
+            assert_eq!((blocks, missing), (expected, vec![]), "{filter:?}");
         }
-
-        // The chunk after it has room in its own index.
-        let filter = LogFilter::new(1100, 1100).with_address(address);
-        let (logs, missing) = cache.query_logs(&filter, 5000).await;
-        assert_eq!((logs.len(), missing.len()), (1, 0));
 
         assert!(cache.is_address_overflowed(&address));
         assert!(!cache.is_address_overflowed(&[2u8; 20]));
@@ -1854,6 +1856,68 @@ mod tests {
         cache.clear_cache().await;
         assert!(!cache.is_address_overflowed(&address));
         assert!(!cache.is_topic_overflowed(0, &topic));
+    }
+
+    #[tokio::test]
+    async fn test_index_limit_does_not_change_the_answers() {
+        let caches = [1, 3, 1000].map(|max_bitmap_entries| {
+            LogCache::new(&LogCacheConfig {
+                safety_depth: 0,
+                chunk_size: 10,
+                max_bitmap_entries,
+                ..Default::default()
+            })
+            .expect("valid test config")
+        });
+
+        // A fixed sequence of values that looks random
+        let mut state = 1u64;
+        let mut next = |limit: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (state >> 33) % limit
+        };
+        for block in 0..40 {
+            for log_index in 0..4 {
+                let mut log = create_test_log_record([0; 20], None);
+                log.address = [u8::try_from(next(3)).expect("small"); 20];
+                for topic in &mut log.topics {
+                    *topic = u8::try_from(next(4)).ok().filter(|t| *t > 0).map(|t| [t; 32]);
+                }
+                for cache in &caches {
+                    cache.insert_log(LogId::new(block, log_index), log.clone()).await;
+                }
+            }
+        }
+        for cache in &caches {
+            cache.mark_range_covered(0, 39);
+            cache.invalidate_block(17);
+            cache.mark_range_covered(17, 17);
+        }
+        assert!(caches[1].overflow_address_count() > 0 && caches[1].overflow_topic_count() > 0);
+        assert_eq!((caches[2].overflow_address_count(), caches[2].overflow_topic_count()), (0, 0));
+
+        let mut found = 0;
+        for _ in 0..500 {
+            let from = next(40);
+            let mut filter = LogFilter::new(from, from + next(40 - from));
+            if next(2) == 0 {
+                filter = filter.with_address([u8::try_from(next(3)).expect("small"); 20]);
+            }
+            for position in 0..4 {
+                if next(4) == 0 {
+                    let topic = u8::try_from(next(3) + 1).expect("small");
+                    filter = filter.with_topic(position, [topic; 32]);
+                }
+            }
+
+            let (expected, _) = caches[2].query_logs(&filter, 1000).await;
+            found += expected.len();
+            for cache in &caches {
+                let answer = cache.query_logs(&filter, 1000).await;
+                assert_eq!(answer, (expected.clone(), vec![]), "{filter:?}");
+            }
+        }
+        assert!(found > 1000, "the filters have to match something: {found}");
     }
 
     #[tokio::test]

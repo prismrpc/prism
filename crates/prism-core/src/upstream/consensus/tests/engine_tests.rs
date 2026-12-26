@@ -54,7 +54,7 @@ fn test_consensus_config_defaults() {
     assert_eq!(config.max_count, 3);
     assert_eq!(config.min_count, 2);
     assert_eq!(config.methods.len(), 5);
-    assert!(config.methods.contains(&"eth_getBlockByNumber".to_string()));
+    assert!(config.methods.iter().any(|i: &String| i == "eth_getBlockByNumber"));
 }
 
 #[tokio::test]
@@ -683,7 +683,7 @@ fn test_toml_deserialization_full() {
     assert!((config.disagreement_penalty - 15.0).abs() < f64::EPSILON);
     assert_eq!(config.timeout_seconds, 20);
     assert_eq!(config.methods.len(), 2);
-    assert!(config.methods.contains(&"eth_call".to_string()));
+    assert!(config.methods.iter().any(|i| i == "eth_call"));
     assert!(matches!(config.dispute_behavior, DisputeBehavior::ReturnError));
     assert!(matches!(config.failure_behavior, FailureBehavior::ReturnError));
     assert!(matches!(config.low_participants_behavior, LowParticipantsBehavior::ReturnError));
@@ -723,11 +723,11 @@ fn test_default_values_comprehensive() {
     assert!((config.disagreement_penalty - 10.0).abs() < f64::EPSILON);
     assert_eq!(config.timeout_seconds, 10);
     assert_eq!(config.methods.len(), 5);
-    assert!(config.methods.contains(&"eth_getBlockByNumber".to_string()));
-    assert!(config.methods.contains(&"eth_getBlockByHash".to_string()));
-    assert!(config.methods.contains(&"eth_getTransactionByHash".to_string()));
-    assert!(config.methods.contains(&"eth_getTransactionReceipt".to_string()));
-    assert!(config.methods.contains(&"eth_getLogs".to_string()));
+    assert!(config.methods.iter().any(|i: &String| i == "eth_getBlockByNumber"));
+    assert!(config.methods.iter().any(|i: &String| i == "eth_getBlockByHash"));
+    assert!(config.methods.iter().any(|i: &String| i == "eth_getTransactionByHash"));
+    assert!(config.methods.iter().any(|i: &String| i == "eth_getTransactionReceipt"));
+    assert!(config.methods.iter().any(|i: &String| i == "eth_getLogs"));
     assert!(matches!(config.dispute_behavior, DisputeBehavior::PreferBlockHeadLeader));
     assert!(matches!(config.failure_behavior, FailureBehavior::AcceptAnyValid));
     assert!(matches!(config.low_participants_behavior, LowParticipantsBehavior::AcceptAvailable));

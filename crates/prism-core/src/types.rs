@@ -45,6 +45,7 @@ pub const JSONRPC_VERSION_COW: Cow<'static, str> = Cow::Borrowed(JSONRPC_VERSION
 /// Allowed RPC methods - single source of truth for method validation
 pub const ALLOWED_METHODS: &[&str] = &[
     "net_version",
+    "web3_clientVersion",
     "eth_blockNumber",
     "eth_chainId",
     "eth_gasPrice",

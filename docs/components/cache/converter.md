@@ -53,7 +53,7 @@ Converts a complete JSON-RPC log object into internal cache format.
 - `removed` (boolean) → `LogRecord.removed` (bool, default: false)
 
 **Optimizations**:
-- Uses `hex_to_array::<N>()` for zero-allocation fixed-size conversions
+- Parses hashes and addresses without allocations
 
 **Error Handling**: Returns `None` if any required field or topic is missing or fails to parse, or if there are more than 4 topics
 
@@ -300,67 +300,6 @@ Converts JSON-RPC `eth_getLogs` parameters to internal filter format.
 Checks whether `json_params_to_log_filter` can read an `eth_getLogs` filter and keeps every condition of it. Returns `false` for block tags, missing bounds, address lists, topic alternatives, trailing `null` topics, `topicsAnywhere` and `blockHash`.
 
 ## Helper Functions
-
-### Hex Parsing Utilities
-
-#### `hex_to_bytes`
-```rust
-pub fn hex_to_bytes(hex: &str) -> Option<Vec<u8>>
-```
-
-**Location**: Lines 14-20
-
-Converts hex string (with or without "0x" prefix) to byte vector.
-
-**Performance**: Uses `hex::decode()` crate for optimized parsing.
-
-#### `hex_to_array<const N: usize>`
-```rust
-pub fn hex_to_array<const N: usize>(hex: &str) -> Option<[u8; N]>
-```
-
-**Location**: Lines 25-44
-
-Converts hex string to fixed-size array without intermediate allocations.
-
-**Optimization**: Direct parsing into stack-allocated array, avoiding `Vec` allocation.
-
-**Validation**: Ensures hex string length exactly matches expected array size (N * 2 characters).
-
-**Performance**: 25-30% faster than `hex_to_bytes` + conversion for fixed-size data.
-
-#### `hex_digit_to_u8`
-```rust
-fn hex_digit_to_u8(c: u8) -> Option<u8>
-```
-
-**Location**: Lines 47-54
-
-Internal helper to convert single hex digit (0-9, a-f, A-F) to numeric value.
-
-**Pattern Matching**: Handles lowercase, uppercase, and numeric digits efficiently.
-
-#### `hex_to_u64`
-```rust
-pub fn hex_to_u64(hex: &str) -> Option<u64>
-```
-
-**Location**: Lines 59-62
-
-Parses hex string to u64, handles "0x" prefix.
-
-**Use Case**: Block numbers, timestamps, gas values.
-
-#### `hex_to_u32`
-```rust
-pub fn hex_to_u32(hex: &str) -> Option<u32>
-```
-
-**Location**: Lines 65-69
-
-Parses hex string to u32, handles "0x" prefix.
-
-**Use Case**: Log indexes, transaction indexes.
 
 ### Hex Formatting Utilities
 

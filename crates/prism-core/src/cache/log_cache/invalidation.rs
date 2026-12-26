@@ -80,29 +80,7 @@ impl LogCache {
 
         // Remove from address and topic indexes - only for affected entries
         for (packed_id, log_record) in &packed_ids_to_remove {
-            // Remove from address index
-            let address_key = (chunk_id, log_record.address);
-            if let Some(mut addr_bitmap) = self.address_index.get_mut(&address_key) {
-                Arc::make_mut(&mut addr_bitmap).remove(*packed_id);
-                if addr_bitmap.is_empty() {
-                    drop(addr_bitmap);
-                    self.address_index.remove(&address_key);
-                }
-            }
-
-            // Remove from topic indexes
-            for (i, topic) in log_record.topics.iter().enumerate() {
-                if let Some(topic) = topic {
-                    let topic_key = (chunk_id, *topic);
-                    if let Some(mut topic_bitmap) = self.topic_indexes[i].get_mut(&topic_key) {
-                        Arc::make_mut(&mut topic_bitmap).remove(*packed_id);
-                        if topic_bitmap.is_empty() {
-                            drop(topic_bitmap);
-                            self.topic_indexes[i].remove(&topic_key);
-                        }
-                    }
-                }
-            }
+            self.remove_from_filter_indexes(chunk_id, *packed_id, log_record);
         }
 
         self.clear_affected_exact_results(block_number);
@@ -115,6 +93,38 @@ impl LogCache {
             removed_logs = packed_ids_to_remove.len(),
             "log invalidation complete"
         );
+    }
+
+    /// Removes a log from the indexes of its address and topics.
+    pub(super) fn remove_from_filter_indexes(
+        &self,
+        chunk_id: u64,
+        packed_id: u32,
+        log_record: &LogRecord,
+    ) {
+        // Remove from address index
+        let address_key = (chunk_id, log_record.address);
+        if let Some(mut addr_bitmap) = self.address_index.get_mut(&address_key) {
+            Arc::make_mut(&mut addr_bitmap).remove(packed_id);
+            if addr_bitmap.is_empty() {
+                drop(addr_bitmap);
+                self.address_index.remove(&address_key);
+            }
+        }
+
+        // Remove from topic indexes
+        for (i, topic) in log_record.topics.iter().enumerate() {
+            if let Some(topic) = topic {
+                let topic_key = (chunk_id, *topic);
+                if let Some(mut topic_bitmap) = self.topic_indexes[i].get_mut(&topic_key) {
+                    Arc::make_mut(&mut topic_bitmap).remove(packed_id);
+                    if topic_bitmap.is_empty() {
+                        drop(topic_bitmap);
+                        self.topic_indexes[i].remove(&topic_key);
+                    }
+                }
+            }
+        }
     }
 
     /// Clear all cached data. Used when authentication context changes require a full reset.
@@ -212,7 +222,7 @@ impl LogCache {
         self.update_stats().await;
     }
 
-    #[deprecated(note = "Use get_stats() which handles dirty flag automatically")]
+    #[deprecated(since = "0.1.0", note = "Use get_stats() which handles dirty flag automatically")]
     pub fn get_changes_since_last_stats(&self) -> usize {
         usize::from(self.stats_dirty.load(Ordering::Relaxed))
     }

@@ -6,6 +6,7 @@ export const PRISM_URL = __ENV.PRISM_URL || 'http://localhost:3030';
 // Prism's supported methods (from crates/prism-core/src/types.rs lines 5-17)
 export const ALLOWED_METHODS = [
   'net_version',
+  'web3_clientVersion',
   'eth_blockNumber',
   'eth_chainId',
   'eth_gasPrice',

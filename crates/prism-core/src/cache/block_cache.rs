@@ -119,12 +119,8 @@ impl HotWindow {
                 start_block = self.start_block,
                 "block offset exceeds usize, repositioning window"
             );
-            for slot in &mut self.headers {
-                *slot = None;
-            }
-            for slot in &mut self.bodies {
-                *slot = None;
-            }
+            self.headers.fill(None);
+            self.bodies.fill(None);
             self.start_index = 0;
             self.start_block = block_number.saturating_sub(self.size as u64 - 1);
             let index = self.size - 1;
@@ -164,12 +160,8 @@ impl HotWindow {
 
         if advance >= self.size {
             // Large jump: clear everything and reposition window for target block
-            for slot in &mut self.headers {
-                *slot = None;
-            }
-            for slot in &mut self.bodies {
-                *slot = None;
-            }
+            self.headers.fill(None);
+            self.bodies.fill(None);
             self.start_index = 0;
 
             // Position window so target_block is at the last slot (offset = size - 1)

@@ -421,10 +421,8 @@ The configuration is validated at startup. The server will fail to start if vali
 
 ### Rate Limiting Validation
 
-Both `rate_limit_max_tokens` and `rate_limit_refill_rate` must be set together:
-- If one is set and the other is not, rate limiting is disabled
-- If both are omitted or both are `None`, rate limiting is disabled
-- If both are set, rate limiting is enabled with those values
+- If `rate_limit_max_tokens` or `rate_limit_refill_rate` is omitted, its default applies: 100 and 10
+- If one of them is 0, rate limiting is disabled
 
 ## Related Documentation
 
@@ -474,11 +472,7 @@ Both `rate_limit_max_tokens` and `rate_limit_refill_rate` must be set together:
    curl -H "X-Admin-Token: your-token" http://localhost:3031/admin/system/settings
    ```
 
-2. **Monitor rate limit headers**
-   ```bash
-   curl -I -H "X-Admin-Token: your-token" http://localhost:3031/admin/system/health
-   # Look for X-RateLimit-* headers
-   ```
+2. **Raise the limits, or set one of them to 0 to turn rate limiting off**
 
 ### Prometheus integration not working
 
