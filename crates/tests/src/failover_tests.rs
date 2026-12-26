@@ -435,6 +435,29 @@ async fn missing_data_is_looked_up_at_one_other_provider() {
 }
 
 #[tokio::test]
+async fn provider_that_hangs_is_avoided_if_the_client_gives_up() {
+    for (patience, expected) in [(300, "a"), (3200, "b")] {
+        let (a, b) = (Provider::start(Answer::Hang).await, Provider::start(ok()).await);
+        let manager = manager(&[&a, &b]);
+        // Prism waits 30 seconds for logs, much longer than this client
+        let request = JsonRpcRequest::new("eth_getLogs", Some(json!([{}])), json!(7));
+        let patience = Duration::from_millis(patience);
+
+        let first = tokio::time::timeout(patience, manager.send_request_auto(&request)).await;
+        assert!(first.is_err(), "the first provider should have been asked, and not answer");
+        let _ = tokio::time::timeout(patience, manager.send_request_auto(&request)).await;
+
+        let failed = manager.get_all_upstreams()[0].failed_requests();
+        if expected == "a" {
+            // Every client may give up quickly. This says nothing about the provider
+            assert_eq!((a.requests(), b.requests(), failed), (2, 0, 0));
+        } else {
+            assert_eq!((a.requests(), b.requests(), failed), (1, 1, 1));
+        }
+    }
+}
+
+#[tokio::test]
 async fn missing_data_stays_missing_if_no_other_provider_has_it() {
     let request = JsonRpcRequest::new(
         "eth_getTransactionReceipt",

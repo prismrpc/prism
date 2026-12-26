@@ -527,6 +527,11 @@ impl ReorgManager {
         self.chain_state.finalized_block()
     }
 
+    /// Cleans up the cache if enough blocks have passed since the last cleanup.
+    pub(crate) fn trigger_cleanup(&self) {
+        self.cache_manager.check_and_trigger_cleanup(self.get_current_tip());
+    }
+
     /// Updates the chain tip if only its number is known. Its hash is unknown afterwards.
     ///
     /// A lower number rolls the chain back: the tip is lowered, and the blocks from this number on
@@ -546,6 +551,31 @@ impl ReorgManager {
         if self.chain_state.current_tip() == expected_tip {
             self.set_tip_number(block_number.min(expected_tip)).await;
         }
+    }
+
+    /// Starts over with a shorter chain, unless the tip is not `expected_tip` anymore. Drops the
+    /// whole cache and forgets the finalized block.
+    ///
+    /// This is for providers that have another chain than before: a test network was reset, or a
+    /// provider with another chain was removed. The caller has to be sure that no provider has the
+    /// old chain anymore.
+    pub async fn reset_chain(&self, expected_tip: u64, block_number: u64) {
+        let _guard = self.update_lock.lock().await;
+        let finalized = self.chain_state.finalized_block();
+        if self.chain_state.current_tip() != expected_tip {
+            return;
+        }
+        warn!(
+            tip = expected_tip,
+            finalized, block_number, "all providers are below the finalized block, starting over"
+        );
+        record_reorg(block_number, expected_tip);
+        self.chain_state.reset(block_number).await;
+        self.block_hash_history.clear();
+        self.cache_manager
+            .last_cleanup_block
+            .store(block_number, std::sync::atomic::Ordering::Release);
+        self.cache_manager.clear_cache().await;
     }
 
     /// The caller has to hold `update_lock`.

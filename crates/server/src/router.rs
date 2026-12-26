@@ -177,6 +177,11 @@ async fn process_request(
         result.map_err(RequestFailure::Failed)
     } else {
         warn!(method = %method, "request timed out");
+        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        proxy_engine
+            .get_metrics_collector()
+            .record_request(&method, "upstream", false, elapsed_ms)
+            .await;
         Err(RequestFailure::TimedOut)
     };
     if let Some(session) = session {
@@ -830,6 +835,27 @@ mod tests {
         assert_eq!(answers[0]["error"]["code"], -32002);
         assert_eq!(answers[0]["id"], 1);
         assert_eq!(answers[1]["error"]["code"], -32601);
+    }
+
+    #[tokio::test]
+    async fn test_requests_that_time_out_are_counted() {
+        let provider = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = create_test_proxy_engine();
+        engine.get_upstream_manager().add_upstream(UpstreamConfig {
+            url: format!("http://{}/", provider.local_addr().unwrap()),
+            ..UpstreamConfig::default()
+        });
+        let request = Request::post("/")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":7,"method":"eth_chainId"}"#))
+            .unwrap();
+        let state = RpcState::new(engine.clone(), 10, Duration::from_millis(300));
+
+        let response = handle_rpc(State(state), None, request).await;
+
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        let summary = engine.get_metrics_collector().get_metrics_summary().await;
+        assert_eq!(summary.total_requests, 1);
     }
 
     #[tokio::test(start_paused = true)]

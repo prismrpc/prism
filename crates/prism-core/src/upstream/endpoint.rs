@@ -47,6 +47,9 @@ const HEALTH_CACHE_TTL_MS: u64 = 100;
 /// too long for an expensive request.
 const PAUSE_MS: u64 = 5_000;
 
+/// A request that is cancelled after this time counts as a timeout. See [`UnansweredRequest`]
+const CANCELLED_AS_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// How long an answer to [`UpstreamEndpoint::has_block`] is valid.
 const HEIGHT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
@@ -94,6 +97,34 @@ pub struct UpstreamEndpoint {
     height: Arc<AtomicU64>,
     /// When the upstream was last asked for its height by [`Self::has_block`]
     last_height_check: Mutex<Option<Instant>>,
+    /// Whether the chain ID of the upstream was compared with the configured one
+    is_chain_id_checked: AtomicBool,
+}
+
+/// Notices if a request is cancelled before the upstream has answered it.
+///
+/// This happens when the client closes the connection, or when another upstream was faster. If the
+/// upstream had enough time until then, it is treated like after a timeout. Otherwise the client
+/// would get the same upstream with every further attempt.
+struct UnansweredRequest<'a> {
+    upstream: &'a UpstreamEndpoint,
+    sent: Instant,
+}
+
+impl UnansweredRequest<'_> {
+    /// The request was answered or failed.
+    fn finished(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for UnansweredRequest<'_> {
+    fn drop(&mut self) {
+        if self.sent.elapsed() >= CANCELLED_AS_TIMEOUT {
+            self.upstream.avoid_for_a_moment();
+            self.upstream.count_error(&UpstreamError::Timeout);
+        }
+    }
 }
 
 impl UpstreamEndpoint {
@@ -131,6 +162,7 @@ impl UpstreamEndpoint {
             failed_requests: AtomicU64::new(0),
             height,
             last_height_check: Mutex::new(None),
+            is_chain_id_checked: AtomicBool::new(false),
         }
     }
 
@@ -145,7 +177,7 @@ impl UpstreamEndpoint {
     /// it still works.
     async fn record_error(&self, error: &UpstreamError, is_cheap: bool) {
         if error.is_rate_limit() || (error.is_timeout() && !is_cheap) {
-            self.avoid_until.store(now_ms() + PAUSE_MS, Ordering::Relaxed);
+            self.avoid_for_a_moment();
         } else if error.should_penalize_upstream() {
             self.circuit_breaker.on_failure().await;
             // An open circuit breaker has to apply to the next request already
@@ -153,8 +185,12 @@ impl UpstreamEndpoint {
         }
     }
 
-    /// Returns `true` if this upstream reported a rate limit or took too long for an expensive
-    /// request in the last few seconds.
+    fn avoid_for_a_moment(&self) {
+        self.avoid_until.store(now_ms() + PAUSE_MS, Ordering::Relaxed);
+    }
+
+    /// Returns `true` if this upstream reported a rate limit or took too long for a request in the
+    /// last few seconds.
     ///
     /// It should only be used if there is no other upstream.
     #[must_use]
@@ -245,11 +281,13 @@ impl UpstreamEndpoint {
         // The wait for other requests says nothing about how fast the upstream is
         let permit = self.http_client.wait_for_permit(&self.config.url).await?;
         let start_time = Instant::now();
-        let response_bytes = match self
+        let unanswered = UnansweredRequest { upstream: self, sent: start_time };
+        let result = self
             .http_client
             .send_with_permit(permit, &self.config.url, bytes::Bytes::from(body), timeout)
-            .await
-        {
+            .await;
+        unanswered.finished();
+        let response_bytes = match result {
             Ok(bytes) => bytes,
             Err(e) => {
                 self.record_error(&e, is_cheap).await;
@@ -522,6 +560,30 @@ impl UpstreamEndpoint {
                 self.record_health_history(false, Some(latency_ms), Some(error_msg)).await;
 
                 (false, None)
+            }
+        }
+    }
+
+    /// Asks the upstream once for its chain ID, and warns if it is not the configured one.
+    pub(super) async fn check_chain_id(&self) {
+        if self.config.chain_id == 0 || self.is_chain_id_checked.load(Ordering::Relaxed) {
+            return;
+        }
+        let request = JsonRpcRequest::new("eth_chainId", None, serde_json::Value::Number(4.into()));
+        let Ok(response) = self.send(&request).await else {
+            return;
+        };
+        self.is_chain_id_checked.store(true, Ordering::Relaxed);
+
+        let chain_id = response.result.as_ref().and_then(serde_json::Value::as_str);
+        if let Some(chain_id) = chain_id.and_then(crate::utils::hex_buffer::parse_hex_u64) {
+            if chain_id != self.config.chain_id {
+                tracing::error!(
+                    upstream = %self.config.name,
+                    chain_id,
+                    configured_chain_id = self.config.chain_id,
+                    "upstream has another chain than configured, its answers can be wrong"
+                );
             }
         }
     }

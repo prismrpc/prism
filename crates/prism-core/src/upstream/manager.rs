@@ -13,7 +13,7 @@ use crate::{
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::sync::{watch, RwLock};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Manages upstream RPC endpoints with load balancing, retries, and circuit breaking.
 ///
@@ -534,6 +534,14 @@ impl UpstreamManager {
         self.dynamic_registry.clone()
     }
 
+    /// Returns the chain ID of the upstreams if it is not `chain_id`. 0 means that it is not set.
+    fn other_chain_id(&self, chain_id: u64) -> Option<u64> {
+        self.get_all_upstreams()
+            .iter()
+            .map(|upstream| upstream.config().chain_id)
+            .find(|other| *other != chain_id && *other != 0)
+    }
+
     /// Loads the dynamic upstreams that were stored before a restart, and adds those that are
     /// enabled. Call this after all configured upstreams were added.
     ///
@@ -556,6 +564,13 @@ impl UpstreamManager {
                     "deleting stored upstream, because the configuration has one with this name"
                 );
                 let _ = self.dynamic_registry.remove(&upstream.id);
+            } else if let Some(chain_id) = self.other_chain_id(upstream.chain_id) {
+                error!(
+                    name = %upstream.name,
+                    chain_id = upstream.chain_id,
+                    other_chain_id = chain_id,
+                    "not using stored upstream, because the others have another chain ID"
+                );
             } else if upstream.enabled {
                 self.add_upstream(upstream.to_upstream_config());
             }
@@ -580,6 +595,11 @@ impl UpstreamManager {
         let _changes = self.dynamic_changes.lock();
         if self.is_name_in_use(&request.name) {
             return Err(name_in_use(&request.name));
+        }
+        if let Some(chain_id) = self.other_chain_id(request.chain_id) {
+            return Err(UpstreamError::InvalidRequest(format!(
+                "All upstreams must have the same chain ID. The others have {chain_id}"
+            )));
         }
 
         let now = chrono::Utc::now().to_rfc3339();
@@ -748,6 +768,10 @@ fn validate_upstream_request(request: &CreateUpstreamRequest) -> Result<(), Upst
     // Validate URL
     if url::Url::parse(&request.url).is_err() {
         return Err(UpstreamError::InvalidRequest("Invalid URL".to_string()));
+    }
+
+    if request.timeout_seconds == 0 {
+        return Err(UpstreamError::InvalidRequest("Timeout must be greater than 0".to_string()));
     }
 
     // Validate weight

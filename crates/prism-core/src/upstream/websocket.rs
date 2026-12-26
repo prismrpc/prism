@@ -339,6 +339,12 @@ impl WebSocketHandler {
     async fn connect_websocket(&self, ws_url: &str) -> Result<Socket, UpstreamError> {
         tracing::info!(ws_url = %mask_url(ws_url), upstream = %self.config.name, "connecting to websocket");
 
+        // rustls panics without a default if several providers are compiled in. The server sets one
+        // at the start, other programs that use this library may not
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        }
+
         let limit = self.timeouts.connect;
         let Ok(result) = timeout(limit, tokio_tungstenite::connect_async(ws_url)).await else {
             return Err(UpstreamError::ConnectionFailed(format!(
@@ -760,7 +766,7 @@ impl WebSocketHandler {
             }
         };
 
-        if let Some(error) = json.get("error") {
+        if let Some(error) = json.get("error").filter(|error| !error.is_null()) {
             tracing::warn!(
                 what = what,
                 upstream = upstream_name,
@@ -969,6 +975,20 @@ impl WebSocketHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Programs that use the library do not have to choose a provider for rustls.
+    #[tokio::test]
+    async fn test_encrypted_connections_work_without_a_default_provider() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        let config = UpstreamConfig { ws_url: Some(url.clone()), ..UpstreamConfig::default() };
+        let handler = WebSocketHandler::new(config, Arc::new(HttpClient::new().unwrap()));
+
+        // Used to panic. The server closes the connection, so there is only an error
+        assert!(handler.connect_websocket(&url).await.is_err());
+        assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+    }
     use std::sync::Arc;
 
     #[test]

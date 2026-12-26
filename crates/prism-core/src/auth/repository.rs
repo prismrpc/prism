@@ -632,30 +632,27 @@ impl ApiKeyRepository for SqliteRepository {
     ) -> Result<(), AuthError> {
         let mut tx = self.pool.begin().await?;
 
-        // Delete existing method permissions
-        sqlx::query(
-            r"
-            DELETE FROM api_key_methods
-            WHERE api_key_id = ?
-            ",
-        )
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
-
-        // Insert new method permissions if provided
-        if let Some(method_list) = methods {
-            for method in method_list {
-                sqlx::query(
-                    r"
-                    INSERT INTO api_key_methods (api_key_id, method_name)
-                    VALUES (?, ?)
-                    ",
-                )
+        // Methods that stay allowed keep their daily limit
+        let methods = methods.unwrap_or_default();
+        let current: Vec<String> =
+            sqlx::query_scalar("SELECT method_name FROM api_key_methods WHERE api_key_id = ?")
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await?;
+        for method in current.iter().filter(|method| !methods.contains(method)) {
+            sqlx::query("DELETE FROM api_key_methods WHERE api_key_id = ? AND method_name = ?")
                 .bind(id)
                 .bind(method)
                 .execute(&mut *tx)
                 .await?;
+        }
+        for method in &methods {
+            if !current.contains(method) {
+                sqlx::query("INSERT INTO api_key_methods (api_key_id, method_name) VALUES (?, ?)")
+                    .bind(id)
+                    .bind(method)
+                    .execute(&mut *tx)
+                    .await?;
             }
         }
 
@@ -1347,5 +1344,35 @@ mod tests {
         let method = methods.iter().find(|m| m.method_name == "eth_blockNumber").unwrap();
 
         assert_eq!(method.max_requests_per_day, None);
+    }
+
+    #[tokio::test]
+    async fn test_methods_that_stay_allowed_keep_their_limit() {
+        let repo = create_test_repo().await;
+        let (key, _) = create_test_api_key("k");
+        repo.create(key, vec!["eth_getLogs".into(), "eth_getCode".into()])
+            .await
+            .unwrap();
+        let id = repo.list_all().await.unwrap()[0].id;
+        sqlx::query("UPDATE api_key_methods SET max_requests_per_day = 5")
+            .execute(&repo.pool)
+            .await
+            .unwrap();
+
+        let allowed = vec!["eth_getLogs".into(), "eth_chainId".into()];
+        repo.update_allowed_methods(id, Some(allowed)).await.unwrap();
+
+        let mut limits: Vec<_> = repo
+            .get_methods(id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|method| (method.method_name, method.max_requests_per_day))
+            .collect();
+        limits.sort();
+        assert_eq!(limits, [("eth_chainId".into(), None), ("eth_getLogs".into(), Some(5))]);
+
+        repo.update_allowed_methods(id, None).await.unwrap();
+        assert!(repo.get_methods(id).await.unwrap().is_empty());
     }
 }

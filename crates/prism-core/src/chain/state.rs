@@ -214,6 +214,14 @@ impl ChainState {
         trace!(block = block_number, "chain tip force updated (simple, no hash)");
     }
 
+    /// Starts over with a shorter chain, without a finalized block. Only for `ReorgManager`.
+    pub(crate) async fn reset(&self, block_number: u64) {
+        let _guard = self.tip_write_lock.write().await;
+        self.finalized_block.store(0, Ordering::Release);
+        self.tip.store(Arc::new(ChainTip { block_number, block_hash: [0; 32] }));
+        self.last_tip_update.store(current_unix_timestamp(), Ordering::Release);
+    }
+
     /// Same as [`Self::update_tip`], but also sets the hash if the block is the current tip.
     pub async fn advance_head(&self, block_number: u64, block_hash: [u8; 32]) -> bool {
         let _guard = self.tip_write_lock.write().await;

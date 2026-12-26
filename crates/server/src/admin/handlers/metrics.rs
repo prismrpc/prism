@@ -197,9 +197,9 @@ pub async fn get_latency(
     }];
 
     let warning = if state.prometheus_client.is_some() {
-        "Prometheus query failed, showing in-memory snapshot"
+        "Prometheus query failed. All three values are the average latency since the start"
     } else {
-        "Prometheus not configured, showing in-memory snapshot"
+        "Prometheus not configured. All three values are the average latency since the start"
     };
 
     Json(MetricsDataResponse {

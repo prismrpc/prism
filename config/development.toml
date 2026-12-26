@@ -95,7 +95,7 @@ max_reorg_depth = 256
 interval_seconds = 60
 
 [auth]
-enabled = true
+enabled = false
 database_url = "sqlite://db/auth.db"
 
 [metrics]

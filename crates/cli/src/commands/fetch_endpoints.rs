@@ -324,7 +324,7 @@ async fn test_endpoint_speeds(
                 endpoint
             }
         })
-        .buffer_unordered(concurrency)
+        .buffer_unordered(concurrency.max(1))
         .collect()
         .await;
 

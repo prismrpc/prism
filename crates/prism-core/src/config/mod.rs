@@ -47,7 +47,7 @@ use crate::{
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
 use std::{path::Path, sync::Arc, time::Duration};
-use tracing::warn;
+use tracing::{error, warn};
 
 /// HTTP server configuration settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -519,8 +519,23 @@ impl AppConfig {
     ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if the file cannot be read, parsed, or deserialized.
+    /// Returns [`ConfigError`] if the file cannot be read, parsed, or deserialized. If there is no
+    /// such file, the defaults apply. See [`Self::from_existing_file`].
     pub fn from_file<P: AsRef<Path>>(config_path: P) -> Result<Self, ConfigError> {
+        Self::read(config_path.as_ref(), false)
+    }
+
+    /// Like [`Self::from_file`], but the file has to exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError`] if the file does not exist or cannot be read, parsed, or
+    /// deserialized.
+    pub fn from_existing_file<P: AsRef<Path>>(config_path: P) -> Result<Self, ConfigError> {
+        Self::read(config_path.as_ref(), true)
+    }
+
+    fn read(config_path: &Path, is_required: bool) -> Result<Self, ConfigError> {
         let config_builder = Config::builder()
             .set_default("environment", "development")?
             .set_default("server.bind_address", "127.0.0.1")?
@@ -533,7 +548,7 @@ impl AppConfig {
             .set_default("metrics.enabled", true)?
             .set_default("logging.level", "info")?
             .set_default("logging.format", "pretty")?
-            .add_source(File::with_name(&config_path.as_ref().to_string_lossy()).required(false))
+            .add_source(File::with_name(&config_path.to_string_lossy()).required(is_required))
             .add_source(single_underscore_variables(std::env::vars_os().filter_map(
                 |(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)),
             )))
@@ -545,16 +560,18 @@ impl AppConfig {
 
     /// Loads configuration from `config/config.toml` with fallback to defaults.
     ///
-    /// The config file path can be overridden using the `PRISM_CONFIG` environment variable.
+    /// The config file path can be overridden using the `PRISM_CONFIG` environment variable. Then
+    /// the file has to exist.
     /// Environment variable overrides are supported via the `PRISM_` prefix.
     ///
     /// # Errors
     ///
     /// Returns [`ConfigError`] if the configuration cannot be loaded or parsed.
     pub fn load() -> Result<Self, ConfigError> {
-        let config_path =
-            std::env::var("PRISM_CONFIG").unwrap_or_else(|_| "config/config.toml".to_string());
-        Self::from_file(&config_path)
+        match std::env::var("PRISM_CONFIG") {
+            Ok(path) if !path.is_empty() => Self::from_existing_file(path),
+            _ => Self::from_file("config/config.toml"),
+        }
     }
 
     /// Converts upstream providers to the legacy [`UpstreamConfig`] format.
@@ -621,6 +638,7 @@ impl AppConfig {
     /// Checks include:
     /// - At least one upstream provider is configured
     /// - All URLs are properly formatted
+    /// - All providers have the same chain ID
     /// - All numeric values are greater than zero where required
     /// - Logging level and format are known
     ///
@@ -628,29 +646,7 @@ impl AppConfig {
     ///
     /// Returns a descriptive error string if validation fails.
     pub fn validate(&self) -> Result<(), String> {
-        if self.upstreams.providers.is_empty() {
-            return Err("No upstream RPC endpoints configured".to_string());
-        }
-
-        for provider in &self.upstreams.providers {
-            if provider.https_url.is_empty() {
-                return Err(format!("Empty HTTPS URL for upstream: {}", provider.name));
-            }
-            if !provider.https_url.starts_with("http") {
-                return Err(format!(
-                    "Invalid HTTPS URL for upstream {}: must start with http:// or https://",
-                    provider.name
-                ));
-            }
-            if let Some(ref ws_url) = provider.wss_url {
-                if !ws_url.starts_with("ws") {
-                    return Err(format!(
-                        "Invalid WebSocket URL for upstream {}: must start with ws:// or wss://",
-                        provider.name
-                    ));
-                }
-            }
-        }
+        self.validate_providers()?;
 
         if self.cache.cache_ttl_seconds.is_some() {
             warn!("cache.cache_ttl_seconds has no effect and can be removed");
@@ -664,6 +660,10 @@ impl AppConfig {
 
         if self.health_check.interval_seconds == 0 {
             return Err("Health check interval must be greater than 0".to_string());
+        }
+
+        if self.cache.manager_config.log_cache.chunk_size == 0 {
+            return Err("chunk_size of the log cache must be greater than 0".to_string());
         }
 
         if self.server.max_concurrent_requests == 0 {
@@ -740,6 +740,63 @@ impl AppConfig {
             }
         }
 
+        Ok(())
+    }
+
+    fn validate_providers(&self) -> Result<(), String> {
+        let providers = &self.upstreams.providers;
+        if providers.is_empty() {
+            return Err("No upstream RPC endpoints configured".to_string());
+        }
+
+        for provider in providers {
+            if provider.https_url.is_empty() {
+                return Err(format!("Empty HTTPS URL for upstream: {}", provider.name));
+            }
+            if !provider.https_url.starts_with("http") {
+                return Err(format!(
+                    "Invalid HTTPS URL for upstream {}: must start with http:// or https://",
+                    provider.name
+                ));
+            }
+            if provider.timeout_seconds == 0 {
+                return Err(format!(
+                    "timeout_seconds of upstream {} must be greater than 0",
+                    provider.name
+                ));
+            }
+            if let Some(ref ws_url) = provider.wss_url {
+                if !ws_url.starts_with("ws") {
+                    return Err(format!(
+                        "Invalid WebSocket URL for upstream {}: must start with ws:// or wss://",
+                        provider.name
+                    ));
+                }
+            }
+        }
+
+        let first = &providers[0];
+        if let Some(other) = providers.iter().find(|provider| provider.chain_id != first.chain_id) {
+            return Err(format!(
+                "All upstreams must have the same chain_id, but {} has {} and {} has {}. Run one \
+                 Prism for each chain",
+                first.name, first.chain_id, other.name, other.chain_id
+            ));
+        }
+
+        let without_key: Vec<_> = providers
+            .iter()
+            .filter(|provider| provider.https_url.contains("YOUR_API_KEY"))
+            .map(|provider| provider.name.as_str())
+            .collect();
+        if !without_key.is_empty() {
+            error!(
+                providers = without_key.join(", "),
+                "providers have YOUR_API_KEY instead of an API key in their URL and will not work. \
+                 Prism has two such providers if there is no configuration file. Set your own in \
+                 config/config.toml, or in the file that PRISM_CONFIG names"
+            );
+        }
         Ok(())
     }
 
@@ -977,6 +1034,31 @@ cache_ttl_seconds = 600
             config.logging.level = level.to_string();
             assert!(config.validate().unwrap_err().contains("Logging level"), "{level}");
         }
+    }
+
+    #[test]
+    fn test_mistakes_in_the_configuration_are_reported() {
+        let provider = |name: &str, chain_id: u64| {
+            format!(
+                "[[upstreams.providers]]\nname = \"{name}\"\nchain_id = {chain_id}\n\
+                 https_url = \"https://{name}\"\n"
+            )
+        };
+        let same_chain = provider("a", 1) + &provider("b", 1);
+        assert_eq!(load_toml(&same_chain).validate(), Ok(()));
+
+        let log_cache = "[cache.manager_config.log_cache]\nchunk_size = 0\n";
+        for (toml, message) in [
+            (provider("a", 1) + &provider("b", 137), "same chain_id, but a has 1 and b has 137"),
+            (provider("a", 1) + "timeout_seconds = 0\n", "timeout_seconds of upstream a"),
+            (provider("a", 1) + log_cache, "chunk_size"),
+        ] {
+            let error = load_toml(&toml).validate().unwrap_err();
+            assert!(error.contains(message), "{error}");
+        }
+
+        let error = AppConfig::from_existing_file("missing/typo.toml").unwrap_err();
+        assert!(error.to_string().contains("missing/typo.toml"), "{error}");
     }
 
     /// Loads `toml` the way the server does, from a file.
