@@ -64,7 +64,8 @@ pub struct ServerConfig {
     #[serde(default = "default_max_concurrent_requests")]
     pub max_concurrent_requests: usize,
 
-    /// Request timeout in seconds. Defaults to `30`.
+    /// Request timeout in seconds. Defaults to `90`, so that a request that times out at one
+    /// provider can still be sent to another one.
     #[serde(default = "default_request_timeout_seconds")]
     pub request_timeout_seconds: u64,
 }
@@ -78,7 +79,7 @@ fn default_max_concurrent_requests() -> usize {
 }
 
 fn default_request_timeout_seconds() -> u64 {
-    30
+    90
 }
 
 /// Configuration for a single upstream RPC provider.
@@ -864,6 +865,24 @@ mod tests {
         assert!(config.cache.enabled);
         assert!(config.metrics.enabled);
         assert!(!config.auth.enabled);
+    }
+
+    #[test]
+    fn test_default_request_timeout_leaves_time_for_another_provider() {
+        let provider =
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\nhttps_url = \"https://a\"";
+        let configs = [
+            AppConfig::default(),
+            AppConfig::from_file("does-not-exist.toml").unwrap(),
+            load_toml(provider),
+            load_toml(&format!("[server]\nbind_port = 8080\n{provider}")),
+        ];
+        for config in configs {
+            assert_eq!(config.server.request_timeout_seconds, 90);
+            for provider in &config.upstreams.providers {
+                assert!(config.server.request_timeout_seconds > provider.timeout_seconds);
+            }
+        }
     }
 
     #[test]

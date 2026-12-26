@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+* `request_timeout_seconds` is 90 if the configuration does not set it, as documented. It was still 30 in version 0.1.0, which is as long as a provider may take for `eth_getLogs`. If a provider did not answer such a request, the client got a timeout instead of the answer of another provider
+
 ## [Released]
 
 ## [Version 0.1.0](https://github.com/prismrpc/prism/releases/tag/v0.1.0)
