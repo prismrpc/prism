@@ -84,7 +84,8 @@ pub trait ApiKeyRepository: Send + Sync {
     /// Stores a new key. An empty `methods` list allows all methods.
     ///
     /// # Errors
-    /// Returns [`AuthError::KeyNameTaken`] if another key has the same name.
+    /// Returns [`AuthError::KeyNameTaken`] if another key has the same name. If that key is
+    /// revoked, it is renamed instead.
     async fn create(&self, key: ApiKey, methods: Vec<String>) -> Result<String, AuthError>;
 
     async fn list_all(&self) -> Result<Vec<ApiKey>, AuthError>;
@@ -196,6 +197,29 @@ impl SqliteRepository {
             tx.commit().await?;
         }
 
+        Ok(())
+    }
+
+    /// Renames a revoked key with this name, so that another key can have it.
+    ///
+    /// Revoked keys stay in the database for their usage statistics, and names are unique.
+    async fn free_name_of_revoked_key(
+        connection: &mut sqlx::SqliteConnection,
+        name: &str,
+        new_owner: Option<i64>,
+    ) -> Result<(), AuthError> {
+        sqlx::query(
+            r"
+            UPDATE api_keys
+            SET name = name || ' (revoked #' || id || ')', updated_at = CURRENT_TIMESTAMP
+            WHERE name = ? AND is_active = 0 AND id IS NOT ?
+            ",
+        )
+        .bind(name)
+        .bind(new_owner)
+        .execute(connection)
+        .await
+        .map_err(|e| Self::name_taken_or(e, name))?;
         Ok(())
     }
 
@@ -442,6 +466,7 @@ impl ApiKeyRepository for SqliteRepository {
 
     async fn create(&self, key: ApiKey, methods: Vec<String>) -> Result<String, AuthError> {
         let mut tx = self.pool.begin().await?;
+        Self::free_name_of_revoked_key(&mut tx, &key.name, None).await?;
 
         let key_id = sqlx::query(
             r"
@@ -608,6 +633,9 @@ impl ApiKeyRepository for SqliteRepository {
     }
 
     async fn update_name(&self, id: i64, name: &str) -> Result<(), AuthError> {
+        let mut tx = self.pool.begin().await?;
+        Self::free_name_of_revoked_key(&mut tx, name, Some(id)).await?;
+
         sqlx::query(
             r"
             UPDATE api_keys
@@ -617,9 +645,10 @@ impl ApiKeyRepository for SqliteRepository {
         )
         .bind(name)
         .bind(id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| Self::name_taken_or(e, name))?;
+        tx.commit().await?;
 
         tracing::info!(key_id = id, new_name = name, "api key name updated");
         Ok(())
@@ -813,6 +842,49 @@ mod tests {
             matches!(result2, Err(AuthError::KeyNameTaken(name)) if name == "duplicate-name"),
             "Duplicate name should fail"
         );
+    }
+
+    #[tokio::test]
+    async fn test_name_of_a_revoked_key_can_be_used_again() {
+        let repo = create_test_repo().await;
+        // Hashing real keys is slow
+        let (template, _) = create_test_api_key("template");
+        let new_key = |name: &str, id: i64| ApiKey {
+            name: name.to_string(),
+            key_hash: format!("hash {id}"),
+            blind_index: format!("index {id}"),
+            ..template.clone()
+        };
+        for id in 1..=3 {
+            repo.create(new_key("app", id), vec![]).await.expect("name is free");
+            repo.revoke("app").await.expect("key exists");
+        }
+        let mut names: Vec<_> = repo
+            .list_all()
+            .await
+            .expect("keys")
+            .into_iter()
+            .map(|key| (key.id, key.name))
+            .collect();
+        names.sort();
+        let expected = [(1, "app (revoked #1)"), (2, "app (revoked #2)"), (3, "app")];
+        assert_eq!(names, expected.map(|(id, name)| (id, name.to_string())));
+
+        // Renaming a key to the name it already has changes nothing, also if it is revoked
+        repo.update_name(3, "app").await.expect("own name");
+        assert_eq!(
+            repo.list_all().await.expect("keys").iter().filter(|k| k.name == "app").count(),
+            1
+        );
+
+        repo.create(new_key("other", 4), vec![]).await.expect("name is free");
+        repo.update_name(4, "app").await.expect("only a revoked key has the name");
+        repo.create(new_key("other", 5), vec![]).await.expect("name is free");
+        assert!(matches!(repo.update_name(5, "app").await, Err(AuthError::KeyNameTaken(_))));
+        let keys = repo.list_all().await.expect("keys");
+        let app = keys.iter().find(|key| key.name == "app").expect("renamed key");
+        assert_eq!((app.id, app.is_active), (4, true));
+        assert!(keys.iter().any(|key| key.id == 3 && key.name == "app (revoked #3)"));
     }
 
     #[tokio::test]

@@ -11,6 +11,7 @@ use prism_core::{
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
     upstream::{
         circuit_breaker::CircuitBreakerState,
+        consensus::ConsensusConfig,
         errors::UpstreamError,
         hedging::{HedgeConfig, HedgeExecutor},
         http_client::{HttpClient, HttpClientConfig},
@@ -768,11 +769,12 @@ fn logs_of(block: u64) -> JsonRpcRequest {
 }
 
 async fn checked_manager(nodes: &[&Node], hedging: bool) -> UpstreamManager {
-    let manager = UpstreamManagerBuilder::new()
-        .chain_state(Arc::new(ChainState::new()))
-        .hedge_config(HedgeConfig { enabled: hedging, ..HedgeConfig::default() })
-        .build()
-        .unwrap();
+    let hedging = HedgeConfig { enabled: hedging, ..HedgeConfig::default() };
+    checked_manager_with(nodes, UpstreamManagerBuilder::new().hedge_config(hedging)).await
+}
+
+async fn checked_manager_with(nodes: &[&Node], builder: UpstreamManagerBuilder) -> UpstreamManager {
+    let manager = builder.chain_state(Arc::new(ChainState::new())).build().unwrap();
     for (node, name) in nodes.iter().zip('a'..) {
         manager.add_upstream(node.provider.config(&name.to_string()));
     }
@@ -812,5 +814,62 @@ async fn failover_finds_providers_that_have_the_block_by_now() {
 
         assert_eq!(served_by(&manager.send_request_auto(&logs_of(1000)).await), "b");
         assert_eq!((a.provider.requests(), c.provider.requests()), (1, 0));
+    }
+}
+
+/// The only provider that has the block fails. The others would answer with an empty list, which
+/// looks like a block without logs.
+#[tokio::test]
+async fn logs_of_a_block_that_no_working_provider_has_are_an_error() {
+    let consensus = ConsensusConfig {
+        enabled: true,
+        min_count: 1,
+        methods: vec!["eth_getLogs".to_string()],
+        ..ConsensusConfig::default()
+    };
+    let hedging = HedgeConfig { enabled: true, ..HedgeConfig::default() };
+    for builder in [
+        UpstreamManagerBuilder::new(),
+        UpstreamManagerBuilder::new().hedge_config(hedging),
+        UpstreamManagerBuilder::new().consensus_config(consensus),
+    ] {
+        let (ahead, behind) = (Node::start(1005, 0).await, Node::start(1000, 0).await);
+        let manager = checked_manager_with(&[&ahead, &behind], builder).await;
+        manager.get_scoring_engine().record_block_number("a", 1005).await;
+
+        ahead.logs_fail.store(1, Ordering::SeqCst);
+        for _ in 0..2 {
+            let result = manager.get_all_upstreams()[0].send_request(&logs_of(1005)).await;
+            assert!(result.is_err());
+        }
+        assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Open);
+
+        match manager.send_request_auto(&logs_of(1005)).await {
+            Err(UpstreamError::RpcError(-32000, message, _)) => {
+                assert!(message.contains("block 1005 is not available"), "{message}");
+            }
+            other => panic!("expected an error instead of an empty list, got {other:?}"),
+        }
+        assert_eq!(behind.provider.requests(), 0);
+
+        // The health checks do this if no working provider has the newest block for a while
+        manager.get_scoring_engine().chain_state().force_update_tip_simple(1000).await;
+        let result = manager.send_request_auto(&logs_of(1005)).await;
+        assert!(matches!(result, Err(UpstreamError::RpcError(-32000, ..))), "{result:?}");
+        assert_eq!(behind.provider.requests(), 0);
+
+        // Nobody can have logs of a block that does not exist yet
+        let result = manager.send_request_auto(&logs_of(1006)).await.unwrap();
+        assert_eq!(result.result, Some(json!([])));
+
+        // The other provider gets the block while the client waits
+        let height = Arc::clone(&behind.height);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            height.store(1005, Ordering::SeqCst);
+        });
+        let result = manager.send_request_auto(&logs_of(1005)).await;
+        assert_eq!(served_by(&result), "b");
+        assert_eq!(result.unwrap().result, Some(json!(["a log"])));
     }
 }

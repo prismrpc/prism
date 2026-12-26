@@ -50,7 +50,7 @@ impl SmartRouter {
         capable_upstreams.extend(ctx.find_other_upstreams(request, &known).await);
 
         if capable_upstreams.is_empty() {
-            return Err(UpstreamError::NoHealthyUpstreams);
+            return Err(ctx.unavailable_error(request).await);
         }
 
         let result = ctx
@@ -86,7 +86,12 @@ impl SmartRouter {
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
         let candidates = ctx.get_capable_upstreams(request).await;
-        Self::try_upstreams(request, candidates, UpstreamError::NoHealthyUpstreams, ctx).await
+        let error = if candidates.is_empty() {
+            ctx.unavailable_error(request).await
+        } else {
+            UpstreamError::NoHealthyUpstreams
+        };
+        Self::try_upstreams(request, candidates, error, ctx).await
     }
 
     /// Sends the request to these upstreams until one of them answers. If all of them fail, the
@@ -232,7 +237,7 @@ impl SmartRouter {
             upstreams.push(upstream);
         }
         let Some(primary) = upstreams.first() else {
-            return Err(UpstreamError::NoHealthyUpstreams);
+            return Err(ctx.unavailable_error(request).await);
         };
 
         let primary_name = Arc::clone(&primary.config().name);

@@ -53,11 +53,10 @@ impl IntoResponse for ApiKeyError {
                     .into_response()
             }
             ApiKeyError::NotFound => (StatusCode::NOT_FOUND, "API key not found").into_response(),
-            ApiKeyError::NameTaken(name) => (
-                StatusCode::CONFLICT,
-                format!("An API key named '{name}' already exists. Revoked keys keep their name"),
-            )
-                .into_response(),
+            ApiKeyError::NameTaken(name) => {
+                (StatusCode::CONFLICT, format!("An API key named '{name}' already exists"))
+                    .into_response()
+            }
             ApiKeyError::DatabaseError(msg) | ApiKeyError::KeyGenerationError(msg) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, msg).into_response()
             }
