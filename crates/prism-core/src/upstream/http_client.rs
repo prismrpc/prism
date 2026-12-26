@@ -129,7 +129,7 @@ impl HttpClient {
             .http2_adaptive_window(true)
             .use_rustls_tls()
             .redirect(reqwest::redirect::Policy::none())
-            .user_agent("rpc-aggregator/0.1.0")
+            .user_agent(concat!("rpc-aggregator/", env!("CARGO_PKG_VERSION")))
             .tcp_keepalive(Duration::from_secs(30))
             .tcp_nodelay(true)
             .build()
