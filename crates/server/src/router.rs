@@ -745,7 +745,7 @@ mod tests {
         let five_topics = serde_json::json!([{"topics": [null, null, null, null, null]}]);
         let reversed = serde_json::json!([{"fromBlock": "0x2", "toBlock": "0x1"}]);
         let cases = [
-            (call("eth_call", Value::Null), -32601),
+            (call("eth_sendTransaction", Value::Null), -32601),
             (call("rpc.discover", Value::Null), -32601),
             (call("eth_getLogs", five_topics), -32602),
             (call("eth_getLogs", reversed), -32602),
@@ -886,7 +886,7 @@ mod tests {
 
         let request = Request::post("/")
             .header("content-type", "application/json")
-            .body(Body::from(r#"{"jsonrpc":"2.0","id":7,"method":"eth_call"}"#))
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":7,"method":"eth_sendTransaction"}"#))
             .unwrap();
         let answer = timeout(Duration::from_secs(1), handle_rpc(State(state), None, request)).await;
         assert!(answer.is_ok(), "requests without a body block other requests");
@@ -908,7 +908,7 @@ mod tests {
         });
         let batch = serde_json::json!([
             {"jsonrpc": "2.0", "id": 1, "method": "eth_chainId"},
-            {"jsonrpc": "2.0", "id": 2, "method": "eth_call"}
+            {"jsonrpc": "2.0", "id": 2, "method": "eth_sendTransaction"}
         ]);
 
         let request = Request::post("/")

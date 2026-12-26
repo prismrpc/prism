@@ -31,8 +31,30 @@ pub enum RpcErrorCategory {
 }
 
 /// Parts of messages of transactions and calls that failed in the EVM or were rejected.
-const EXECUTION_MESSAGES: &[&str] =
-    &["revert", "out of gas", "gas too low", "insufficient funds", "nonce too low"];
+const EXECUTION_MESSAGES: &[&str] = &[
+    "revert",
+    "out of gas",
+    "gas too low",
+    "insufficient funds",
+    "insufficientfunds",
+    "less than block base fee",
+    "exceeds block gas limit",
+    "replacement transaction",
+    "replacementnotallowed",
+];
+
+/// Parts of messages about a transaction with a nonce that the account has already used.
+const NONCE_TOO_LOW_MESSAGES: &[&str] = &["nonce too low", "nonce is too low", "oldnonce"];
+
+/// Parts of messages about a transaction that the upstream already has.
+const ALREADY_KNOWN_MESSAGES: &[&str] = &["already known", "alreadyknown", "already imported"];
+
+/// Checks if a message in lower case says that the upstream already has the transaction.
+fn is_already_known_message(message: &str) -> bool {
+    // Not `contains`, because of "unknown transaction type"
+    message.starts_with("known transaction") ||
+        ALREADY_KNOWN_MESSAGES.iter().any(|part| message.contains(part))
+}
 
 /// Parts of messages about data that the upstream does not have, and about its limits for a
 /// single request.
@@ -127,7 +149,10 @@ impl RpcErrorCategory {
         // The order matters: the reason of a revert is chosen by the contract, and some
         // providers use the codes for rate limits (-32005) and invalid requests also for ranges
         // and results that are too large
-        if contains(EXECUTION_MESSAGES) {
+        if contains(EXECUTION_MESSAGES) ||
+            contains(NONCE_TOO_LOW_MESSAGES) ||
+            is_already_known_message(&message)
+        {
             Some(Self::ExecutionError)
         } else if contains(RATE_LIMIT_MESSAGES) {
             Some(Self::RateLimit)
@@ -335,6 +360,31 @@ impl UpstreamError {
         self.rpc_category() == Some(RpcErrorCategory::RequestError)
     }
 
+    /// Returns `true` if the upstream refused a transaction because it already has it.
+    #[must_use]
+    pub fn is_already_known(&self) -> bool {
+        matches!(self, Self::RpcError(_, message, _)
+            if is_already_known_message(&message.to_lowercase()))
+    }
+
+    /// Returns `true` if the upstream refused a transaction because its nonce is used. This may
+    /// have been the same transaction.
+    #[must_use]
+    pub fn is_nonce_too_low(&self) -> bool {
+        let Self::RpcError(_, message, _) = self else {
+            return false;
+        };
+        let message = message.to_lowercase();
+        NONCE_TOO_LOW_MESSAGES.iter().any(|part| message.contains(part))
+    }
+
+    /// Returns `true` if the upstream may have done what was requested although it failed, for
+    /// example because the connection was lost before the answer.
+    #[must_use]
+    pub(crate) fn is_outcome_unknown(&self) -> bool {
+        self.should_penalize_upstream()
+    }
+
     /// Returns the error that tells a client more, or `other` if both are equally useful.
     ///
     /// Clients can react to a refusal, for example with a smaller range. Without a request being
@@ -521,6 +571,25 @@ mod tests {
                 RpcErrorCategory::ExecutionError
             );
         }
+    }
+
+    #[test]
+    fn test_errors_about_transactions() {
+        let error = |message: &str| UpstreamError::RpcError(-32000, message.to_string(), None);
+        for message in ["already known", "AlreadyKnown", "Known transaction: 0x12"] {
+            assert!(error(message).is_already_known(), "{message}");
+            assert!(!error(message).should_try_next_upstream(), "{message}");
+        }
+        for message in ["unknown transaction type", "nonce too low", "header not found"] {
+            assert!(!error(message).is_already_known(), "{message}");
+        }
+        for message in ["Nonce too low", "OldNonce, Current nonce: 5", "nonce is too low"] {
+            assert!(error(message).is_nonce_too_low(), "{message}");
+            assert!(!error(message).should_try_next_upstream(), "{message}");
+        }
+        assert!(!error("nonce too high").is_nonce_too_low());
+        // Another provider can have a lower minimum price
+        assert!(error("transaction underpriced").should_try_next_upstream());
     }
 
     #[test]

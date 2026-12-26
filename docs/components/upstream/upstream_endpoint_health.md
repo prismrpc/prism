@@ -112,7 +112,7 @@ Sends a single JSON-RPC request to the upstream provider with circuit breaker pr
 | Methods | Timeout |
 |---------|---------|
 | `eth_blockNumber`, `eth_chainId`, `eth_gasPrice` | 5 seconds |
-| `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt` | 10 seconds |
+| `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getTransactionCount`, `eth_sendRawTransaction` | 10 seconds |
 | `eth_getLogs` | 30 seconds |
 | All others | `timeout_seconds` of the upstream |
 
@@ -145,7 +145,7 @@ Different RPC methods have different timeout requirements based on expected exec
 | Method Pattern | Timeout | Rationale |
 |----------------|---------|-----------|
 | `eth_blockNumber`, `eth_chainId`, `eth_gasPrice` | 5 seconds | Fast, lightweight queries |
-| `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt` | 10 seconds | Standard lookup operations |
+| `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getTransactionCount`, `eth_sendRawTransaction` | 10 seconds | Standard lookup operations |
 | `eth_getLogs` | 30 seconds | Complex queries that may scan many blocks |
 | All other methods | Config default | Uses `timeout_seconds` from config |
 

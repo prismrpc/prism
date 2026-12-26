@@ -769,6 +769,10 @@ api_key_middleware (middleware/auth.rs:89-117)
 | `eth_gasPrice` | Forward to upstream | No |
 | `eth_getBalance` | Forward to upstream | No |
 | `eth_getCode` | Forward to upstream | No |
+| `eth_getTransactionCount` | Forward to upstream (`pending`: to all, highest number) | No |
+| `eth_call` | Forward to upstream | No |
+| `eth_estimateGas` | Forward to upstream | No |
+| `eth_sendRawTransaction` | Forward to upstream (never hedged, no consensus) | No |
 | `eth_getBlockByHash` | BlocksHandler | Yes (BlockCache) |
 | `eth_getBlockByNumber` | BlocksHandler | Yes (BlockCache) |
 | `eth_getLogs` | LogsHandler | Yes (LogCache, partial support) |

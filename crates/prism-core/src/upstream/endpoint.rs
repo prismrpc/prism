@@ -782,7 +782,9 @@ impl UpstreamEndpoint {
             "eth_getBlockByNumber" |
             "eth_getBlockByHash" |
             "eth_getTransactionByHash" |
-            "eth_getTransactionReceipt" => Duration::from_secs(10),
+            "eth_getTransactionReceipt" |
+            "eth_getTransactionCount" |
+            "eth_sendRawTransaction" => Duration::from_secs(10),
             "eth_getLogs" => Duration::from_secs(30),
             _ => Duration::from_secs(self.config.timeout_seconds),
         }

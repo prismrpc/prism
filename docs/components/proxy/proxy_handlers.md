@@ -631,6 +631,10 @@ All handlers use the `?` operator to propagate errors up to the `ProxyEngine`, w
 | `eth_gasPrice` | ProxyEngine | `forward_to_upstream` | No caching (volatile) |
 | `eth_getBalance` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
 | `eth_getCode` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
+| `eth_getTransactionCount` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
+| `eth_call` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
+| `eth_estimateGas` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
+| `eth_sendRawTransaction` | ProxyEngine | `forward_to_upstream` | No caching (sends a transaction) |
 | `net_version` | ProxyEngine | `forward_to_upstream` | No caching (static value) |
 | `web3_clientVersion` | ProxyEngine | `forward_to_upstream` | No caching (differs between providers) |
 

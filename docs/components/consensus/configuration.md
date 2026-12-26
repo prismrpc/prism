@@ -549,10 +549,10 @@ List of RPC methods that require consensus validation.
 - Methods where incorrect data has significant downstream impact
 
 **Methods to EXCLUDE** (never require consensus):
-- **Write methods**: `eth_sendRawTransaction`, `eth_sendTransaction` (NEVER send multiple times!)
+- **Sending**: `eth_sendRawTransaction` (Prism does not start with it in this list, because a transaction is sent to one provider)
 - **Chain metadata**: `eth_chainId`, `net_version` (static values)
 - **Current state**: `eth_blockNumber` (changes constantly, no benefit from consensus)
-- **Gas estimation**: `eth_estimateGas` (varies by node configuration)
+- **Gas estimation**: `eth_estimateGas` (differs between clients, so there is no penalty for it)
 
 **Example - Minimal**:
 ```toml
@@ -854,16 +854,13 @@ min_count = 3  # Cannot require more agreements than upstreams queried!
 ### Mistake 2: Including Write Methods
 
 ```toml
-#  DANGEROUS
+#  INVALID
 methods = [
-    "eth_sendRawTransaction"  # NEVER use consensus for writes!
+    "eth_sendRawTransaction"  # Prism does not start with this
 ]
 ```
 
-**Why**: Sending the same transaction to multiple upstreams can cause:
-- Double spending attempts
-- Wasted gas fees
-- Nonce conflicts
+**Why**: There is nothing to compare. The first upstream accepts the transaction, and the others may answer with an error such as "already known", because they got it from the network. A chain executes a signed transaction only once, so sending it twice does not cost anything, but the client could get a misleading error.
 
 **Fix**: Only include read methods
 

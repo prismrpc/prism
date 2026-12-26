@@ -57,6 +57,7 @@ rayon = { workspace = true }
 rand = { workspace = true }
 sqlx = { workspace = true }
 sha2 = { workspace = true }
+sha3 = { workspace = true }
 argon2 = { workspace = true }
 ring = { workspace = true }
 ahash = { workspace = true }

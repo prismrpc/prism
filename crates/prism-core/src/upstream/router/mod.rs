@@ -4,6 +4,7 @@
 //! with support for consensus, scoring, hedging, and response-time strategies.
 
 mod smart;
+mod transactions;
 
 pub use smart::SmartRouter;
 
@@ -231,7 +232,8 @@ impl RoutingContext {
 ///
 /// Supports extracting block numbers from:
 /// - `eth_getBlockByNumber`: first param is block number/tag
-/// - `eth_getBalance`, `eth_getCode`: second param is block number/tag
+/// - `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`:
+///   second param is block number/tag, or an object with `blockNumber`
 /// - `eth_getLogs`: `toBlock` from filter object (uses the higher bound)
 /// - `eth_getTransactionReceipt`, `eth_getTransactionByHash`: returns None (no block param)
 #[must_use]
@@ -243,7 +245,11 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
             let block_param = params.get(0).or_else(|| params.as_array()?.first())?;
             parse_block_param(block_param)
         }
-        "eth_getBalance" | "eth_getCode" => {
+        "eth_getBalance" |
+        "eth_getCode" |
+        "eth_getTransactionCount" |
+        "eth_call" |
+        "eth_estimateGas" => {
             let block_param = params.get(1).or_else(|| params.as_array()?.get(1))?;
             parse_block_param(block_param)
         }
@@ -261,14 +267,15 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
     }
 }
 
-/// Parses a block parameter value (hex string or tag) into a block number.
+/// Parses a block parameter value (hex string or tag, or an object with `blockNumber` as in
+/// EIP-1898) into a block number.
 ///
 /// Returns None for special tags like "latest", "pending", "earliest" since
 /// these don't require a specific block number from the upstream.
 fn parse_block_param(value: &serde_json::Value) -> Option<u64> {
     use crate::utils::BlockParameter;
 
-    let s = value.as_str()?;
+    let s = value.get("blockNumber").unwrap_or(value).as_str()?;
     BlockParameter::parse_number(s)
 }
 
@@ -330,5 +337,30 @@ pub fn may_exist_elsewhere(request: &JsonRpcRequest, response: &JsonRpcResponse,
             extract_requested_block(request).is_some_and(|number| number <= tip)
         }
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_requested_block_is_the_second_parameter() {
+        let requested = |method, block| {
+            extract_requested_block(&JsonRpcRequest::new(
+                method,
+                Some(json!([{}, block])),
+                json!(1),
+            ))
+        };
+        for method in ["eth_getBalance", "eth_getTransactionCount", "eth_call", "eth_estimateGas"] {
+            assert_eq!(requested(method, json!("0x10")), Some(16), "{method}");
+            assert_eq!(requested(method, json!({"blockNumber": "0x10"})), Some(16), "{method}");
+            assert_eq!(requested(method, json!({"blockHash": "0x10"})), None, "{method}");
+            assert_eq!(requested(method, json!("latest")), None, "{method}");
+            assert_eq!(requested(method, json!(null)), None, "{method}");
+        }
+        assert_eq!(requested("eth_sendRawTransaction", json!("0x10")), None);
     }
 }

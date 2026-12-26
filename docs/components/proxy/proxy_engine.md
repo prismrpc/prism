@@ -182,6 +182,10 @@ pub fn is_method_supported(method: &str) -> bool
 - `eth_getTransactionByHash` - Transaction lookup (cached)
 - `eth_getTransactionReceipt` - Transaction receipt (cached)
 - `eth_getCode` - Code of a contract
+- `eth_getTransactionCount` - Number of transactions of an account
+- `eth_call` - Call of a contract without a transaction
+- `eth_estimateGas` - Gas that a transaction needs
+- `eth_sendRawTransaction` - Sends a signed transaction
 
 **Implementation Note:**
 This method delegates to the centralized `is_method_allowed()` function in the types module, ensuring a single source of truth for method authorization.
@@ -382,8 +386,8 @@ match request.method.as_str() {
 - `eth_getTransactionByHash`: Transaction data caching
 - `eth_getTransactionReceipt`: Receipt caching
 
-**Generic Forwarding** (5 methods):
-- `net_version`, `eth_blockNumber`, `eth_chainId`, `eth_gasPrice`, `eth_getBalance`
+**Generic Forwarding** (all other methods):
+- For example `eth_blockNumber`, `eth_getBalance`, `eth_call` and `eth_sendRawTransaction`
 - No caching applied - always forwarded to upstream
 - Response marked with `CacheStatus::Miss`
 

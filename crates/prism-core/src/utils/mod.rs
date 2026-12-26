@@ -38,6 +38,7 @@ pub mod hex_buffer;
 pub mod json_file;
 pub mod json_hash;
 pub mod mask;
+pub mod transaction_hash;
 
 pub use block_param::{BlockParameter, BlockRef, BlockTag, ParseError as BlockParseError};
 pub use hex_buffer::{format_address, format_hash32, format_hex, format_hex_large, format_hex_u64};

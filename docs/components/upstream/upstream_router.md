@@ -70,6 +70,7 @@ With scoring and with response-time selection, a request that an upstream cannot
 | Timeout of other methods, such as `eth_call` or `eth_getLogs` | Yes | Score only. The upstream is avoided for 5 seconds, and a health check finds out if it still works |
 | HTTP 429, JSON-RPC `-32005` or messages about a rate limit | Yes | No. The upstream is avoided for 5 seconds, and its throttle rate rises |
 | Reverts and invalid parameters | No | No |
+| Rejected transactions: not enough funds, nonce too low, already known | No | No |
 | Data, ranges or methods that the upstream does not serve, such as "header not found", "missing trie node", "query returned more than 10000 results" or "method not found". The error code does not matter, because some providers use `-32600` or `-32602` for their limits | Yes | No |
 | Other JSON-RPC errors, for example that a provider wants an address in `eth_getLogs` | Yes | No |
 | Prism's own limit for concurrent requests | No | No |
@@ -85,6 +86,27 @@ Errors that depend on the request do not count towards the circuit breaker, beca
 An upstream that lags behind or lacks old data answers `null` for blocks, transactions and receipts that exist. If the answer to `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash` or `eth_getTransactionReceipt` is `null`, one other upstream is asked. It has 5 seconds. If it does not have the data either, fails or takes too long, the client gets `null`.
 
 Tags and blocks above the known chain tip are not looked up twice. With consensus, the setting for empty answers applies instead.
+
+### Transactions
+
+**Location**: `router/transactions.rs`
+
+Two requests have their own rules, whatever is configured for consensus, scoring and hedging. The reason is that a pending transaction is only known to the upstreams that got it.
+
+**`eth_sendRawTransaction`** is sent to one upstream. If this fails, it is sent to the next one, as described above. This is safe, because a chain executes a signed transaction only once. But if the first upstream accepted the transaction and only its answer was lost, the next one refuses it. Prism then finds out if this is an error for the client:
+
+| Result | Answer |
+|--------|--------|
+| "already known" | The hash of the transaction, as after a successful request |
+| "nonce too low" | The hash if any upstream has this transaction. Otherwise the error, because another transaction used the nonce |
+| All upstreams failed, for example with a timeout | The hash if any upstream has the transaction. Otherwise the error |
+| Other errors, such as "insufficient funds" | The error |
+
+So a client can send the same transaction again if it got no answer. Prism calculates the hash itself for the transaction types 0 to 4. For other types, which some chains have, the client gets the error of the upstream.
+
+Prism does not select upstreams for privacy: if one of them does not publish transactions, but others do, any of them can get the transaction. Blob transactions can exceed the limit of 1 MB for a request.
+
+**`eth_getTransactionCount` with `pending`** is sent to all healthy upstreams, and the client gets the highest number. An upstream that does not know the last transaction of the account yet would answer with a number that is too low, and the next transaction with this nonce would replace the last one or be refused. After the first answer, the others have 1 second. With other blocks, one upstream is asked.
 
 ## SmartRouter
 
@@ -375,7 +397,7 @@ Extracts the requested block number from a JSON-RPC request for block availabili
 
 **Supported Methods**:
 - `eth_getBlockByNumber` → First param (block number/tag)
-- `eth_getBalance`, `eth_getCode` → Second param (block number/tag)
+- `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas` → Second param (block number/tag, or an object with `blockNumber`)
 - `eth_getLogs` → `toBlock` from filter object (uses higher bound)
 - Other methods → Returns `None` (no block-specific filtering)
 

@@ -54,7 +54,11 @@ fn asks_for_moving_block(request: &JsonRpcRequest) -> bool {
     let block = match request.method.as_str() {
         "eth_blockNumber" => return true,
         "eth_getBlockByNumber" => param(0),
-        "eth_getBalance" | "eth_getCode" => param(1),
+        "eth_getBalance" |
+        "eth_getCode" |
+        "eth_getTransactionCount" |
+        "eth_call" |
+        "eth_estimateGas" => param(1),
         "eth_getLogs" => match param(0) {
             Some(filter) if filter.get("blockHash").is_some_and(|hash| !hash.is_null()) => {
                 return false;
@@ -426,7 +430,8 @@ impl ConsensusEngine {
     ///
     /// Correct upstreams see new blocks and transactions at different times. So there is no penalty
     /// for requests that depend on the latest, safe or finalized block, and none if one side does
-    /// not have a block, transaction or receipt that is new.
+    /// not have a block, transaction or receipt that is new. Gas estimates are no reason either,
+    /// because each client software estimates in its own way.
     async fn penalize(
         &self,
         result: &ConsensusResult,
@@ -436,7 +441,8 @@ impl ConsensusEngine {
     ) {
         if result.disagreeing_upstreams.is_empty() ||
             !matches!(result.metadata.selection_method, SelectionMethod::Consensus) ||
-            asks_for_moving_block(request)
+            asks_for_moving_block(request) ||
+            request.method == "eth_estimateGas"
         {
             return;
         }

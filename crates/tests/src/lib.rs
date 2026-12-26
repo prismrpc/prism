@@ -94,6 +94,9 @@ mod proxy_engine_tests;
 mod failover_tests;
 
 #[cfg(test)]
+mod transaction_tests;
+
+#[cfg(test)]
 mod reorg_tests;
 #[cfg(test)]
 mod replaced_block_tests;

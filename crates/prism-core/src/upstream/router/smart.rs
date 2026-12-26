@@ -30,7 +30,24 @@ const SECOND_OPINION_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Without consensus, a request that fails because of the upstream is sent to the next one, and one
 /// more upstream is asked if the first one does not have the block, transaction or receipt.
+///
+/// Transactions and the number of pending transactions are special, see
+/// [`Self::send_transaction`] and [`Self::highest_transaction_count`].
 pub struct SmartRouter;
+
+/// Why none of the upstreams answered a request.
+pub(super) struct Failure {
+    /// The most useful error.
+    pub(super) error: UpstreamError,
+    /// Whether an upstream may have done what was requested although it failed.
+    pub(super) is_outcome_unknown: bool,
+}
+
+impl From<Failure> for UpstreamError {
+    fn from(failure: Failure) -> Self {
+        failure.error
+    }
+}
 
 impl SmartRouter {
     /// Creates a new smart router.
@@ -91,17 +108,18 @@ impl SmartRouter {
         } else {
             UpstreamError::NoHealthyUpstreams
         };
-        Self::try_upstreams(request, candidates, error, ctx).await
+        Ok(Self::try_upstreams(request, candidates, error, ctx).await?)
     }
 
     /// Sends the request to these upstreams until one of them answers. If all of them fail, the
     /// others that also have the requested block are tried.
-    async fn try_upstreams(
+    pub(super) async fn try_upstreams(
         request: &JsonRpcRequest,
         mut candidates: Vec<Arc<UpstreamEndpoint>>,
         mut last_error: UpstreamError,
         ctx: &RoutingContext,
-    ) -> Result<JsonRpcResponse, UpstreamError> {
+    ) -> Result<JsonRpcResponse, Failure> {
+        let mut is_outcome_unknown = false;
         let start = Instant::now();
         let known = Self::names(&candidates);
         let mut has_searched = false;
@@ -131,13 +149,14 @@ impl SmartRouter {
                     }
                     // Nothing is sent if the circuit breaker is open, so that is not an attempt
                     attempts += usize::from(!matches!(e, UpstreamError::CircuitBreakerOpen));
+                    is_outcome_unknown |= e.is_outcome_unknown();
                     last_error = last_error.or_more_useful(e);
                 }
-                Err(e) => return Err(e),
+                Err(error) => return Err(Failure { error, is_outcome_unknown }),
             }
         }
 
-        Err(last_error)
+        Err(Failure { error: last_error, is_outcome_unknown })
     }
 
     fn names(upstreams: &[Arc<UpstreamEndpoint>]) -> Vec<Arc<str>> {
@@ -174,7 +193,7 @@ impl SmartRouter {
     /// The upstream applies its own timeout for the method. A second, shorter timeout here would
     /// cancel the request before the failure is recorded. After a timeout, a health check finds
     /// out if the upstream still works or if only this request was too expensive.
-    async fn send_to_upstream(
+    pub(super) async fn send_to_upstream(
         upstream: &Arc<UpstreamEndpoint>,
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
@@ -256,7 +275,7 @@ impl SmartRouter {
                 if others.is_empty() {
                     return Err(e);
                 }
-                Self::try_upstreams(request, others, e, ctx).await
+                Ok(Self::try_upstreams(request, others, e, ctx).await?)
             }
             result => result,
         }
@@ -315,6 +334,14 @@ impl SmartRouter {
         // Early validation - fail fast if no upstreams available
         if !ctx.has_healthy_upstreams().await {
             return Err(UpstreamError::NoHealthyUpstreams);
+        }
+
+        // These have their own rules, whatever is configured
+        if request.method == "eth_sendRawTransaction" {
+            return Self::send_transaction(request, ctx).await;
+        }
+        if Self::asks_for_pending_count(request) {
+            return Self::highest_transaction_count(request, ctx).await;
         }
 
         // Priority 1: Check if consensus is required for this method

@@ -1939,6 +1939,9 @@ mod tests {
             .with_writer(move || writer.clone())
             .with_ansi(false)
             .finish();
+        // With only one subscriber, `tracing` turns a message off for all threads if a test in a
+        // thread without a subscriber logs it first
+        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let config =
