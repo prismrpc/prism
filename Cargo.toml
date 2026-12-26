@@ -21,7 +21,6 @@ members = [
 [workspace.dependencies]
 arc-swap = "1.7"
 axum = "0.8.4"
-axum-server = "0.7.2"
 tower = { version = "0.5.2", features = ["limit", "timeout"] }
 tower-http = { version = "0.6.6", features = ["trace", "cors", "limit", "compression-gzip", "compression-br", "compression-zstd", "request-id"] }
 tokio = { version = "1", features = ["full"] }
@@ -43,7 +42,7 @@ once_cell = "1.19"
 parking_lot = "0.12"
 roaring = "0.11.2"
 dashmap = "6.1.0"
-lru = "0.16.0"
+lru = "0.18.2"
 hex = "0.4"
 md5 = "0.8.0"
 futures = "0.3.31"

@@ -20,7 +20,7 @@ use prism_core::{
         health::HealthChecker, manager::UpstreamManager, subscriptions::start_head_subscriptions,
     },
 };
-use rustls::crypto::{ring::default_provider, CryptoProvider};
+use rustls::crypto::{aws_lc_rs::default_provider, CryptoProvider};
 use server::{admin, middleware, router};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{

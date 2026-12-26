@@ -1,0 +1,10 @@
+# Checks the dependencies against the RustSec advisory database.
+# Run it with: cargo deny check advisories
+
+[advisories]
+yanked = "deny"
+# Remove an entry as soon as there is a version that Prism can use.
+ignore = [
+    { id = "RUSTSEC-2026-0459", reason = "SQLite reads stale memory if someone replaced the database file and its -wal file. Only Prism writes its API key database. The first sqlx with a fixed SQLite needs Rust 1.94" },
+    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, there is no fixed version" },
+]
