@@ -126,7 +126,7 @@ impl RoutingContext {
             if capable.is_empty() && may_exist {
                 capable.extend(Self::find_block(&upstreams, block).await);
             }
-            if capable.is_empty() && self.logs_of_known_block(request).is_some() {
+            if capable.is_empty() && self.logs_of_known_block(request).await.is_some() {
                 // They are not asked again before this time
                 tokio::time::sleep(HEIGHT_CHECK_INTERVAL).await;
                 capable.extend(Self::find_block(&upstreams, block).await);
@@ -146,15 +146,28 @@ impl RoutingContext {
     }
 
     /// Returns the last requested block if this is a request for logs and the block exists.
-    fn logs_of_known_block(&self, request: &JsonRpcRequest) -> Option<u64> {
-        extract_requested_block(request).filter(|block| {
-            request.method == "eth_getLogs" && *block <= self.chain_state.current_tip()
-        })
+    ///
+    /// The chain tip alone does not show this: it is rolled back if no working upstream has the
+    /// newest block for a while. So blocks that a failed upstream had also exist.
+    async fn logs_of_known_block(&self, request: &JsonRpcRequest) -> Option<u64> {
+        if request.method != "eth_getLogs" {
+            return None;
+        }
+        let block = extract_requested_block(request)?;
+        if block <= self.chain_state.current_tip() {
+            return Some(block);
+        }
+        for upstream in self.load_balancer.get_all_upstreams().iter() {
+            if upstream.can_serve_block(block).await {
+                return Some(block);
+            }
+        }
+        None
     }
 
     /// Returns the error for a request for which [`Self::get_capable_upstreams`] found nothing.
     pub(super) async fn unavailable_error(&self, request: &JsonRpcRequest) -> UpstreamError {
-        match self.logs_of_known_block(request) {
+        match self.logs_of_known_block(request).await {
             Some(block) if self.has_healthy_upstreams().await => UpstreamError::RpcError(
                 -32000,
                 format!("block {block} is not available from any provider yet, try again"),

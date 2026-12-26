@@ -852,6 +852,12 @@ async fn logs_of_a_block_that_no_working_provider_has_are_an_error() {
         }
         assert_eq!(behind.provider.requests(), 0);
 
+        // The health checks do this if no working provider has the newest block for a while
+        manager.get_scoring_engine().chain_state().force_update_tip_simple(1000).await;
+        let result = manager.send_request_auto(&logs_of(1005)).await;
+        assert!(matches!(result, Err(UpstreamError::RpcError(-32000, ..))), "{result:?}");
+        assert_eq!(behind.provider.requests(), 0);
+
         // Nobody can have logs of a block that does not exist yet
         let result = manager.send_request_auto(&logs_of(1006)).await.unwrap();
         assert_eq!(result.result, Some(json!([])));
