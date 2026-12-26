@@ -543,7 +543,7 @@ server/main.rs:27-163
 │   ┌─────────────────────────────────────────────────────────────────────────┐   │
 │   │                    HealthChecker (upstream/health.rs)                    │   │
 │   │                                                                          │   │
-│   │   - Runs at configurable interval (default: 30s)                         │   │
+│   │   - Runs at configurable interval (default: 60s)                         │   │
 │   │   - Calls eth_blockNumber on each upstream                               │   │
 │   │   - Compares the latest block with the known ones to find reorgs         │   │
 │   │   - Updates health status and metrics                                    │   │
