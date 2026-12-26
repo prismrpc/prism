@@ -171,6 +171,7 @@ pub fn is_method_supported(method: &str) -> bool
 
 **Allowed Methods List** (as of current implementation):
 - `net_version` - Network version identification
+- `web3_clientVersion` - Client of the provider that answers
 - `eth_blockNumber` - Current block number
 - `eth_chainId` - Chain ID
 - `eth_gasPrice` - Current gas price
@@ -180,6 +181,7 @@ pub fn is_method_supported(method: &str) -> bool
 - `eth_getLogs` - Event logs with advanced caching
 - `eth_getTransactionByHash` - Transaction lookup (cached)
 - `eth_getTransactionReceipt` - Transaction receipt (cached)
+- `eth_getCode` - Code of a contract
 
 **Implementation Note:**
 This method delegates to the centralized `is_method_allowed()` function in the types module, ensuring a single source of truth for method authorization.

@@ -118,6 +118,7 @@ mod tests {
         assert!(ProxyEngine::is_method_supported("eth_getLogs"));
         assert!(ProxyEngine::is_method_supported("eth_getTransactionByHash"));
         assert!(ProxyEngine::is_method_supported("net_version"));
+        assert!(ProxyEngine::is_method_supported("web3_clientVersion"));
 
         assert!(!ProxyEngine::is_method_supported("eth_unsupported"));
         assert!(!ProxyEngine::is_method_supported("debug_traceTransaction"));
@@ -128,6 +129,7 @@ mod tests {
     async fn test_all_allowed_methods() {
         let allowed_methods = [
             "net_version",
+            "web3_clientVersion",
             "eth_blockNumber",
             "eth_chainId",
             "eth_gasPrice",
