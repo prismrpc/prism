@@ -62,6 +62,7 @@ const REQUEST_MESSAGES: &[&str] = &[
     "missing trie node",
     "header not found",
     "block not found",
+    "beyond head block",
     "unknown block",
     "not available",
     "historical state",
@@ -545,6 +546,7 @@ mod tests {
         for (code, message) in [
             (-32000, "header not found"),
             (-32000, "Missing trie node 0f1c"),
+            (-32602, "request beyond head block: requested 5, head 4"),
             (-32000, "Block range is too large"),
             (-32005, "query returned more than 10000 results"),
             (-32603, "state is not available"),

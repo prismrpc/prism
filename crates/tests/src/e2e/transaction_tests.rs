@@ -1,4 +1,4 @@
-//! Tests for calls and transactions
+//! Tests for calls, transactions, fees and storage
 //!
 //! The transactions are signed in advance with the last account of the devnet, which nothing else
 //! uses. The first run after a reset of the devnet sends the transaction, and later runs send it
@@ -126,4 +126,36 @@ async fn test_eth_send_raw_transaction() {
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     assert!(message.contains("nonce too low"), "{message}");
+}
+
+#[tokio::test]
+async fn test_eth_fee_history() {
+    let client = setup().await;
+    for newest in ["latest", "0x2"] {
+        let history = request(&client, "eth_feeHistory", json!(["0x2", newest, [25, 75]])).await;
+        let history = history.unwrap();
+        // The base fee of the block after the range is included
+        assert_eq!(history["baseFeePerGas"].as_array().unwrap().len(), 3, "{newest}: {history}");
+        assert_eq!(history["reward"].as_array().unwrap().len(), 2, "{newest}: {history}");
+        if newest == "0x2" {
+            assert_eq!(history["oldestBlock"], "0x1");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_eth_max_priority_fee_per_gas() {
+    let client = setup().await;
+    let fee = request(&client, "eth_maxPriorityFeePerGas", json!([])).await.unwrap();
+    assert!(fee.as_str().is_some_and(|fee| fee.starts_with("0x")), "{fee}");
+}
+
+#[tokio::test]
+async fn test_eth_get_storage_at() {
+    let client = setup().await;
+    // An account without code has no storage
+    for block in [json!("latest"), json!("0x1"), json!({"blockNumber": "0x1"})] {
+        let word = request(&client, "eth_getStorageAt", json!([RECEIVER, "0x0", block])).await;
+        assert_eq!(word, Ok(json!(format!("0x{}", "0".repeat(64)))), "{block}");
+    }
 }

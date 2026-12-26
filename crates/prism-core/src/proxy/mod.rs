@@ -124,7 +124,7 @@ mod tests {
         assert!(!ProxyEngine::is_method_supported("debug_traceTransaction"));
     }
 
-    /// Tests all allowed methods for completeness
+    /// Tests the methods that read data
     #[tokio::test]
     async fn test_all_allowed_methods() {
         let allowed_methods = [
@@ -140,6 +140,9 @@ mod tests {
             "eth_getTransactionByHash",
             "eth_getTransactionReceipt",
             "eth_getCode",
+            "eth_getStorageAt",
+            "eth_feeHistory",
+            "eth_maxPriorityFeePerGas",
         ];
 
         for method in allowed_methods {

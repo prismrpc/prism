@@ -1,4 +1,5 @@
-//! Integration tests for sending transactions, counting them and calling contracts.
+//! Integration tests for sending transactions, counting them, calling contracts, and for fees and
+//! storage.
 
 use axum::{http::StatusCode, routing::post, Json, Router};
 use prism_core::{
@@ -250,5 +251,22 @@ async fn reverts_reach_the_client_with_their_data() {
             other => panic!("expected the revert, got {other:?}"),
         }
         assert!(b.requests.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn next_provider_is_asked_if_one_has_no_answer_about_fees_or_storage() {
+    let beyond = Answer::Error(-32602, "request beyond head block: requested 5, head 4", json!({}));
+    for (method, params, error) in [
+        ("eth_maxPriorityFeePerGas", json!([]), Answer::Error(-32601, "not offered", Value::Null)),
+        ("eth_feeHistory", json!(["0x1", "latest", [50]]), beyond),
+        ("eth_getStorageAt", json!([HASH, "0x0", "latest"]), refused("missing trie node")),
+    ] {
+        let a = Node::start(&[(method, error)]).await;
+        let b = Node::start(&[(method, Answer::Result(json!("0x1")))]).await;
+        let request = JsonRpcRequest::new(method, Some(params), json!(1));
+        let response = manager(&[&a, &b]).send_request_auto(&request).await.unwrap();
+        assert_eq!(response.result, Some(json!("0x1")), "{method}");
+        assert_eq!((a.count(method), b.count(method)), (1, 1), "{method}");
     }
 }
