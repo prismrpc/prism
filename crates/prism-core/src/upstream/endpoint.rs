@@ -4,7 +4,7 @@ use std::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Mutex, RwLock};
 
@@ -19,7 +19,7 @@ use crate::{
     },
 };
 
-use super::errors::UpstreamError;
+use super::{errors::UpstreamError, router::extract_block_number};
 
 /// Result of a health check with block number information.
 #[derive(Debug, Clone)]
@@ -46,6 +46,12 @@ const HEALTH_CACHE_TTL_MS: u64 = 100;
 /// How long an upstream is avoided, if there are others, after it reported a rate limit or took
 /// too long for an expensive request.
 const PAUSE_MS: u64 = 5_000;
+
+/// How long an answer to [`UpstreamEndpoint::has_block`] is valid.
+const HEIGHT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long [`UpstreamEndpoint::has_block`] waits for the upstream.
+const HEIGHT_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Milliseconds since the Unix epoch.
 fn now_ms() -> u64 {
@@ -84,6 +90,10 @@ pub struct UpstreamEndpoint {
     avoid_until: AtomicU64,
     /// Requests that failed because of this upstream
     failed_requests: AtomicU64,
+    /// Highest block that this upstream is known to have. Also raised by new heads and answers
+    height: Arc<AtomicU64>,
+    /// When the upstream was last asked for its height by [`Self::has_block`]
+    last_height_check: Mutex<Option<Instant>>,
 }
 
 impl UpstreamEndpoint {
@@ -101,7 +111,9 @@ impl UpstreamEndpoint {
             .for_upstream(Arc::clone(&config.name)),
         );
 
-        let websocket_handler = WebSocketHandler::new(config.clone(), http_client.clone());
+        let height = Arc::new(AtomicU64::new(0));
+        let websocket_handler = WebSocketHandler::new(config.clone(), http_client.clone())
+            .with_height(Arc::clone(&height));
 
         Self {
             weight: AtomicU32::new(config.weight),
@@ -117,6 +129,8 @@ impl UpstreamEndpoint {
             health_cache_time: AtomicU64::new(0),
             avoid_until: AtomicU64::new(0),
             failed_requests: AtomicU64::new(0),
+            height,
+            last_height_check: Mutex::new(None),
         }
     }
 
@@ -230,7 +244,7 @@ impl UpstreamEndpoint {
 
         // The wait for other requests says nothing about how fast the upstream is
         let permit = self.http_client.wait_for_permit(&self.config.url).await?;
-        let start_time = std::time::Instant::now();
+        let start_time = Instant::now();
         let response_bytes = match self
             .http_client
             .send_with_permit(permit, &self.config.url, bytes::Bytes::from(body), timeout)
@@ -264,6 +278,9 @@ impl UpstreamEndpoint {
 
         self.update_health(true, response_time).await;
         self.circuit_breaker.on_success().await;
+        if let Some(block) = extract_block_number(request, &json_response) {
+            self.height.fetch_max(block, Ordering::Relaxed);
+        }
         Ok(json_response)
     }
 
@@ -298,7 +315,7 @@ impl UpstreamEndpoint {
             return Err(UpstreamError::CircuitBreakerOpen);
         }
 
-        let start_time = std::time::Instant::now();
+        let start_time = Instant::now();
 
         let response_bytes = match self
             .http_client
@@ -425,7 +442,7 @@ impl UpstreamEndpoint {
     /// This is the actual health check implementation, separated from the singleflight
     /// coordination in `health_check_with_block_number`.
     async fn do_health_check(&self) -> (bool, Option<u64>) {
-        let start_time = std::time::Instant::now();
+        let start_time = Instant::now();
 
         if !self.circuit_breaker.can_execute().await {
             let mut health = self.health.write().await;
@@ -451,6 +468,9 @@ impl UpstreamEndpoint {
                         u64::from_str_radix(hex_str, 16).ok()
                     })
                 });
+
+                // The chain can also have become shorter
+                self.height.store(latest_block_number.unwrap_or(0), Ordering::Relaxed);
 
                 let finalized_block_number = self.query_finalized_block().await;
 
@@ -646,8 +666,8 @@ impl UpstreamEndpoint {
     /// Checks if this upstream can serve the requested block number.
     ///
     /// Compares the requested block against the upstream's latest known block number
-    /// from health checks. Returns `false` if the upstream is behind the requested block
-    /// or if block information is unavailable.
+    /// from health checks, new heads and answers. Returns `false` if the upstream is behind the
+    /// requested block or if block information is unavailable.
     ///
     /// # Arguments
     /// * `block_number` - The block number that needs to be served
@@ -655,15 +675,39 @@ impl UpstreamEndpoint {
     /// # Returns
     /// `true` if the upstream can serve this block, `false` otherwise
     pub async fn can_serve_block(&self, block_number: u64) -> bool {
-        let health = self.health.read().await;
-
         // If we don't have latest block info, we can't determine availability
-        let Some(latest_block) = health.latest_block else {
-            return false;
-        };
+        block_number <= self.height.load(Ordering::Relaxed) ||
+            self.health
+                .read()
+                .await
+                .latest_block
+                .is_some_and(|latest| block_number <= latest)
+    }
 
-        // Upstream can serve the block if it's at or beyond the requested block
-        block_number <= latest_block
+    /// Like [`Self::can_serve_block`], but asks the upstream if it is not known to have the block.
+    ///
+    /// The health checks run too rarely to know about the newest blocks. An upstream is not asked
+    /// again right after it has answered.
+    pub(super) async fn has_block(self: &Arc<Self>, block_number: u64) -> bool {
+        if self.can_serve_block(block_number).await {
+            return true;
+        }
+        // Other requests for the same block wait here for the answer
+        let mut last_check = self.last_height_check.lock().await;
+        if self.can_serve_block(block_number).await {
+            return true;
+        }
+        if last_check.is_some_and(|last| last.elapsed() < HEIGHT_CHECK_INTERVAL) {
+            return false;
+        }
+        let request = JsonRpcRequest::new("eth_blockNumber", None, serde_json::json!(1));
+        if tokio::time::timeout(HEIGHT_CHECK_TIMEOUT, self.send(&request)).await.is_err() {
+            // Finds out if the upstream still works
+            let upstream = Arc::clone(self);
+            tokio::spawn(async move { upstream.health_check().await });
+        }
+        *last_check = Some(Instant::now());
+        self.can_serve_block(block_number).await
     }
 
     /// Returns the timeout duration for a given RPC method.
@@ -688,7 +732,7 @@ impl UpstreamEndpoint {
     /// the upstream is marked unhealthy.
     async fn update_health(&self, success: bool, response_time_ms: u64) {
         let mut health = self.health.write().await;
-        health.last_check = std::time::Instant::now();
+        health.last_check = Instant::now();
         health.response_time_ms = Some(response_time_ms);
 
         if success {

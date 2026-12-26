@@ -23,7 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `eth_getLogs` requests for an address or topic with more than `max_bitmap_entries` logs in 1000 blocks are answered from the cache. They were always sent to a provider. On mainnet this affected `Transfer` events after about 500 cached blocks
 * Batches with more requests than `max_concurrent_requests` (100 by default) are answered completely. Many of their requests failed with "too many concurrent requests to upstreams", and so did requests of other clients at the same time. One batch now uses at most half of the limit, and the rest of it waits
 * Data of a block that a reorg replaced is not cached anymore if a provider lags behind, or if the reorg happens while a request is running. `eth_getLogs` could answer with logs of the replaced block, also for a wrong address, and receipts, transactions and blocks could be outdated
-* If a provider does not answer a request because of its own limits, up to two others are asked. For example, some accept `eth_getLogs` only with an address, or only for small ranges. The client used to get the error although another provider would have answered
+* `eth_getLogs` requests for the newest blocks are sent to a provider that has them. One that was a bit behind could answer with an empty list, so that a client missed events. If the provider with the requested block fails, others that got the block after their last health check are tried as well
+* If a provider does not answer a request because of its own limits or does not offer the method, up to two others are asked. For example, some accept `eth_getLogs` only with an address, or only for small ranges. The client used to get the error although another provider would have answered
 
 ### Security
 * Updated dependencies with known vulnerabilities, among them the libraries for TLS, HTTP/2 and JSON

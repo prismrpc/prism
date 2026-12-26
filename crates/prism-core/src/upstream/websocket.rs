@@ -1,7 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
@@ -197,6 +197,8 @@ pub struct WebSocketHandler {
     failure_tracker: Arc<RwLock<WebSocketFailureTracker>>,
     timeouts: Timeouts,
     subscribed: AtomicBool,
+    /// Highest block that the upstream has announced, shared with its endpoint
+    height: Arc<AtomicU64>,
 }
 
 impl WebSocketHandler {
@@ -209,7 +211,14 @@ impl WebSocketHandler {
             failure_tracker: Arc::new(RwLock::new(WebSocketFailureTracker::default())),
             timeouts: Timeouts::default(),
             subscribed: AtomicBool::new(false),
+            height: Arc::default(),
         }
+    }
+
+    /// Raises this height when the upstream announces a new head.
+    pub(super) fn with_height(mut self, height: Arc<AtomicU64>) -> Self {
+        self.height = height;
+        self
     }
 
     /// Returns whether there is a connection with a confirmed subscription.
@@ -561,6 +570,8 @@ impl WebSocketHandler {
             tracing::warn!(upstream = %self.config.name, "no valid block number and hash found");
             return None;
         };
+        // Before the tip moves, so that requests for the new block find an upstream
+        self.height.fetch_max(head.number, Ordering::Relaxed);
         Self::process_head(head, cache_manager, reorg_manager, &self.config.name).await;
 
         if !reorg_manager.validate_block_hash(head.number, head.hash) {

@@ -10,7 +10,7 @@ use thiserror::Error;
 /// - Request errors are forwarded to clients without upstream penalties
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RpcErrorCategory {
-    /// Client errors: invalid request, method not found, invalid params.
+    /// Client errors: invalid request, invalid params.
     /// These are NOT the upstream's fault - don't penalize.
     ClientError,
     /// Provider/server errors: internal error, server error.
@@ -24,7 +24,8 @@ pub enum RpcErrorCategory {
     /// Execution errors (reverts, out of gas, etc.) - client's transaction issue.
     ExecutionError,
     /// Errors that depend on what was requested: a block or state the upstream does not have, a
-    /// range or result that is too large, and server errors that Prism does not recognize.
+    /// range or result that is too large, a method the upstream does not offer, and server errors
+    /// that Prism does not recognize.
     /// Clients can cause them at will, so they must not penalize the upstream.
     RequestError,
 }
@@ -98,10 +99,11 @@ impl RpcErrorCategory {
     /// Classifies a JSON-RPC error code and message into a category.
     ///
     /// Providers use the server error range (-32000 to -32099) and codes of their own for very
-    /// different errors, so the message decides. Errors that are not recognized count as
-    /// [`Self::RequestError`]: many of them can be caused by a client on purpose, which must not
-    /// take an upstream out of rotation. An upstream that only returns errors is still noticed by
-    /// its health checks.
+    /// different errors, so the message decides. It also does for invalid requests (-32600 and
+    /// -32602), because some providers report their limits with these codes. Errors that are not
+    /// recognized count as [`Self::RequestError`]: many of them can be caused by a client on
+    /// purpose, which must not take an upstream out of rotation. An upstream that only returns
+    /// errors is still noticed by its health checks.
     #[must_use]
     pub fn from_code_and_message(code: i32, message: &str) -> Self {
         Self::recognize(code, message).unwrap_or(Self::RequestError)
@@ -111,7 +113,8 @@ impl RpcErrorCategory {
     pub(super) fn recognize(code: i32, message: &str) -> Option<Self> {
         match code {
             -32700 => return Some(Self::ParseError),
-            -32602..=-32600 => return Some(Self::ClientError),
+            // Prism only sends methods that it knows, so this upstream does not offer one of them
+            -32601 => return Some(Self::RequestError),
             // Geth uses code 3 for reverts that contain data
             3 => return Some(Self::ExecutionError),
             429 => return Some(Self::RateLimit),
@@ -122,13 +125,16 @@ impl RpcErrorCategory {
         let contains = |parts: &[&str]| parts.iter().any(|part| message.contains(part));
 
         // The order matters: the reason of a revert is chosen by the contract, and some
-        // providers use the code for rate limits (-32005) also for results that are too large
+        // providers use the codes for rate limits (-32005) and invalid requests also for ranges
+        // and results that are too large
         if contains(EXECUTION_MESSAGES) {
             Some(Self::ExecutionError)
         } else if contains(RATE_LIMIT_MESSAGES) {
             Some(Self::RateLimit)
         } else if contains(REQUEST_MESSAGES) {
             Some(Self::RequestError)
+        } else if matches!(code, -32602 | -32600) {
+            Some(Self::ClientError)
         } else if code == -32005 {
             Some(Self::RateLimit)
         } else if code == -32603 || contains(PROVIDER_MESSAGES) {
@@ -531,6 +537,9 @@ mod tests {
             UpstreamError::RpcError(-32005, "limit exceeded".into(), None),
             UpstreamError::RpcError(-32016, "over rate limit".into(), None),
             UpstreamError::RpcError(-32701, "Please specify an address".into(), None),
+            UpstreamError::RpcError(-32602, "Log response size exceeded".into(), None),
+            UpstreamError::RpcError(-32600, "limited to a 10 block range".into(), None),
+            UpstreamError::RpcError(-32601, "method not found".into(), None),
         ] {
             assert!(error.should_try_next_upstream(), "{error:?}");
         }
@@ -539,7 +548,8 @@ mod tests {
             UpstreamError::ConcurrencyLimit("limit".into()),
             UpstreamError::NoHealthyUpstreams,
             UpstreamError::HttpError(400, String::new()),
-            UpstreamError::RpcError(-32601, "method not found".into(), None),
+            UpstreamError::RpcError(-32600, "invalid request".into(), None),
+            UpstreamError::RpcError(-32602, "invalid argument 0".into(), None),
             UpstreamError::RpcError(3, "execution reverted".into(), None),
         ] {
             assert!(!error.should_try_next_upstream(), "{error:?}");

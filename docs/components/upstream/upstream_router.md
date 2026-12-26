@@ -30,7 +30,9 @@ The `RoutingContext` aggregates all dependencies needed for routing decisions, a
 
 **Location**: Lines 61-81
 
-Returns healthy upstreams filtered by block availability if the request targets a specific block number. Falls back to all healthy upstreams if block-specific filtering returns empty (prevents spurious errors during reorgs). Upstreams that should be avoided at the moment come last, see [Failover](#failover).
+Returns healthy upstreams filtered by block availability if the request targets a specific block number. The height of an upstream comes from health checks, new heads and its answers.
+
+If no upstream is known to have a block that should exist, all of them are asked with `eth_blockNumber`, at most twice per second, and the first one that has it is used. An upstream that lags behind would answer `eth_getLogs` with an empty list instead of an error. If none has the block, all healthy upstreams are returned (prevents spurious errors during reorgs). Upstreams that should be avoided at the moment come last, see [Failover](#failover).
 
 ```rust
 let capable = ctx.get_capable_upstreams(request).await;
@@ -55,6 +57,7 @@ if !ctx.has_healthy_upstreams().await {
 With scoring and with response-time selection, a request that an upstream cannot answer is sent to the next one. Clients only see an error if all attempts fail.
 
 - At most 3 upstreams are tried for one request, each of them once
+- If the request is about a certain block, the upstreams that are known to have it come first. If they fail, the others are asked for their height, and those that have the block by now are tried as well
 - Each upstream has its own timeout for the method, see [Upstream Endpoint](./upstream_endpoint_health.md#single-request). After 45 seconds, no further upstream is tried
 - If all attempts fail, the client gets the last error. An error about data or ranges that an upstream does not serve is preferred, because the client can react to it, for example with a smaller range
 
@@ -66,8 +69,8 @@ With scoring and with response-time selection, a request that an upstream cannot
 | Timeout of a cheap method, such as `eth_blockNumber` or `eth_getBlockByNumber` | Yes | Yes |
 | Timeout of other methods, such as `eth_call` or `eth_getLogs` | Yes | Score only. The upstream is avoided for 5 seconds, and a health check finds out if it still works |
 | HTTP 429, JSON-RPC `-32005` or messages about a rate limit | Yes | No. The upstream is avoided for 5 seconds, and its throttle rate rises |
-| Reverts, invalid parameters, unknown methods | No | No |
-| Data or ranges that the upstream does not serve, such as "header not found", "missing trie node" or "query returned more than 10000 results" | Yes | No |
+| Reverts and invalid parameters | No | No |
+| Data, ranges or methods that the upstream does not serve, such as "header not found", "missing trie node", "query returned more than 10000 results" or "method not found". The error code does not matter, because some providers use `-32600` or `-32602` for their limits | Yes | No |
 | Other JSON-RPC errors, for example that a provider wants an address in `eth_getLogs` | Yes | No |
 | Prism's own limit for concurrent requests | No | No |
 
