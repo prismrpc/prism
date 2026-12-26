@@ -1,0 +1,254 @@
+//! Integration tests for sending transactions, counting them and calling contracts.
+
+use axum::{http::StatusCode, routing::post, Json, Router};
+use prism_core::{
+    chain::ChainState,
+    types::{JsonRpcRequest, UpstreamConfig},
+    upstream::{
+        errors::UpstreamError, hedging::HedgeConfig, UpstreamManager, UpstreamManagerBuilder,
+    },
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+
+/// The signed example transaction of EIP-155, and its hash.
+const TRANSACTION: &str =
+    "0xf86c098504a817c800825208943535353535353535353535353535353535353535880de0b6b3a764000080\
+     25a028ef61340bd939bc2195fe537567866003e1a15d3c71ff63e1590620aa636276a067cbe9d8997f761aec\
+     b703304b3800ccf555c9f3dc64214b297fb1966a3b6d83";
+const HASH: &str = "0x33469b22e9f636356c4160a87eb19df52b7412e8eac32a4a55ffe88ea8350788";
+
+/// What a [`Node`] answers to one method.
+#[derive(Clone)]
+enum Answer {
+    Result(Value),
+    /// A JSON-RPC error with this code, message and data.
+    Error(i32, &'static str, Value),
+    /// HTTP 500, which does not tell if the request was processed.
+    Broken,
+    /// A result after this many milliseconds.
+    Slow(u64, Value),
+}
+
+/// A provider with a fixed answer for each method. Everything else is unknown (`null`).
+struct Node {
+    url: String,
+    /// The methods of the requests it got.
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Node {
+    async fn start(answers: &[(&'static str, Answer)]) -> Self {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let (log, answers) = (Arc::clone(&requests), answers.to_vec());
+        let app = Router::new().route(
+            "/",
+            post(move |Json(request): Json<Value>| {
+                let method = request["method"].as_str().unwrap().to_string();
+                let answer = answers.iter().find(|(name, _)| *name == method);
+                let answer = answer.map_or(Answer::Result(Value::Null), |(_, a)| a.clone());
+                log.lock().unwrap().push(method);
+                async move {
+                    let mut body = json!({"jsonrpc": "2.0", "id": request["id"]});
+                    match answer {
+                        Answer::Result(result) => body["result"] = result,
+                        Answer::Slow(ms, result) => {
+                            tokio::time::sleep(Duration::from_millis(ms)).await;
+                            body["result"] = result;
+                        }
+                        Answer::Error(code, message, data) => {
+                            body["error"] = json!({"code": code, "message": message, "data": data});
+                        }
+                        Answer::Broken => return (StatusCode::INTERNAL_SERVER_ERROR, Json(body)),
+                    }
+                    (StatusCode::OK, Json(body))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        Self { url, requests }
+    }
+
+    /// A provider that only answers `eth_sendRawTransaction`.
+    async fn sending(answer: Answer) -> Self {
+        Self::start(&[("eth_sendRawTransaction", answer)]).await
+    }
+
+    /// Returns how often the provider got this method.
+    fn count(&self, method: &str) -> usize {
+        self.requests.lock().unwrap().iter().filter(|name| *name == method).count()
+    }
+}
+
+fn refused(message: &'static str) -> Answer {
+    Answer::Error(-32000, message, Value::Null)
+}
+
+/// Creates a manager with these providers. The first one is preferred.
+fn manager(nodes: &[&Node]) -> UpstreamManager {
+    manager_with(nodes, UpstreamManagerBuilder::new())
+}
+
+fn manager_with(nodes: &[&Node], builder: UpstreamManagerBuilder) -> UpstreamManager {
+    let manager = builder
+        .chain_state(Arc::new(ChainState::new()))
+        .concurrency_limit(100)
+        .build()
+        .unwrap();
+    for (node, name) in nodes.iter().zip('a'..) {
+        manager.add_upstream(UpstreamConfig {
+            url: node.url.clone(),
+            name: Arc::from(name.to_string()),
+            chain_id: 1,
+            weight: 1,
+            timeout_seconds: 5,
+            supports_websocket: false,
+            ws_url: None,
+            circuit_breaker_threshold: 10,
+            circuit_breaker_timeout_seconds: 60,
+        });
+    }
+    manager
+}
+
+/// Sends the transaction, and returns the hash or the message of the error.
+async fn send(manager: &UpstreamManager) -> Result<Value, String> {
+    let request =
+        JsonRpcRequest::new("eth_sendRawTransaction", Some(json!([TRANSACTION])), json!("id-1"));
+    match manager.send_request_auto(&request).await {
+        Ok(response) => {
+            assert_eq!(*response.id, json!("id-1"));
+            Ok(response.result.unwrap())
+        }
+        Err(UpstreamError::RpcError(_, message, _)) => Err(message),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+async fn transaction_count(manager: &UpstreamManager, block: &str) -> Value {
+    let params = json!(["0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f", block]);
+    let request = JsonRpcRequest::new("eth_getTransactionCount", Some(params), json!(1));
+    manager.send_request_auto(&request).await.unwrap().result.unwrap()
+}
+
+#[tokio::test]
+async fn transaction_is_sent_to_one_provider_even_with_hedging() {
+    let slow = Answer::Slow(400, json!(HASH));
+    let (a, b) = (Node::sending(slow.clone()).await, Node::sending(slow).await);
+    let hedging =
+        HedgeConfig { enabled: true, min_delay_ms: 1, max_delay_ms: 5, ..HedgeConfig::default() };
+    let manager = manager_with(&[&a, &b], UpstreamManagerBuilder::new().hedge_config(hedging));
+
+    for _ in 0..3 {
+        // Hedging needs to know how fast the providers are
+        for name in ["a", "b"] {
+            manager.get_hedge_executor().record_latency(name, 1);
+        }
+        assert_eq!(send(&manager).await, Ok(json!(HASH)));
+    }
+    assert_eq!(a.count("eth_sendRawTransaction") + b.count("eth_sendRawTransaction"), 3);
+}
+
+#[tokio::test]
+async fn known_transaction_is_a_success() {
+    for message in
+        ["already known", "AlreadyKnown", "Known transaction", "ALREADY_EXISTS: already known"]
+    {
+        let (a, b) = (Node::sending(refused(message)).await, Node::sending(Answer::Broken).await);
+        assert_eq!(send(&manager(&[&a, &b])).await, Ok(json!(HASH)), "{message}");
+        assert_eq!(b.requests.lock().unwrap().len(), 0);
+    }
+}
+
+#[tokio::test]
+async fn transaction_whose_answer_was_lost_is_a_success() {
+    let a = Node::sending(Answer::Broken).await;
+    let b = Node::sending(refused("already known")).await;
+    assert_eq!(send(&manager(&[&a, &b])).await, Ok(json!(HASH)));
+    assert_eq!(b.count("eth_sendRawTransaction"), 1);
+}
+
+#[tokio::test]
+async fn used_nonce_is_a_success_only_for_the_same_transaction() {
+    let too_low = || ("eth_sendRawTransaction", refused("nonce too low: next nonce 10"));
+    let a = Node::start(&[too_low()]).await;
+    let without = Node::start(&[]).await;
+    let found = ("eth_getTransactionByHash", Answer::Result(json!({"hash": HASH})));
+    let with = Node::start(&[found]).await;
+
+    // Another transaction used the nonce
+    let result = send(&manager(&[&a, &without])).await;
+    assert_eq!(result, Err("nonce too low: next nonce 10".to_string()));
+    assert_eq!(without.count("eth_getTransactionByHash"), 1);
+
+    // This transaction is in a block already, which only one of the providers knows
+    assert_eq!(send(&manager(&[&a, &without, &with])).await, Ok(json!(HASH)));
+    assert_eq!(with.count("eth_sendRawTransaction"), 0);
+}
+
+#[tokio::test]
+async fn accepted_transaction_is_found_if_all_providers_fail() {
+    let found = ("eth_getTransactionByHash", Answer::Result(json!({"hash": HASH})));
+    let a = Node::start(&[("eth_sendRawTransaction", Answer::Broken), found]).await;
+    let b = Node::sending(Answer::Broken).await;
+    assert_eq!(send(&manager(&[&a, &b])).await, Ok(json!(HASH)));
+
+    let c = Node::sending(Answer::Broken).await;
+    assert!(send(&manager(&[&b, &c])).await.unwrap_err().starts_with("HTTP error"));
+}
+
+#[tokio::test]
+async fn rejected_transaction_is_not_sent_again() {
+    for message in
+        ["insufficient funds for gas * price + value", "replacement transaction underpriced"]
+    {
+        let (a, b) = (Node::sending(refused(message)).await, Node::start(&[]).await);
+        assert_eq!(send(&manager(&[&a, &b])).await, Err(message.to_string()));
+        assert!(b.requests.lock().unwrap().is_empty(), "{message}");
+    }
+}
+
+#[tokio::test]
+async fn pending_count_is_the_highest_of_all_providers() {
+    let count = |answer| [("eth_getTransactionCount", answer)];
+    let a = Node::start(&count(Answer::Result(json!("0x9")))).await;
+    let b = Node::start(&count(Answer::Slow(100, json!("0x10")))).await;
+    let c = Node::start(&count(Answer::Broken)).await;
+    let d = Node::start(&count(Answer::Slow(4_000, json!("0xff")))).await;
+    let manager = manager(&[&a, &b, &c, &d]);
+
+    let start = Instant::now();
+    assert_eq!(transaction_count(&manager, "pending").await, json!("0x10"));
+    assert!(start.elapsed() < Duration::from_secs(3), "waited for a slow provider");
+
+    // Other blocks do not depend on pending transactions
+    let count_all = || -> usize {
+        [&a, &b, &c, &d].iter().map(|node| node.count("eth_getTransactionCount")).sum()
+    };
+    let before = count_all();
+    assert_eq!(transaction_count(&manager, "latest").await, json!("0x9"));
+    assert_eq!(count_all(), before + 1);
+}
+
+#[tokio::test]
+async fn reverts_reach_the_client_with_their_data() {
+    for method in ["eth_call", "eth_estimateGas"] {
+        let data = json!("0x08c379a0");
+        let revert = Answer::Error(3, "execution reverted: rate limit", data.clone());
+        let (a, b) = (Node::start(&[(method, revert)]).await, Node::start(&[]).await);
+        let request = JsonRpcRequest::new(method, Some(json!([{}, "latest"])), json!(1));
+        match manager(&[&a, &b]).send_request_auto(&request).await {
+            Err(UpstreamError::RpcError(3, message, returned)) => {
+                assert_eq!(message, "execution reverted: rate limit");
+                assert_eq!(returned, Some(data));
+            }
+            other => panic!("expected the revert, got {other:?}"),
+        }
+        assert!(b.requests.lock().unwrap().is_empty());
+    }
+}

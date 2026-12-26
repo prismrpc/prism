@@ -215,6 +215,11 @@ impl ConsensusConfig {
         if let Some(method) = self.methods.iter().find(|method| !is_method_allowed(method)) {
             return Err(format!("consensus.methods contains '{method}', which is not supported"));
         }
+        if self.methods.iter().any(|method| method == "eth_sendRawTransaction") {
+            return Err("consensus.methods must not contain 'eth_sendRawTransaction', because a \
+                        transaction is sent to one provider"
+                .to_string());
+        }
         Ok(())
     }
 

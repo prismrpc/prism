@@ -355,7 +355,7 @@ pub enum ValidationError {
 - **Context**: Contains the disallowed method name
 - **Security**: Allowlist enforcement prevents unauthorized RPC access
 - **Allowed Methods**: See Configuration section below
-- **Example**: `MethodNotAllowed("eth_sendTransaction")` prevents write operations
+- **Example**: `MethodNotAllowed("eth_sendTransaction")`, because a provider would have to sign the transaction
 
 #### `InvalidBlockParameter(String)`
 - **Trigger**: Block parameter is neither a valid tag nor valid hex number
@@ -617,6 +617,10 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getCode",
+    "eth_getTransactionCount",
+    "eth_call",
+    "eth_estimateGas",
+    "eth_sendRawTransaction",
 ];
 ```
 **File Reference:** `crates/prism-core/src/types.rs`
@@ -635,6 +639,14 @@ pub const ALLOWED_METHODS: &[&str] = &[
 **Account Queries (Read-Only):**
 - `eth_getBalance`: Get ETH balance for address
 - `eth_getCode`: Get code of a contract
+- `eth_getTransactionCount`: Get number of transactions, which is the next nonce
+
+**Contract Calls (Read-Only):**
+- `eth_call`: Call a contract without a transaction
+- `eth_estimateGas`: Estimate the gas of a transaction
+
+**Sending:**
+- `eth_sendRawTransaction`: Send a transaction that the client has signed
 
 **Block Queries (Cacheable):**
 - `eth_getBlockByNumber`: Get block by number or tag
@@ -648,8 +660,7 @@ pub const ALLOWED_METHODS: &[&str] = &[
 - `eth_getLogs`: Get event logs with filter
 
 **Notably Excluded (Security):**
-- `eth_sendTransaction`: Write operation, not supported
-- `eth_sendRawTransaction`: Write operation, not supported
+- `eth_sendTransaction`: The provider would have to sign, not supported
 - `eth_sign`: Signing operation, not supported
 - `personal_*`: Account management, not supported
 - `debug_*`: Debug namespace, not supported

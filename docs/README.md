@@ -220,6 +220,10 @@ See [config.md](components/config/config.md) for complete configuration referenc
 - `eth_gasPrice`
 - `eth_getBalance`
 - `eth_getCode`
+- `eth_getTransactionCount` - With `pending`, all providers are asked, and the highest number counts
+- `eth_call`
+- `eth_estimateGas`
+- `eth_sendRawTransaction` - Sent to one provider, and to the next one if that fails. See [Transactions](components/upstream/upstream_router.md#transactions)
 
 ## Metrics & Observability
 
