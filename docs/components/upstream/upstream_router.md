@@ -398,6 +398,8 @@ Extracts the requested block number from a JSON-RPC request for block availabili
 **Supported Methods**:
 - `eth_getBlockByNumber` → First param (block number/tag)
 - `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas` → Second param (block number/tag, or an object with `blockNumber`)
+- `eth_getStorageAt` → Third param (the same)
+- `eth_feeHistory` → Second param (newest block of the range)
 - `eth_getLogs` → `toBlock` from filter object (uses higher bound)
 - Other methods → Returns `None` (no block-specific filtering)
 

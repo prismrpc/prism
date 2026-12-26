@@ -60,6 +60,9 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "eth_call",
     "eth_estimateGas",
     "eth_sendRawTransaction",
+    "eth_feeHistory",
+    "eth_maxPriorityFeePerGas",
+    "eth_getStorageAt",
 ];
 
 /// Pre-computed `HashSet` for O(1) method lookups

@@ -621,6 +621,9 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "eth_call",
     "eth_estimateGas",
     "eth_sendRawTransaction",
+    "eth_feeHistory",
+    "eth_maxPriorityFeePerGas",
+    "eth_getStorageAt",
 ];
 ```
 **File Reference:** `crates/prism-core/src/types.rs`
@@ -635,10 +638,13 @@ pub const ALLOWED_METHODS: &[&str] = &[
 **Chain State (Read-Only):**
 - `eth_blockNumber`: Current block height
 - `eth_gasPrice`: Current gas price estimate
+- `eth_maxPriorityFeePerGas`: Suggested tip for a transaction
+- `eth_feeHistory`: Base fees and tips of a range of blocks
 
 **Account Queries (Read-Only):**
 - `eth_getBalance`: Get ETH balance for address
 - `eth_getCode`: Get code of a contract
+- `eth_getStorageAt`: Get a storage slot of a contract
 - `eth_getTransactionCount`: Get number of transactions, which is the next nonce
 
 **Contract Calls (Read-Only):**
