@@ -179,6 +179,7 @@ First release that is not a pre-release. Read the behavior changes before you up
 * `config test-upstreams` of the CLI accepted error messages and web pages as working providers, and did not notice the wrong chain
 * `/admin/system/info` showed a wrong maximum batch size and WebSocket support that does not exist, and `/admin/system/settings` a `keepAliveTimeout` that does not exist
 * Empty `eth_getLogs` answers from the cache count as cache hits, and the admin API shows the hit rate of `eth_getLogs`. It was always 0
+* When an address or a topic had more than `max_bitmap_entries` logs in 1,000 blocks, each further log wrote an error to the log, thousands within minutes for busy tokens. There is now one warning
 
 ## [Version 0.1.0-alpha.4](https://github.com/prismrpc/prism/releases/tag/v0.1.0-alpha.4)
 

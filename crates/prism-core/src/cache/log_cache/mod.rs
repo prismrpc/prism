@@ -1857,6 +1857,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_overflow_is_logged_once_per_index_and_chunk() {
+        #[derive(Clone, Default)]
+        struct Output(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Output {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("not poisoned").write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Output::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let config =
+            LogCacheConfig { safety_depth: 0, max_bitmap_entries: 2, ..Default::default() };
+        let cache = LogCache::new(&config).expect("valid test config");
+        for first_block in [100, 1100] {
+            let blocks: Vec<u64> = (first_block..first_block + 10).collect();
+            insert_logs_for_blocks(&cache, &blocks, [1u8; 20], Some([7u8; 32])).await;
+        }
+
+        let output =
+            String::from_utf8(output.0.lock().expect("not poisoned").clone()).expect("valid UTF-8");
+        let address = format!("address=0x{} ", "01".repeat(20));
+        let topic = format!("topic=0x{} ", "07".repeat(32));
+        for expected in ["address index is full", "topic index is full", &address, &topic] {
+            assert_eq!(output.matches(expected).count(), 2, "{expected}:\n{output}");
+        }
+    }
+
+    #[tokio::test]
     async fn test_pruning_drops_filter_coverage_and_overflow_marks_of_old_chunks() {
         let config =
             LogCacheConfig { safety_depth: 0, max_bitmap_entries: 2, ..Default::default() };
