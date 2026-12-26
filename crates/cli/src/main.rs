@@ -12,7 +12,7 @@ use commands::{
 };
 
 #[derive(Parser)]
-#[command(name = "prism-cli")]
+#[command(name = "prism-cli", version)]
 #[command(about = "Prism CLI - Comprehensive management tool for the Prism RPC Aggregator")]
 struct Cli {
     #[command(subcommand)]

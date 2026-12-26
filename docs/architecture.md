@@ -758,15 +758,17 @@ api_key_middleware (middleware/auth.rs:89-117)
 
 ## Supported RPC Methods
 
-Defined in `types.rs:5-16`:
+`ALLOWED_METHODS` in `types.rs`:
 
 | Method | Handler | Cacheable |
 |--------|---------|-----------|
 | `net_version` | Forward to upstream | No |
+| `web3_clientVersion` | Forward to upstream | No |
 | `eth_blockNumber` | Forward to upstream | No |
 | `eth_chainId` | Forward to upstream | No |
 | `eth_gasPrice` | Forward to upstream | No |
 | `eth_getBalance` | Forward to upstream | No |
+| `eth_getCode` | Forward to upstream | No |
 | `eth_getBlockByHash` | BlocksHandler | Yes (BlockCache) |
 | `eth_getBlockByNumber` | BlocksHandler | Yes (BlockCache) |
 | `eth_getLogs` | LogsHandler | Yes (LogCache, partial support) |
