@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+* Prism asks its providers for answers compressed with gzip, and unpacks them. Blocks, receipts and logs arrive much smaller, and nothing has to be configured. Providers that do not compress work as before
+
 ## [Released]
 
 ## [Version 0.3.0](https://github.com/prismrpc/prism/releases/tag/v0.3.0)

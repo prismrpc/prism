@@ -184,6 +184,7 @@ let client = HttpClient::with_config(config)?;
 - **Connect timeout**: 5 seconds
 - **Overall request timeout**: 45 seconds
 - **HTTP/2 adaptive window**: Enabled for better flow control
+- **Compression**: Requests ask for gzip (`Accept-Encoding: gzip`), and answers are unpacked while they are read. Answers without compression work as well
 - **TLS**: Rustls (memory-safe, no OpenSSL)
 - **Redirect policy**: None (don't follow redirects)
 - **User agent**: `rpc-aggregator/0.1.0`

@@ -4,7 +4,7 @@
 //! provider is taken out of rotation, and that errors caused by the request itself do not count
 //! against the provider.
 
-use axum::{http::StatusCode, routing::post, Json, Router};
+use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 use prism_core::{
     chain::ChainState,
     metrics::MetricsCollector,
@@ -37,6 +37,8 @@ pub(crate) enum Answer {
     RpcError(u16, i32, &'static str),
     /// Only an HTTP status, without a JSON-RPC body.
     Status(u16),
+    /// A body that is said to be compressed with gzip, but is not.
+    BrokenGzip,
     /// Never answers.
     Hang,
     /// Answers everything but `eth_call`.
@@ -75,6 +77,9 @@ impl Provider {
                             }),
                         ),
                         Answer::Status(status) => (status, json!("no JSON-RPC response")),
+                        Answer::BrokenGzip => {
+                            return ([("content-encoding", "gzip")], "not gzip").into_response();
+                        }
                         Answer::HangOnCalls if request["method"] != "eth_call" => {
                             (200, json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}))
                         }
@@ -84,7 +89,7 @@ impl Provider {
                         }
                         Answer::Hang | Answer::HangOnCalls => std::future::pending().await,
                     };
-                    (StatusCode::from_u16(status).unwrap(), Json(body))
+                    (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
                 }
             }),
         );
@@ -164,6 +169,7 @@ async fn failed_request_goes_to_the_next_provider() {
         Answer::Status(401),
         Answer::Status(404),
         Answer::RpcError(200, -32603, "Internal error"),
+        Answer::BrokenGzip,
     ] {
         let (a, b) = (Provider::start(failure).await, Provider::start(ok()).await);
         let manager = manager(&[&a, &b]);
@@ -306,6 +312,7 @@ async fn errors_of_the_provider_open_its_breaker() {
         Answer::Status(401),
         Answer::RpcError(200, -32603, "Internal error"),
         Answer::RpcError(200, -32000, "internal server error"),
+        Answer::BrokenGzip,
     ] {
         let a = Provider::start(failure).await;
         let endpoint = a.endpoint();

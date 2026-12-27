@@ -696,4 +696,60 @@ mod tests {
         };
         assert_eq!(text, format!("{}... (truncated)", "a".repeat(255)));
     }
+
+    const PLAIN: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
+
+    /// [`PLAIN`] after gzip.
+    const COMPRESSED: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xabV\xca*\xce\xcf+*HV\xb2R\
+        2\xd23P\xd2Q\xcaLQ\xb22\xd4Q*J-.\xcd)\x01\x8a\x1aT\x18*\xd5\x02\x00\xc0#\xc3\xed'\x00\x00\x00";
+
+    /// Sends a request to a provider that answers with this body. It has to ask for gzip.
+    async fn answer_to_request(
+        client: &HttpClient,
+        encoding: Option<&str>,
+        body: &[u8],
+    ) -> Result<bytes::Bytes, UpstreamError> {
+        let mut server = mockito::Server::new_async().await;
+        let mut mock = server
+            .mock("POST", "/")
+            .match_header("accept-encoding", "gzip")
+            .with_body(body)
+            .expect(1);
+        if let Some(encoding) = encoding {
+            mock = mock.with_header("content-encoding", encoding);
+        }
+        let mock = mock.create_async().await;
+
+        let result = client
+            .send_request(&server.url(), bytes::Bytes::from("{}"), Duration::from_secs(5))
+            .await;
+        mock.assert_async().await;
+        result
+    }
+
+    #[tokio::test]
+    async fn test_answers_can_be_compressed() {
+        let client = HttpClient::new().expect("valid test client");
+        for (encoding, body) in [(Some("gzip"), COMPRESSED), (None, PLAIN)] {
+            let answer = answer_to_request(&client, encoding, body).await;
+            assert_eq!(answer.expect("readable answer"), PLAIN, "{encoding:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_broken_compressed_answer() {
+        let mut wrong_checksum = COMPRESSED.to_vec();
+        wrong_checksum[COMPRESSED.len() - 8] ^= 1;
+        let truncated = &COMPRESSED[..COMPRESSED.len() / 2];
+
+        let client = HttpClient::new().expect("valid test client");
+        for body in [truncated, &wrong_checksum, PLAIN] {
+            let result = answer_to_request(&client, Some("gzip"), body).await;
+            let Err(error) = result else {
+                panic!("expected an error, got {result:?}");
+            };
+            assert_eq!(error.to_string(), "Connection failed: response decode error");
+            assert!(error.should_try_next_upstream());
+        }
+    }
 }
