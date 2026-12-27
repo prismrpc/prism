@@ -152,13 +152,14 @@ impl UpstreamManagerBuilder {
         self
     }
 
-    /// Uses the hedging, scoring and consensus settings of the application, and its limit for the
-    /// size of responses.
+    /// Uses the hedging, scoring, consensus and verification settings of the application, and its
+    /// limit for the size of responses.
     #[must_use]
     pub fn routing_config(self, config: &AppConfig) -> Self {
         self.hedge_config(config.hedging.clone())
             .scoring_config(config.scoring.clone())
             .consensus_config(config.consensus.clone())
+            .verification_config(config.verification.clone())
             .max_response_size(config.max_response_size())
     }
 

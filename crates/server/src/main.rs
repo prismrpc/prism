@@ -451,6 +451,7 @@ mod tests {
             hedging: prism_core::upstream::HedgeConfig::default(),
             scoring: prism_core::upstream::ScoringConfig::default(),
             consensus: prism_core::upstream::ConsensusConfig::default(),
+            verification: prism_core::verification::VerificationConfig::default(),
             admin: AdminConfig::default(),
             unknown_settings: Vec::new(),
         }
@@ -734,6 +735,7 @@ mod tests {
         config.scoring.top_n = 7;
         config.consensus.enabled = true;
         config.consensus.max_count = 5;
+        config.verification.strict = true;
 
         let (shutdown_tx, _) = broadcast::channel(1);
         let services = init_core_services(&config, &shutdown_tx).expect("services");
@@ -745,6 +747,7 @@ mod tests {
         assert_eq!((scoring.enabled, scoring.top_n), (true, 7));
         let consensus = manager.get_consensus_config().await;
         assert_eq!((consensus.enabled, consensus.max_count), (true, 5));
+        assert_eq!(manager.get_verification_config(), config.verification);
     }
 
     #[tokio::test]
