@@ -400,13 +400,25 @@ impl ConsensusEngine {
                 Some((Arc::clone(name), quorum::answer_of_error(error, &request.id)?))
             })
             .collect();
+        // If a failure is an error, the results of the others still show the outcome
+        let is_strict = matches!(config.failure_behavior, FailureBehavior::ReturnError);
+        let other_results: Vec<_> = if is_strict && any_failed {
+            let answered = |(name, result): &(Arc<str>, Result<JsonRpcResponse, _>)| {
+                Some((Arc::clone(name), result.as_ref().ok()?.clone()))
+            };
+            results.iter().flatten().filter_map(answered).collect()
+        } else {
+            Vec::new()
+        };
         let mut answers = match validation::process_query_results(results, &config) {
             Ok((answers, _)) => answers,
             Err(e) => {
-                let groups = quorum::group_responses(errors, None);
-                let is_agreed = groups.iter().any(|group| group.count >= config.min_count);
-                Self::record_outcome(request, &groups, is_agreed, scoring_engine);
-                return Err(e);
+                let answers = other_results.into_iter().chain(errors).collect();
+                let agreed = Self::evaluate_failure(request, answers, config, scoring_engine);
+                return Err(match e {
+                    UpstreamError::ConsensusFailure(_) => e,
+                    e => agreed.unwrap_or(e),
+                });
             }
         };
         answers.extend(errors);
@@ -459,6 +471,27 @@ impl ConsensusEngine {
             return Err(UpstreamError::RpcError(error.code, error.message, error.data));
         }
         Ok(result)
+    }
+
+    /// Records the outcome of a query without a result, or with a failure that is an error.
+    ///
+    /// Returns the error that enough upstreams agree on, if there is one.
+    fn evaluate_failure(
+        request: &JsonRpcRequest,
+        answers: Vec<(Arc<str>, JsonRpcResponse)>,
+        mut config: ConsensusConfig,
+        scoring_engine: &ScoringEngine,
+    ) -> Option<UpstreamError> {
+        // This one never returns an error itself
+        config.dispute_behavior = DisputeBehavior::AcceptAnyValid;
+        let result = quorum::find_consensus(answers, &config, &request.method, |_| 0.0).ok();
+        let is_agreed = result.as_ref().is_some_and(|result| {
+            matches!(result.metadata.selection_method, SelectionMethod::Consensus)
+        });
+        let groups = result.as_ref().map_or(&[][..], |result| &result.metadata.response_groups);
+        Self::record_outcome(request, groups, is_agreed, scoring_engine);
+        let error = result.filter(|_| is_agreed)?.response.error?;
+        Some(UpstreamError::RpcError(error.code, error.message, error.data))
     }
 
     /// Returns the upstreams in the order in which they should be asked.

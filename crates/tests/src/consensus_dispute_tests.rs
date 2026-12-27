@@ -788,17 +788,37 @@ impl Write for Log {
     }
 }
 
+impl Log {
+    /// Keeps the warnings and errors of this thread until the guard is dropped.
+    fn start() -> (Self, tracing::subscriber::DefaultGuard) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        (log, tracing::subscriber::set_default(subscriber))
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+/// Checks how often there was this outcome for `eth_getBlockByNumber`.
+fn assert_outcome(metrics: &MetricsCollector, outcome: &str, count: usize) {
+    let metrics = metrics.get_prometheus_metrics();
+    let line = format!(
+        r#"rpc_consensus_queries_total{{method="eth_getBlockByNumber",outcome="{outcome}"}} {count}"#
+    );
+    assert!(metrics.contains(&line), "{line} is missing in:\n{metrics}");
+}
+
 #[tokio::test]
 async fn conflicts_are_logged_and_counted() {
     let metrics = MetricsCollector::new().unwrap();
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::WARN)
-        .with_ansi(false)
-        .with_writer(move || writer.clone())
-        .finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let (log, _guard) = Log::start();
 
     let (one, two) = (json!({"hash": "0x1"}), json!({"hash": "0x2"}));
     for (request, results, outcome) in [
@@ -807,17 +827,13 @@ async fn conflicts_are_logged_and_counted() {
         (block(100), vec![one.clone()], "too_few"),
         (block(100), vec![one, two.clone(), Value::Null], "conflict"),
     ] {
-        assert!(log.0.lock().unwrap().is_empty(), "only conflicts are logged");
+        assert_eq!(log.text(), "", "only conflicts are logged");
         let setup = Setup::at_tip(&answers(&results), config()).await;
         let _ = setup.query(request).await;
-        let line = format!(
-            r#"rpc_consensus_queries_total{{method="eth_getBlockByNumber",outcome="{outcome}"}} 1"#
-        );
-        let metrics = metrics.get_prometheus_metrics();
-        assert!(metrics.contains(&line), "{line} is missing in:\n{metrics}");
+        assert_outcome(&metrics, outcome, 1);
     }
 
-    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    let log = log.text();
     assert!(log.contains("eth_getBlockByNumber"), "{log}");
     assert!(log.contains(r#"[["a"], ["b"], ["c"]]"#), "{log}");
     assert!(!log.contains("0x64") && !log.contains("127.0.0.1"), "{log}");
@@ -930,5 +946,57 @@ async fn an_upstream_is_left_out_after_repeated_disputes() {
         let result = setup.query(request.clone()).await.expect("two upstreams agree");
         assert_eq!(result.total_queried, asked, "{:?}", request.params);
         assert_eq!(setup.requests(), [3, 3, asked]);
+    }
+}
+
+/// The client gets an error because of the failure, but the other answers can still be compared.
+#[tokio::test]
+async fn the_outcome_is_counted_if_a_failure_is_an_error() {
+    let metrics = MetricsCollector::new().unwrap();
+    let (log, _guard) = Log::start();
+    let config = ConsensusConfig { failure_behavior: FailureBehavior::ReturnError, ..config() };
+    let (one, two) = (|| Answer::Result(json!("0x1")), || Answer::Result(json!("0x2")));
+    for (answers, outcome) in [
+        (vec![one(), one(), Answer::Status(401)], "agreed"),
+        (vec![one(), Answer::Status(401)], "too_few"),
+        (vec![one(), two(), Answer::Status(401)], "conflict"),
+    ] {
+        assert!(!log.text().contains("contradict"), "{}", log.text());
+        let setup = Setup::at_tip(&answers, config.clone()).await;
+        let result = setup.query(block(100)).await;
+        assert!(matches!(result, Err(UpstreamError::ConsensusFailure(_))), "{result:?}");
+        assert_outcome(&metrics, outcome, 1);
+        assert!(setup.error_rate("b") < 1.0 || outcome == "too_few");
+    }
+    assert!(log.text().contains(r#"[["a"], ["b"]]"#), "{}", log.text());
+}
+
+#[tokio::test]
+async fn an_agreed_revert_wins_against_other_errors() {
+    let with_text = |code: i32, message: &str| {
+        Answer::Error(json!({"code": code, "message": message, "data": "0x08c379a0"}))
+    };
+    let (one, two) = (with_text(3, "execution reverted: a"), with_text(-32000, "Reverted"));
+    let out_of_gas = || Answer::RpcError(200, -32000, "out of gas");
+    let strict = ConsensusConfig { failure_behavior: FailureBehavior::ReturnError, ..config() };
+    for (answers, config, expected) in [
+        (vec![refusal(), one.clone(), two.clone()], config(), "execution reverted: a"),
+        (vec![one.clone(), refusal(), two.clone()], config(), "execution reverted: a"),
+        (vec![refusal(), refusal(), two.clone(), one.clone()], config(), "Reverted"),
+        (vec![refusal(), one.clone(), two.clone()], strict.clone(), "execution reverted: a"),
+        // Without an agreement, it is the most common error
+        (vec![refusal(), refusal(), one.clone()], config(), "missing trie node"),
+        (vec![out_of_gas(), out_of_gas(), one.clone(), two.clone()], config(), "out of gas"),
+        // A failure comes first if it is an error
+        (vec![Answer::Status(401), one, two], strict, "1 of 3 upstreams failed"),
+    ] {
+        let setup = Setup::at_tip(&answers, config).await;
+        let message = match setup.query(call_at_fixed_block()).await {
+            Err(
+                UpstreamError::RpcError(_, message, _) | UpstreamError::ConsensusFailure(message),
+            ) => message,
+            other => panic!("expected an error, got {other:?}"),
+        };
+        assert_eq!(message, expected);
     }
 }
