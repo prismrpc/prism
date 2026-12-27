@@ -20,7 +20,10 @@ pub struct ConsensusConfig {
     #[serde(default)]
     pub enabled: bool,
 
-    /// Maximum upstreams to query (default: 3)
+    /// How many upstreams are asked at first (default: 3)
+    ///
+    /// Others are only asked if one of these fails or refuses the request, or if they do not
+    /// agree.
     #[serde(default = "default_max_count")]
     pub max_count: usize,
 

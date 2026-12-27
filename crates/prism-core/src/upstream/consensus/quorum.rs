@@ -156,6 +156,13 @@ impl<'a> Votes<'a> {
             .0 += 1;
     }
 
+    /// Returns how many more upstreams have to agree with the largest group, at least one. Without
+    /// any answer, the request itself is the problem, and further upstreams do not help.
+    pub(super) fn missing_for_agreement(&self) -> usize {
+        let most = self.groups.values().map(|(count, _)| *count).max();
+        most.map_or(0, |most| self.config.min_count.saturating_sub(most).max(1))
+    }
+
     /// Returns `true` if a group has won, whatever the upstreams answer that are still missing.
     pub(super) fn is_decided(&self, missing: usize) -> bool {
         self.groups.iter().any(|(hash, (count, response_type))| {

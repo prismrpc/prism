@@ -29,21 +29,25 @@ const HASH: &str = "0x0000000000000000000000000000000000000000000000000000000000
 struct Setup {
     engine: ConsensusEngine,
     scoring: Arc<ScoringEngine>,
+    providers: Vec<Provider>,
     upstreams: Vec<Arc<UpstreamEndpoint>>,
 }
 
 impl Setup {
     async fn new(answers: &[Answer], config: ConsensusConfig) -> Self {
         let http_client = Arc::new(HttpClient::new().unwrap());
-        let mut upstreams = Vec::new();
+        let (mut providers, mut upstreams) = (Vec::new(), Vec::new());
         for (answer, name) in answers.iter().zip('a'..) {
-            let config = Provider::start(answer.clone()).await.config(&name.to_string());
+            let provider = Provider::start(answer.clone()).await;
+            let config = provider.config(&name.to_string());
             upstreams.push(Arc::new(UpstreamEndpoint::new(config, Arc::clone(&http_client))));
+            providers.push(provider);
         }
         let scoring = ScoringConfig { min_samples: 1, ..ScoringConfig::default() };
         Self {
             engine: ConsensusEngine::new(config),
             scoring: Arc::new(ScoringEngine::new(scoring, Arc::new(ChainState::new()))),
+            providers,
             upstreams,
         }
     }
@@ -53,6 +57,11 @@ impl Setup {
         let setup = Self::new(answers, config).await;
         let _ = setup.scoring.chain_state().update_tip_simple(TIP).await;
         setup
+    }
+
+    /// Returns how many requests each upstream got.
+    fn requests(&self) -> Vec<usize> {
+        self.providers.iter().map(Provider::requests).collect()
     }
 
     async fn query(&self, request: JsonRpcRequest) -> Result<ConsensusResult, UpstreamError> {
@@ -553,4 +562,89 @@ async fn an_agreed_revert_does_not_wait_for_the_others() {
     let start = Instant::now();
     assert!(matches!(setup.query(call()).await, Err(UpstreamError::RpcError(3, ..))));
     assert!(start.elapsed() < Duration::from_millis(950), "took {:?}", start.elapsed());
+}
+
+/// Asks as many upstreams at first as have to agree. The others are only asked if necessary.
+fn two_at_first() -> ConsensusConfig {
+    ConsensusConfig { max_count: 2, ..config() }
+}
+
+#[tokio::test]
+async fn upstreams_that_fail_or_refuse_are_replaced() {
+    let good = Answer::Result(json!("0x1"));
+    for failure in [refusal(), Answer::Status(401), Answer::RpcError(200, -32005, "rate limit")] {
+        let answers = [failure.clone(), failure, good.clone(), good.clone(), good.clone()];
+        let config = ConsensusConfig { max_count: 3, ..config() };
+        let setup = Setup::at_tip(&answers, config).await;
+        let result = setup.query(receipt()).await.expect("two upstreams agree");
+        assert!(result.consensus_achieved);
+        assert_eq!(result.response.result, Some(json!("0x1")));
+        assert!(setup.requests()[2..4].iter().all(|requests| *requests == 1));
+    }
+}
+
+#[tokio::test]
+async fn others_are_asked_if_there_is_no_agreement() {
+    for (values, asked) in [
+        (["0x1", "0x2", "0x1", "0x1"], [1, 1, 1, 0]),
+        (["0x1", "0x2", "0x3", "0x3"], [1, 1, 1, 1]),
+        (["0x1", "0x1", "0x2", "0x2"], [1, 1, 0, 0]),
+    ] {
+        let answers = answers(&values.map(|value| json!(value)));
+        let setup = Setup::at_tip(&answers, two_at_first()).await;
+        let result = setup.query(receipt()).await.expect("two upstreams agree");
+        assert!(result.consensus_achieved, "{values:?}");
+        assert_eq!(result.agreement_count, 2, "{values:?}");
+        assert_eq!(setup.requests(), asked, "{values:?}");
+    }
+
+    // As many as are missing are asked at once
+    let config = ConsensusConfig { max_count: 3, min_count: 3, ..config() };
+    let values = ["0x1", "0x2", "0x3", "0x1", "0x1", "0x1"];
+    let setup = Setup::at_tip(&answers(&values.map(|value| json!(value))), config).await;
+    let result = setup.query(receipt()).await.expect("three upstreams agree");
+    assert_eq!(result.agreement_count, 3);
+    assert_eq!(setup.requests(), [1, 1, 1, 1, 1, 0]);
+}
+
+#[tokio::test]
+async fn others_are_not_asked_if_that_does_not_help() {
+    let one = || Answer::Result(json!("0x1"));
+    let two = || Answer::Result(json!("0x2"));
+    let gas_price = || JsonRpcRequest::new("eth_gasPrice", Some(json!([])), json!(1));
+    let invalid = || Answer::RpcError(200, -32602, "invalid argument");
+    let strict =
+        || ConsensusConfig { failure_behavior: FailureBehavior::ReturnError, ..two_at_first() };
+    for (what, request, answers, config, asked) in [
+        ("estimates always differ", gas_price(), [one(), two(), one()], two_at_first(), [1, 1, 0]),
+        ("a failure is replaced", gas_price(), [one(), refusal(), one()], two_at_first(), [1; 3]),
+        ("invalid", receipt(), [invalid(), invalid(), one()], two_at_first(), [1, 1, 0]),
+        ("a failure is final", receipt(), [one(), refusal(), one()], strict(), [1, 1, 0]),
+        ("strict", receipt(), [one(), two(), one()], strict(), [1, 1, 0]),
+    ] {
+        let setup = Setup::at_tip(&answers, config).await;
+        let _ = setup.query(request).await;
+        assert_eq!(setup.requests(), asked, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn upstreams_are_asked_in_the_order_of_their_score() {
+    for (enabled, asked) in [(false, [1, 1, 0, 0]), (true, [0, 0, 1, 1])] {
+        let setup = Setup::at_tip(&vec![Answer::Result(json!("0x1")); 4], two_at_first()).await;
+        // Nothing is known about `d`, which has to be asked to get a score
+        for (name, errors) in [("a", 20), ("b", 10), ("c", 0)] {
+            setup.scoring.record_block_number(name, TIP).await;
+            for _ in 0..errors {
+                setup.scoring.record_error(name);
+            }
+            for _ in errors..50 {
+                setup.scoring.record_success(name, 5);
+            }
+        }
+        let scoring = ScoringConfig { enabled, ..setup.scoring.get_config() };
+        setup.scoring.update_config(scoring);
+        setup.query(receipt()).await.expect("all agree");
+        assert_eq!(setup.requests(), asked, "scoring: {enabled}");
+    }
 }

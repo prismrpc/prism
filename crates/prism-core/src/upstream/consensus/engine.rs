@@ -301,11 +301,11 @@ impl ConsensusEngine {
                 LowParticipantsBehavior::AcceptAvailable => {}
             }
         }
-        upstreams.truncate(config.max_count);
+        let upstreams = Self::by_preference(upstreams, scoring_engine);
 
         debug!(
             method = %request.method,
-            upstream_count = upstreams.len(),
+            upstream_count = upstreams.len().min(config.max_count),
             "executing consensus query"
         );
 
@@ -353,11 +353,38 @@ impl ConsensusEngine {
         Ok(result)
     }
 
+    /// Returns the upstreams in the order in which they should be asked.
+    ///
+    /// Those that should be avoided at the moment come last. If scoring is enabled, a better score
+    /// comes first. Upstreams without a score come before the others, so that they can get one.
+    fn by_preference(
+        upstreams: Vec<Arc<UpstreamEndpoint>>,
+        scoring_engine: &ScoringEngine,
+    ) -> Vec<Arc<UpstreamEndpoint>> {
+        let score = |upstream: &UpstreamEndpoint| {
+            let is_enabled = scoring_engine.is_enabled();
+            let score = is_enabled.then(|| scoring_engine.get_score(&upstream.config().name));
+            score.flatten().map_or(f64::INFINITY, |score| score.composite_score)
+        };
+        let mut rated: Vec<_> = upstreams
+            .into_iter()
+            .map(|upstream| (upstream.should_be_avoided(), score(&upstream), upstream))
+            .collect();
+        rated.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)));
+        rated.into_iter().map(|(_, _, upstream)| upstream).collect()
+    }
+
     /// Queries multiple upstreams in parallel.
+    ///
+    /// Asks the first `max_count` upstreams. The others are reserves: one of them is asked for each
+    /// upstream that fails or refuses the request, and as many as could decide the result if there
+    /// is no agreement after all answers. More answers do not help if any failure is an error, or
+    /// if each upstream has its own answer, see [`is_estimate`].
     ///
     /// Waits for all answers, but not longer than the configured timeout, and only for
     /// [`STRAGGLER_WAIT`] once the missing answers cannot change the result anymore. The result is
-    /// `None` for upstreams that did not answer by then, and has the order of the upstreams.
+    /// `None` for upstreams that did not answer by then. It has the order of the upstreams, and
+    /// ends with the last one that was asked.
     async fn query_upstreams(
         request: &Arc<JsonRpcRequest>,
         upstreams: &[Arc<UpstreamEndpoint>],
@@ -368,37 +395,53 @@ impl ConsensusEngine {
             tokio::time::Instant::now() + Duration::from_secs(config.timeout_seconds);
 
         let mut queries = JoinSet::new();
-        for (index, upstream) in upstreams.iter().enumerate() {
-            let request = Arc::clone(request);
-            let upstream = Arc::clone(upstream);
-            let scoring_engine = Arc::clone(scoring_engine);
-            queries.spawn(async move {
-                (index, Self::query_upstream(&upstream, &request, &scoring_engine).await)
-            });
-        }
+        let mut results = Vec::with_capacity(upstreams.len());
+        let ask = |count: usize, queries: &mut JoinSet<_>, results: &mut Vec<_>| {
+            for upstream in upstreams.iter().skip(results.len()).take(count) {
+                let index = results.len();
+                results.push(None);
+                let request = Arc::clone(request);
+                let upstream = Arc::clone(upstream);
+                let scoring_engine = Arc::clone(scoring_engine);
+                queries.spawn(async move {
+                    (index, Self::query_upstream(&upstream, &request, &scoring_engine).await)
+                });
+            }
+        };
+        ask(config.max_count, &mut queries, &mut results);
 
-        let mut results: Vec<_> = upstreams.iter().map(|_| None).collect();
         let mut votes = quorum::Votes::new(config, &request.method);
+        // With `ReturnError`, every missing answer can still turn the result into an error
+        let accepts_failures = !matches!(config.failure_behavior, FailureBehavior::ReturnError);
 
         while let Ok(Some(finished)) = tokio::time::timeout_at(deadline, queries.join_next()).await
         {
-            let Ok((index, result)) = finished else { continue };
-            match &result {
-                Ok(response) => votes.add(response),
-                Err(e) => {
-                    if let Some(answer) = quorum::answer_of_error(e, &request.id) {
-                        votes.add(&answer);
+            let mut has_failed = false;
+            if let Ok((index, result)) = finished {
+                match &result {
+                    Ok(response) => votes.add(response),
+                    Err(e) => {
+                        if let Some(answer) = quorum::answer_of_error(e, &request.id) {
+                            votes.add(&answer);
+                        }
+                        has_failed = e.should_try_next_upstream(&request.method);
                     }
                 }
+                results[index] = Some((Arc::clone(&upstreams[index].config().name), result));
             }
-            results[index] = Some((Arc::clone(&upstreams[index].config().name), result));
 
-            // With `ReturnError`, every missing answer can still turn the result into an error
-            if votes.is_decided(queries.len()) &&
-                !matches!(config.failure_behavior, FailureBehavior::ReturnError)
-            {
-                deadline = deadline.min(tokio::time::Instant::now() + STRAGGLER_WAIT);
+            if !accepts_failures {
+                continue;
             }
+            if votes.is_decided(queries.len()) {
+                deadline = deadline.min(tokio::time::Instant::now() + STRAGGLER_WAIT);
+                continue;
+            }
+            let mut more = usize::from(has_failed);
+            if queries.is_empty() && !is_estimate(&request.method) {
+                more = more.max(votes.missing_for_agreement());
+            }
+            ask(more, &mut queries, &mut results);
         }
 
         if !queries.is_empty() {
