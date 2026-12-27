@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The admin server tells browsers not to show it inside other websites
 
 ### Fixed
+* The binaries and the Docker image contain the commit and the date of their build. `/admin/system/info` always answered `unknown` before
 * `eth_blockNumber` returns the newest block that any working provider is known to have. Before, the answer of one provider was passed on even if it lagged behind, so clients noticed new blocks late, and the number could go back when another provider answered. With consensus for `eth_blockNumber`, its result is not changed
 
 ## [Released]

@@ -41,6 +41,10 @@ RUN cargo fetch
 # After the dependencies, so that a change of the UI does not fetch them again
 COPY --from=ui /ui/dist ./ui/dist
 
+# Shown in the settings of the admin UI. Without them, it says "Not recorded"
+ARG GIT_COMMIT
+ARG BUILD_DATE
+
 # Build release binaries
 # Profile settings from workspace Cargo.toml:
 #   - opt-level = 3, lto = true, codegen-units = 1, strip = true
