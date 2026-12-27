@@ -84,6 +84,9 @@ pub struct ConsensusConfig {
     /// Supports dot notation (`"timestamp"`, `"withdrawals.0.index"`) and wildcards
     /// (`"transactions.*"`).
     ///
+    /// An answer to one of these methods is only cached where no other method with consensus would
+    /// use it.
+    ///
     /// Example:
     /// ```toml
     /// [consensus.ignore_fields]

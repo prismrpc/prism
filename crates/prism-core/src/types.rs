@@ -324,6 +324,10 @@ pub struct Agreement {
     /// The newest block that at least `min_count` of these upstreams are known to have. An
     /// upstream without a block does not confirm that the block has no logs.
     pub height: Option<u64>,
+    /// The only method that this answer may be used for, or `None` for all. This is the requested
+    /// one if the configuration says that some fields of its answers are not compared, because
+    /// they come from one upstream.
+    pub only_for: Option<&'static str>,
 }
 
 /// Writes either `error` or `result`, because clients take the presence of `error` for a failure.

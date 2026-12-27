@@ -2,7 +2,7 @@
 
 use super::{asks_for_head, extract_block_number, may_exist_elsewhere, RoutingContext};
 use crate::{
-    types::{Agreement, JsonRpcRequest, JsonRpcResponse},
+    types::{counted_method, Agreement, JsonRpcRequest, JsonRpcResponse},
     upstream::{consensus::SelectionMethod, endpoint::UpstreamEndpoint, errors::UpstreamError},
     utils::hex_buffer::format_hex_u64,
 };
@@ -75,7 +75,11 @@ impl SmartRouter {
             let name = Arc::clone(&upstream.config().name);
             heights.insert(name, upstream.get_health().await.latest_block);
         }
-        let min_count = ctx.consensus_engine.get_config().await.min_count;
+        let config = ctx.consensus_engine.get_config().await;
+        let ignores_fields = config
+            .ignore_fields
+            .get(&request.method)
+            .is_some_and(|fields| !fields.is_empty());
 
         let result = ctx
             .consensus_engine
@@ -96,7 +100,8 @@ impl SmartRouter {
         confirmed.sort_unstable_by(|a, b| b.cmp(a));
         response.agreement = Some(Agreement {
             is_reached: matches!(method, SelectionMethod::Consensus),
-            height: confirmed.get(min_count.saturating_sub(1)).copied(),
+            height: confirmed.get(config.min_count.saturating_sub(1)).copied(),
+            only_for: ignores_fields.then(|| counted_method(&request.method)),
         });
 
         for upstream_name in &upstreams {

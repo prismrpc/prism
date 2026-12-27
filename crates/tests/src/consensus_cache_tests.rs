@@ -433,3 +433,45 @@ async fn logs_are_only_covered_as_far_as_enough_providers_have_the_blocks() {
         assert_eq!(setup.call(&inside).await.1, status, "{heights:?}");
     }
 }
+
+#[tokio::test]
+async fn ignored_fields_are_not_cached_for_other_methods() {
+    let config = |methods: &[&str], method: &str, fields: &[&str]| ConsensusConfig {
+        ignore_fields: [(method.to_string(), fields.iter().map(ToString::to_string).collect())]
+            .into(),
+        ..consensus(methods)
+    };
+    let (by_number, by_transaction) = ("eth_getBlockByNumber", "eth_getTransactionByHash");
+    let single_receipt = "eth_getTransactionReceipt";
+    let (with, without) = (block_by_number(true), block_by_number(false));
+    let ignored = ["extraData", "transactions.*"];
+
+    // Blocks are only used for this method, but transactions also for the other one
+    let blocks = config(&[by_number, by_transaction], by_number, &ignored);
+    let setup = Setup::new(&["0xaa", "0xbb"], blocks).await;
+    let requests = [&with, &with, &without];
+    assert_eq!(setup.statuses(&requests).await, [MISS, MISS, FULL]);
+    assert!(setup.cache.get_transaction(&[1; 32]).is_none());
+
+    // Blocks are used for all three methods for blocks
+    let setup = Setup::new(&["0xaa", "0xbb"], config(&METHODS, by_number, &ignored)).await;
+    assert_eq!(setup.statuses(&[&with, &with, &without]).await, [MISS; 3]);
+
+    let receipts = config(&[single_receipt, "eth_getLogs"], single_receipt, &["logs.*.data"]);
+    let setup = Setup::new(&["0xaa", "0xbb"], receipts).await;
+    let receipt = transaction_receipt();
+    assert_eq!(setup.statuses(&[&receipt, &receipt]).await, [MISS, FULL]);
+    assert_eq!(setup.cache.log_cache.get_stats().await.log_store_size, 0);
+
+    // Only this method uses the logs
+    let setup = Setup::new(&["0xaa", "0xbb"], config(&METHODS, "eth_getLogs", &["*.data"])).await;
+    let logs = logs(90, 110);
+    assert_eq!(setup.statuses(&[&logs, &logs]).await, [MISS, FULL]);
+
+    // Fields of other methods and an empty list make no difference
+    for (method, fields) in [("eth_getBalance", &["x"][..]), (by_number, &[])] {
+        let setup = Setup::new(&["0xaa", "0xaa"], config(&METHODS, method, fields)).await;
+        let transaction = transaction_by_hash();
+        assert_eq!(setup.statuses(&[&with, &with, &transaction]).await, [MISS, FULL, FULL]);
+    }
+}

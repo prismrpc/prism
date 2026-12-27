@@ -272,13 +272,19 @@ impl ConsensusEngine {
     ///
     /// `agreement` is [`JsonRpcResponse::agreement`]. If enough upstreams agreed, the answer can be
     /// used for all methods, and if they did not, for none. An answer from one upstream can be
-    /// stored unless one of the methods that use this data needs consensus.
+    /// stored unless one of the methods that use this data needs consensus. The same applies to an
+    /// answer with fields that were not compared, except for the method that was requested.
     pub async fn may_cache(&self, agreement: Option<Agreement>, data: CachedData) -> bool {
-        if let Some(agreement) = agreement {
-            return agreement.is_reached;
-        }
+        let checked_for = match agreement {
+            Some(Agreement { is_reached: false, .. }) => return false,
+            Some(Agreement { only_for: None, .. }) => return true,
+            Some(Agreement { only_for, .. }) => only_for,
+            None => None,
+        };
         let config = self.config.read().await;
-        let needs_consensus = |method: &&str| config.methods.iter().any(|other| other == method);
+        let needs_consensus = |method: &&str| {
+            Some(*method) != checked_for && config.methods.iter().any(|other| other == method)
+        };
         !config.enabled || !data.methods().iter().any(needs_consensus)
     }
 

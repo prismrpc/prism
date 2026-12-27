@@ -662,7 +662,16 @@ Prism always ignores differences that say nothing about the data:
 - A field that is `null` and one that is missing are the same
 - Upper and lower case in hex strings, for example in an address with a checksum
 
-If answers only differ in such a field, the client gets the one of the first upstream, and this one is also cached. So the value of an ignored field comes from one upstream.
+If answers only differ in such a field, the client gets the one of the first upstream. So the value of an ignored field comes from one upstream.
+
+**Effect on the cache**: if you configure fields for a method, its answers are only cached where no other method with consensus would use them, see the table in [Consensus and the Cache](#consensus-and-the-cache). Otherwise the other method would return values that nobody compared. With the default `methods`:
+
+| Fields for | Cached |
+|------------|--------|
+| `eth_getLogs` | As before |
+| `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, `eth_getTransactionByHash` or `eth_getTransactionReceipt` | Answers to this method are not cached, because other methods use the same data |
+
+The differences that Prism always ignores have no such effect.
 
 ---
 

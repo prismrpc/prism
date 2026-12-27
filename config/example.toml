@@ -105,7 +105,9 @@ methods = [
 # dispute_threshold = 10        # Exclude a provider that disagrees this often within the window
 # dispute_window_seconds = 300
 # sit_out_penalty_seconds = 60
-# ignore_fields = { eth_getTransactionReceipt = ["l1Fee"] }  # Do not compare these fields
+# Fields that are not compared. In this example, single receipts are not cached anymore, because
+# other methods use the same data
+# ignore_fields = { eth_getTransactionReceipt = ["l1Fee"] }
 
 # Selects providers by latency, errors, rate limits and how far they are behind the chain tip,
 # instead of only by response time. `weight` of a provider applies in both cases.
