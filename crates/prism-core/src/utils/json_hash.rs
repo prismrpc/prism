@@ -43,7 +43,8 @@ thread_local! {
 /// - Number: 2u8 + number representation
 /// - String: 3u8 + length + bytes, with hex strings in lower case
 /// - Array: 4u8 + length + each element
-/// - Object: 5u8 + length + sorted (key, value) pairs, without those that are `null`
+/// - Object: 5u8 + length + sorted (key, value) pairs, without those that are `null` and without a
+///   `blobGasUsed` of zero
 ///
 /// # Performance
 ///
@@ -121,11 +122,15 @@ pub fn hash_json_value(value: &Value, hasher: &mut impl Hasher) {
 }
 
 /// Returns the keys of an object in a fixed order. Members that are `null` are left out, because
-/// some client software leaves them out as well.
+/// some client software leaves them out as well. The same applies to a `blobGasUsed` of zero, which
+/// some providers return for transactions without blobs.
 fn sorted_keys(object: &Map<String, Value>) -> Vec<&String> {
     let mut keys: Vec<_> = object
         .iter()
-        .filter(|(_, value)| !value.is_null())
+        .filter(|(key, value)| {
+            let is_zero = value.as_str() == Some("0x0");
+            !value.is_null() && (*key != "blobGasUsed" || !is_zero)
+        })
         .map(|(key, _)| key)
         .collect();
     keys.sort_unstable();
@@ -1198,6 +1203,9 @@ mod tests {
             (json!({"a": 1, "b": null}), json!({"a": 1}), true),
             (json!({"a": {"b": null}}), json!({"a": {}}), true),
             (json!({"a": null}), json!({"a": 0}), false),
+            (json!([{"a": 1, "blobGasUsed": "0x0"}]), json!([{"a": 1}]), true),
+            (json!({"blobGasUsed": "0x20000"}), json!({}), false),
+            (json!({"gasUsed": "0x0"}), json!({}), false),
             (json!([null]), json!([]), false),
             (json!("0xAbCd"), json!("0xabcd"), true),
             (json!(["0xAB"]), json!(["0xab"]), true),
