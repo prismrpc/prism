@@ -609,7 +609,13 @@ impl ConsensusEngine {
             Self::record_outcome(request, groups, false, scoring_engine);
             result
         } else {
-            let ranks = Self::ranks(upstreams, config.dispute_behavior, scoring_engine).await;
+            let mut ranks = Self::ranks(upstreams, config.dispute_behavior, scoring_engine).await;
+            if matches!(config.dispute_behavior, DisputeBehavior::PreferBlockHeadLeader) &&
+                asks_for_head(request)
+            {
+                // The known height can be from before a reorg, or from another node of the provider
+                Self::rank_by_answer(&mut ranks, request, &answers);
+            }
             let result = quorum::find_consensus(answers, &config, &request.method, |name| {
                 ranks.get(name).copied().unwrap_or_default()
             })?;
@@ -941,6 +947,20 @@ impl ConsensusEngine {
             ranks.insert(Arc::clone(name), rank);
         }
         ranks
+    }
+
+    /// Ranks upstreams by the block in their answer to a request for the newest one.
+    #[allow(clippy::cast_precision_loss)]
+    fn rank_by_answer(
+        ranks: &mut HashMap<Arc<str>, f64>,
+        request: &JsonRpcRequest,
+        answers: &[(Arc<str>, JsonRpcResponse)],
+    ) {
+        for (name, response) in answers {
+            if let Some(block) = extract_block_number(request, response) {
+                ranks.insert(Arc::clone(name), block as f64);
+            }
+        }
     }
 
     /// Penalizes upstreams whose answer differs from the consensus.

@@ -6,6 +6,7 @@
 mod smart;
 mod transactions;
 
+use smart::Selected;
 pub use smart::SmartRouter;
 
 use crate::{
@@ -21,7 +22,7 @@ use crate::{
     },
 };
 use futures::{future::join_all, stream::FuturesUnordered, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use tokio::time::{timeout_at, Instant};
 
 /// How long to look for further upstreams with a block if there are enough for a consensus.
@@ -319,6 +320,69 @@ impl RoutingContext {
             "upstream lags behind, another one has a newer block"
         );
         Some(newest)
+    }
+
+    /// Returns the newest block that `min_count` upstreams have, if this request is about the
+    /// newest block and the selected answer is not about that one, or nobody confirms it. The
+    /// second value are the upstreams that answered with an older one.
+    ///
+    /// The answers to this request show the heights of the upstreams that were asked. For the
+    /// others, it is the known height, but not above the chain tip, see
+    /// [`Self::newest_available_block`].
+    async fn newest_agreed_block(
+        &self,
+        request: &JsonRpcRequest,
+        selected: &Selected,
+    ) -> Option<(u64, Vec<Arc<str>>)> {
+        if !asks_for_head(request) {
+            return None;
+        }
+        let answers: HashMap<_, _> = selected
+            .groups
+            .iter()
+            .filter_map(|group| Some((group, extract_block_number(request, &group.response)?)))
+            .flat_map(|(group, block)| group.upstreams.iter().map(move |name| (name, block)))
+            .collect();
+        // Also `None` for the pending block, and for an empty list of receipts
+        let answer = selected
+            .groups
+            .first()
+            .and_then(|group| extract_block_number(request, &group.response));
+        if answers.is_empty() || (answer.is_none() && selected.is_agreed) {
+            return None;
+        }
+
+        let min_count = self.consensus_engine.get_config().await.min_count;
+        let tip = self.chain_state.current_tip();
+        let upstreams = self.load_balancer.get_healthy_upstreams().await;
+        let mut heights = Vec::with_capacity(upstreams.len());
+        for upstream in self.consensus_engine.filter_available_upstreams(upstreams).await {
+            heights.push(match answers.get(&upstream.config().name) {
+                Some(block) => *block,
+                None => upstream.known_height().await.min(tip),
+            });
+        }
+        heights.sort_unstable_by(|a, b| b.cmp(a));
+        let newest = *heights.get(min_count.saturating_sub(1)).filter(|block| **block > 0)?;
+
+        let is_newest = if selected.is_agreed {
+            answer.is_some_and(|answer| newest <= answer)
+        } else {
+            // Enough upstreams have a block with this number, but not the same one
+            answer == Some(newest) &&
+                answers.values().filter(|block| **block == newest).count() >= min_count
+        };
+        if is_newest {
+            return None;
+        }
+        tracing::debug!(
+            method = %request.method,
+            ?answer,
+            newest,
+            "another block is the newest that enough upstreams have"
+        );
+        let behind = answers.into_iter().filter(|(_, block)| *block < newest);
+        Some((newest, behind.map(|(name, _)| Arc::clone(name)).collect()))
     }
 
     /// Checks if any healthy upstreams are available.

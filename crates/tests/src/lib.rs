@@ -8,6 +8,7 @@
 //! - `scoring_tests`: Integration tests for multi-factor upstream scoring
 //! - `consensus_tests`: Integration tests for consensus-based data validation
 //! - `consensus_cache_tests`: Tests that only agreed answers are cached with consensus
+//! - `consensus_latest_tests`: Tests for consensus about the newest block
 //! - `feature_integration_tests`: End-to-end tests with all features working together
 //! - `misbehavior_tests`: Tests for upstream misbehavior tracking and penalties
 //! - `websocket_tests`: Tests for WebSocket subscription functionality
@@ -80,6 +81,8 @@ mod consensus_cache_tests;
 
 #[cfg(test)]
 mod consensus_dispute_tests;
+#[cfg(test)]
+mod consensus_latest_tests;
 
 #[cfg(test)]
 mod failsafe_integration_tests;
