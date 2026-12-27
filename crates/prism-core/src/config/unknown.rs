@@ -116,7 +116,10 @@ impl fmt::Display for SettingPath {
 mod tests {
     use super::*;
     use config::{File, FileFormat};
-    use std::path::{Path, PathBuf};
+    use std::{
+        path::{Path, PathBuf},
+        sync::{Arc, Mutex},
+    };
 
     const PROVIDER: &str =
         "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\nhttps_url = \"https://a.io\"\n";
@@ -219,6 +222,48 @@ mod tests {
         for (removed, _) in REMOVED_SETTINGS {
             let (section, key) = removed.rsplit_once('.').unwrap();
             assert_eq!(unknown(&format!("{PROVIDER}[{section}]\n{key} = 1")), [removed]);
+        }
+    }
+
+    #[test]
+    fn test_validate_warns_about_unknown_settings() {
+        #[derive(Clone, Default)]
+        struct Output(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Output {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().write(buf)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = Output::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        // With only one subscriber, `tracing` turns a message off for all threads if a test in a
+        // thread without a subscriber logs it first
+        let _second = tracing::Dispatch::new(tracing_subscriber::fmt().finish());
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let toml = format!("{PROVIDER}wieght = 2\n[cache]\nretain_blocks = 5\n");
+        for (toml, is_valid) in [
+            (toml.clone(), true),
+            (toml.replace("https://a.io", "a.io"), false),
+            (format!("{toml}[server]\nbind_port = 0"), false),
+        ] {
+            output.0.lock().unwrap().clear();
+            assert_eq!(load(&toml).unwrap().validate().is_ok(), is_valid, "{toml}");
+
+            let logged = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+            for path in ["upstreams.providers[0].wieght", "cache.retain_blocks"] {
+                let is_warning =
+                    |line: &str| line.contains("WARN") && line.contains(&describe(path));
+                assert_eq!(logged.lines().filter(|line| is_warning(line)).count(), 1, "{logged}");
+            }
         }
     }
 
