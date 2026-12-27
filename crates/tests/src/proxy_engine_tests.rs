@@ -17,7 +17,7 @@ use prism_core::{
     types::{CacheStatus, JsonRpcRequest, JSONRPC_VERSION_COW},
     upstream::UpstreamManagerBuilder,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use serial_test::serial;
 use std::sync::Arc;
 
@@ -526,6 +526,93 @@ async fn test_block_number_goes_down_with_the_chain() {
     for _ in 0..10 {
         assert_eq!(block_number(&engine).await, 950, "block 1000 does not exist anymore");
     }
+}
+
+/// Lets the upstream answer `eth_getBlockByNumber` for this block, with full transactions.
+fn mock_block(upstream: &mut RpcMockBuilder, block: &str, result: &Value) -> mockito::Mock {
+    upstream
+        .get_server()
+        .mock("POST", "/")
+        .match_body(Matcher::PartialJson(
+            json!({"id": 7, "method": "eth_getBlockByNumber", "params": [block, true]}),
+        ))
+        .with_body(json!({"jsonrpc": "2.0", "id": 7, "result": result}).to_string())
+        .create()
+}
+
+/// Asks the engine for a block with full transactions, and returns its number and the upstream.
+async fn block_by_tag(engine: &ProxyEngine, tag: &str) -> (Value, String) {
+    let request = JsonRpcRequest::new("eth_getBlockByNumber", Some(json!([tag, true])), json!(7));
+    let response = engine.process_request(request).await.expect("Request should succeed");
+    assert_eq!(*response.id, json!(7), "the client has to recognize its answer");
+    let result = response.result.expect("Response should contain result");
+    let upstream = response.serving_upstream.expect("an upstream should have answered");
+    (result["number"].clone(), upstream.to_string())
+}
+
+#[tokio::test]
+#[serial]
+async fn test_latest_block_does_not_lag_behind_another_provider() {
+    let (engine, chain_state, mut lagging, mut current) =
+        create_engine_with_lagging_upstream().await;
+    let _ = chain_state.update_tip_simple(1000).await;
+    let old = mock_block(&mut lagging, "latest", &json!({"number": "0x384"})).expect(5);
+    let new = mock_block(&mut current, "0x3e8", &json!({"number": "0x3e8"})).expect(5);
+
+    for _ in 0..5 {
+        let answer = block_by_tag(&engine, "latest").await;
+        assert_eq!(answer, (json!("0x3e8"), "current".to_string()));
+    }
+    old.assert();
+    new.assert();
+}
+
+#[tokio::test]
+#[serial]
+async fn test_latest_block_is_kept_if_the_newer_one_is_not_available() {
+    let (engine, chain_state, mut lagging, mut current) =
+        create_engine_with_lagging_upstream().await;
+    let _ = chain_state.update_tip_simple(1000).await;
+    let _old = mock_block(&mut lagging, "latest", &json!({"number": "0x384"}));
+    let missing = mock_block(&mut current, "0x3e8", &json!(null));
+
+    let answer = block_by_tag(&engine, "latest").await;
+    assert_eq!(answer, (json!("0x384"), "mock-upstream".to_string()));
+    missing.assert();
+
+    missing.remove();
+    let failing = current
+        .get_server()
+        .mock("POST", "/")
+        .match_body(Matcher::Regex("eth_getBlockByNumber".to_string()))
+        .with_status(500)
+        .expect_at_least(1)
+        .create();
+    let answer = block_by_tag(&engine, "latest").await;
+    assert_eq!(answer, (json!("0x384"), "mock-upstream".to_string()));
+    failing.assert();
+}
+
+#[tokio::test]
+#[serial]
+async fn test_only_an_outdated_latest_block_is_requested_twice() {
+    let (engine, chain_state, mut lagging, mut current) =
+        create_engine_with_lagging_upstream().await;
+    let _ = chain_state.update_tip_simple(1000).await;
+    let _latest = mock_block(&mut lagging, "latest", &json!({"number": "0x3e8"}));
+    let _finalized = mock_block(&mut lagging, "finalized", &json!({"number": "0x384"}));
+    let second = current
+        .get_server()
+        .mock("POST", "/")
+        .match_body(Matcher::Regex("eth_getBlockByNumber".to_string()))
+        .expect(0)
+        .create();
+
+    let answer = block_by_tag(&engine, "latest").await;
+    assert_eq!(answer, (json!("0x3e8"), "mock-upstream".to_string()));
+    let answer = block_by_tag(&engine, "finalized").await;
+    assert_eq!(answer, (json!("0x384"), "mock-upstream".to_string()));
+    second.assert();
 }
 
 #[tokio::test]
