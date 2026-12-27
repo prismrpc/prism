@@ -45,7 +45,7 @@ pub fn find_consensus(
     method: &str,
     rank: impl Fn(&str) -> f64,
 ) -> Result<ConsensusResult, UpstreamError> {
-    let mut groups = group_responses(responses, ignored_fields(config, method));
+    let mut groups = group_responses(responses, Some(&ignored_fields(config, method)));
     apply_preferences(&mut groups, config);
 
     let Some(first) = groups.first() else {
@@ -134,7 +134,7 @@ fn find_winner(groups: &[ResponseGroup], config: &ConsensusConfig) -> Option<usi
 /// Counts equal responses while they arrive, to find out when the result cannot change anymore.
 pub(super) struct Votes<'a> {
     config: &'a ConsensusConfig,
-    ignored_fields: Option<&'a [String]>,
+    ignored_fields: Vec<String>,
     groups: HashMap<u64, (usize, ResponseType)>,
 }
 
@@ -145,7 +145,7 @@ impl<'a> Votes<'a> {
 
     pub(super) fn add(&mut self, response: &JsonRpcResponse) {
         self.groups
-            .entry(group_hash(response, self.ignored_fields))
+            .entry(group_hash(response, &self.ignored_fields))
             .or_insert_with(|| (0, ResponseType::from_response(response)))
             .0 += 1;
     }
@@ -169,19 +169,31 @@ impl<'a> Votes<'a> {
 }
 
 /// Returns the fields of responses to this method that are not compared.
-fn ignored_fields<'a>(config: &'a ConsensusConfig, method: &str) -> Option<&'a [String]> {
-    config
-        .ignore_fields
-        .get(method)
-        .map(Vec::as_slice)
-        .filter(|fields| !fields.is_empty())
+///
+/// Besides the configured ones, these are fields that only some client software and providers
+/// return, and that say nothing about the data itself.
+fn ignored_fields(config: &ConsensusConfig, method: &str) -> Vec<String> {
+    let optional: &[&str] = match method {
+        "eth_getLogs" => &["*.blockTimestamp"],
+        "eth_getTransactionReceipt" => &["logs.*.blockTimestamp"],
+        "eth_getBlockReceipts" => &["*.logs.*.blockTimestamp"],
+        // `yParity` is the same as `v`
+        "eth_getTransactionByHash" => &["blockTimestamp", "yParity"],
+        "eth_getBlockByNumber" | "eth_getBlockByHash" => {
+            &["totalDifficulty", "transactions.*.blockTimestamp", "transactions.*.yParity"]
+        }
+        _ => &[],
+    };
+    let configured = config.ignore_fields.get(method).into_iter().flatten();
+    optional.iter().map(ToString::to_string).chain(configured.cloned()).collect()
 }
 
 /// Returns the hash that is the same for all responses of a group.
-fn group_hash(response: &JsonRpcResponse, ignored_fields: Option<&[String]>) -> u64 {
-    match ignored_fields {
-        Some(fields) => crate::utils::json_hash::hash_json_response_filtered(response, fields),
-        None => hash_response(response),
+fn group_hash(response: &JsonRpcResponse, ignored_fields: &[String]) -> u64 {
+    if ignored_fields.is_empty() {
+        hash_response(response)
+    } else {
+        crate::utils::json_hash::hash_json_response_filtered(response, ignored_fields)
     }
 }
 
@@ -197,7 +209,7 @@ pub fn group_responses(
     responses: Vec<(Arc<str>, JsonRpcResponse)>,
     ignore_paths: Option<&[String]>,
 ) -> Vec<ResponseGroup> {
-    let ignore_paths = ignore_paths.filter(|paths| !paths.is_empty());
+    let ignore_paths = ignore_paths.unwrap_or_default();
     let mut groups: Vec<ResponseGroup> = Vec::with_capacity(responses.len());
 
     for (upstream_name, response) in responses {

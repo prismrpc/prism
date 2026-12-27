@@ -16,7 +16,7 @@
 
 use crate::types::{JsonRpcError, JsonRpcResponse};
 use ahash::AHasher;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{
     cell::RefCell,
     hash::{Hash, Hasher},
@@ -41,9 +41,9 @@ thread_local! {
 /// - Null: 0u8
 /// - Bool: 1u8 + bool value
 /// - Number: 2u8 + number representation
-/// - String: 3u8 + length + bytes
+/// - String: 3u8 + length + bytes, with hex strings in lower case
 /// - Array: 4u8 + length + each element
-/// - Object: 5u8 + length + sorted (key, value) pairs
+/// - Object: 5u8 + length + sorted (key, value) pairs, without those that are `null`
 ///
 /// # Performance
 ///
@@ -95,7 +95,7 @@ pub fn hash_json_value(value: &Value, hasher: &mut impl Hasher) {
         }
         Value::String(s) => {
             3u8.hash(hasher);
-            s.hash(hasher);
+            hash_text(s, hasher);
         }
         Value::Array(arr) => {
             4u8.hash(hasher);
@@ -106,12 +106,9 @@ pub fn hash_json_value(value: &Value, hasher: &mut impl Hasher) {
         }
         Value::Object(obj) => {
             5u8.hash(hasher);
-            obj.len().hash(hasher);
-
-            // Sort keys for deterministic hashing
             // This ensures {"a":1,"b":2} and {"b":2,"a":1} produce the same hash
-            let mut sorted_keys: Vec<&String> = obj.keys().collect();
-            sorted_keys.sort_unstable();
+            let sorted_keys = sorted_keys(obj);
+            sorted_keys.len().hash(hasher);
 
             for key in sorted_keys {
                 key.hash(hasher);
@@ -120,6 +117,32 @@ pub fn hash_json_value(value: &Value, hasher: &mut impl Hasher) {
                 }
             }
         }
+    }
+}
+
+/// Returns the keys of an object in a fixed order. Members that are `null` are left out, because
+/// some client software leaves them out as well.
+fn sorted_keys(object: &Map<String, Value>) -> Vec<&String> {
+    let mut keys: Vec<_> = object
+        .iter()
+        .filter(|(_, value)| !value.is_null())
+        .map(|(key, _)| key)
+        .collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Hashes a string. Upper and lower case are the same in a hex string, because some upstreams
+/// return addresses with a checksum.
+fn hash_text(text: &str, hasher: &mut impl Hasher) {
+    let is_mixed_hex = text.strip_prefix("0x").is_some_and(|digits| {
+        digits.bytes().any(|digit| digit.is_ascii_uppercase()) &&
+            digits.bytes().all(|digit| digit.is_ascii_hexdigit())
+    });
+    if is_mixed_hex {
+        text.to_ascii_lowercase().hash(hasher);
+    } else {
+        text.hash(hasher);
     }
 }
 
@@ -199,7 +222,7 @@ fn hash_json_value_filtered_internal(
         }
         Value::String(s) => {
             3u8.hash(hasher);
-            s.hash(hasher);
+            hash_text(s, hasher);
         }
         Value::Array(arr) => {
             4u8.hash(hasher);
@@ -258,9 +281,7 @@ fn hash_json_value_filtered_internal(
             5u8.hash(hasher);
             let base_len = path_buffer.len();
 
-            // Sort keys for deterministic hashing
-            let mut sorted_keys: Vec<&String> = obj.keys().collect();
-            sorted_keys.sort_unstable();
+            let sorted_keys = sorted_keys(obj);
 
             // Count non-ignored keys
             let mut count = 0;
@@ -328,31 +349,15 @@ fn should_ignore_path(path: &str, ignore_paths: &[String]) -> bool {
 /// Matches a path against a wildcard pattern.
 /// `*` matches any single segment (between dots).
 fn matches_wildcard_pattern(path: &str, pattern: &str) -> bool {
-    let path_segments: Vec<&str> = path.split('.').collect();
-    let pattern_segments: Vec<&str> = pattern.split('.').collect();
-
     // If pattern ends with *, it's a prefix match
-    if pattern.ends_with(".*") && pattern_segments.len() <= path_segments.len() {
-        // Check all pattern segments except the last *
-        for (i, pat_seg) in pattern_segments.iter().take(pattern_segments.len() - 1).enumerate() {
-            if *pat_seg != "*" && path_segments.get(i) != Some(pat_seg) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    // Exact segment count match required (with wildcards in between)
-    if path_segments.len() != pattern_segments.len() {
-        return false;
-    }
-
-    for (path_seg, pat_seg) in path_segments.iter().zip(pattern_segments.iter()) {
-        if *pat_seg != "*" && path_seg != pat_seg {
+    let prefix = pattern.strip_suffix(".*");
+    let mut path_segments = path.split('.');
+    for segment in prefix.unwrap_or(pattern).split('.') {
+        if !path_segments.next().is_some_and(|other| segment == "*" || segment == other) {
             return false;
         }
     }
-    true
+    path_segments.next().is_some() == prefix.is_some()
 }
 
 /// Hash a `JsonRpcResponse` with per-method field filtering.
@@ -1177,6 +1182,33 @@ mod tests {
         let hash2 = hash_json_response_filtered(&response2, &ignore);
 
         assert_eq!(hash1, hash2, "Responses should be equal when ignoring timestamp");
+    }
+
+    #[test]
+    fn test_harmless_differences_have_the_same_hash() {
+        let hashes = |value: &Value| {
+            let mut plain = AHasher::default();
+            hash_json_value(value, &mut plain);
+            let mut filtered = AHasher::default();
+            hash_json_value_filtered(value, &["x".to_string()], &mut filtered, "");
+            [plain.finish(), filtered.finish()]
+        };
+        for (first, second, is_equal) in [
+            (json!({"a": 1, "b": null}), json!({"a": 1}), true),
+            (json!({"a": {"b": null}}), json!({"a": {}}), true),
+            (json!({"a": null}), json!({"a": 0}), false),
+            (json!([null]), json!([]), false),
+            (json!("0xAbCd"), json!("0xabcd"), true),
+            (json!(["0xAB"]), json!(["0xab"]), true),
+            (json!("0xabcd"), json!("0xabce"), false),
+            (json!("AB"), json!("ab"), false),
+            (json!("0xAB is not hex"), json!("0xab is not hex"), false),
+        ] {
+            let (first_hashes, second_hashes) = (hashes(&first), hashes(&second));
+            for (first_hash, second_hash) in first_hashes.iter().zip(second_hashes) {
+                assert_eq!(*first_hash == second_hash, is_equal, "{first} {second}");
+            }
+        }
     }
 
     #[test]

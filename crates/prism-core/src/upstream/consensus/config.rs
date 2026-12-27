@@ -75,9 +75,10 @@ pub struct ConsensusConfig {
     #[serde(default)]
     pub prefer_larger_responses: bool,
 
-    /// Per-method fields to exclude from response hashing.
-    /// Keys are method names, values are field paths to ignore.
-    /// Supports dot notation (`"timestamp"`, `"result.blockHash"`) and wildcards
+    /// Per-method fields that are not compared, in addition to those that only some client
+    /// software returns, such as `blockTimestamp` in logs.
+    /// Keys are method names, values are field paths in the result.
+    /// Supports dot notation (`"timestamp"`, `"withdrawals.0.index"`) and wildcards
     /// (`"transactions.*"`).
     ///
     /// Example:

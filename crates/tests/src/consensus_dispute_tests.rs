@@ -48,6 +48,13 @@ impl Setup {
         }
     }
 
+    /// Same as [`Self::new`], but the newest block is known.
+    async fn at_tip(answers: &[Answer], config: ConsensusConfig) -> Self {
+        let setup = Self::new(answers, config).await;
+        let _ = setup.scoring.chain_state().update_tip_simple(TIP).await;
+        setup
+    }
+
     async fn query(&self, request: JsonRpcRequest) -> Result<ConsensusResult, UpstreamError> {
         self.engine
             .execute_consensus(Arc::new(request), self.upstreams.clone(), &self.scoring)
@@ -57,8 +64,7 @@ impl Setup {
     /// Returns whether the last of three upstreams is penalized if only its answer differs.
     async fn is_penalized(request: &JsonRpcRequest, majority: &Value, minority: &Value) -> bool {
         let answers = answers(&[majority.clone(), majority.clone(), minority.clone()]);
-        let setup = Self::new(&answers, config()).await;
-        let _ = setup.scoring.chain_state().update_tip_simple(TIP).await;
+        let setup = Self::at_tip(&answers, config()).await;
         setup.query(request.clone()).await.expect("two upstreams agree");
         setup.error_rate("c") > 0.0
     }
@@ -400,4 +406,69 @@ async fn the_response_names_an_upstream_that_gave_it() {
     let response = manager.send_request_auto(&receipt()).await.expect("two upstreams agree");
     assert_eq!(response.result, Some(json!("0x2")));
     assert_eq!(response.serving_upstream.as_deref(), Some("b"));
+}
+
+fn block(number: u64) -> JsonRpcRequest {
+    let params = json!([format!("{number:#x}"), false]);
+    JsonRpcRequest::new("eth_getBlockByNumber", Some(params), json!(1))
+}
+
+fn logs() -> JsonRpcRequest {
+    let filter = json!([{"fromBlock": "0x1", "toBlock": "0x10"}]);
+    JsonRpcRequest::new("eth_getLogs", Some(filter), json!(1))
+}
+
+/// Client software and providers differ in these, although the data is the same.
+#[tokio::test]
+async fn harmless_differences_are_no_disagreement() {
+    let by_hash = |method: &str| JsonRpcRequest::new(method, Some(json!([HASH, true])), json!(1));
+    let log = || json!({"address": "0xAbCd", "data": "0x1"});
+    let log_with_time = || json!({"address": "0xabcd", "data": "0x1", "blockTimestamp": "0x5"});
+    let (transaction, other_transaction) = (
+        json!({"v": "0x1", "to": null, "input": "0x"}),
+        json!({"v": "0x1", "yParity": "0x1", "blockTimestamp": "0x5", "input": "0x"}),
+    );
+    for (request, one, other) in [
+        (logs(), json!([log()]), json!([log_with_time()])),
+        (receipt(), json!({"logs": [log()]}), json!({"logs": [log_with_time()], "root": null})),
+        (
+            by_hash("eth_getBlockReceipts"),
+            json!([{"logs": [log()]}]),
+            json!([{"logs": [log_with_time()]}]),
+        ),
+        (by_hash("eth_getTransactionByHash"), transaction.clone(), other_transaction.clone()),
+        (
+            block(100),
+            json!({"hash": "0xAB", "transactions": [transaction.clone()]}),
+            json!({
+                "hash": "0xab", "totalDifficulty": "0x1", "transactions": [other_transaction]
+            }),
+        ),
+        (
+            by_hash("eth_getBlockByHash"),
+            json!({"hash": "0xab", "transactions": [HASH]}),
+            json!({"hash": "0xab", "totalDifficulty": "0x1", "transactions": [HASH]}),
+        ),
+        (
+            JsonRpcRequest::new("eth_getProof", Some(json!(["0x1", [], "0x10"])), json!(1)),
+            json!({"balance": "0x0"}),
+            json!({"balance": "0x0", "codeHash": null}),
+        ),
+    ] {
+        let setup = Setup::at_tip(&answers(&[one.clone(), other.clone(), one]), config()).await;
+        let result = setup.query(request.clone()).await.expect("all agree");
+        assert_eq!(result.agreement_count, 3, "{} {other}", request.method);
+        assert!(setup.error_rate("b").abs() < f64::EPSILON);
+    }
+}
+
+#[tokio::test]
+async fn configured_fields_are_ignored_as_well() {
+    let ignore_fields = [("eth_getLogs".to_string(), vec!["*.extra".to_string()])].into();
+    let config = ConsensusConfig { ignore_fields, ..config() };
+    let one = json!([{"data": "0x1", "extra": 1}]);
+    let other = json!([{"data": "0x1", "extra": 2, "blockTimestamp": "0x5"}]);
+    let setup = Setup::at_tip(&answers(&[one, other]), config).await;
+    let result = setup.query(logs()).await.expect("both agree");
+    assert!(result.consensus_achieved);
 }
