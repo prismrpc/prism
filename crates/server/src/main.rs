@@ -268,7 +268,8 @@ async fn main() -> Result<()> {
             .parse()
             .map_err(|e| anyhow::anyhow!("Invalid admin bind address: {e}"))?;
 
-        info!(address = %admin_addr, "Admin server listening");
+        let has_ui = config.admin.ui_enabled && !admin::ui::FILES.is_empty();
+        info!(address = %admin_addr, ui = has_ui, "Admin server listening");
 
         let admin_listener = TcpListener::bind(admin_addr).await?;
         servers.push(("Admin", admin_listener, admin_app));
@@ -410,6 +411,7 @@ fn create_app_with_security(
 mod tests {
     mod access;
     mod alerts;
+    mod ui;
     mod upstreams;
 
     use super::*;

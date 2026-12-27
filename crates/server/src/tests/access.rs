@@ -12,7 +12,7 @@ pub(super) struct Servers {
     pub(super) engine: Arc<ProxyEngine>,
     repo: Option<Arc<SqliteRepository>>,
     rpc: Router,
-    admin: Router,
+    pub(super) admin: Router,
 }
 
 impl Servers {
@@ -26,7 +26,7 @@ impl Servers {
         Self::start_with(&config).await
     }
 
-    async fn start_with(config: &AppConfig) -> Self {
+    pub(super) async fn start_with(config: &AppConfig) -> Self {
         let engine = create_test_proxy_engine();
         let keys = open_api_keys(config).await.expect("database can be created");
         let (repo, auth) = keys.unzip();
@@ -91,12 +91,12 @@ impl Servers {
         read(send(&self.admin, method, path, header, body).await).await
     }
 
-    async fn admin_status(&self, header: (&str, &str)) -> StatusCode {
+    pub(super) async fn admin_status(&self, header: (&str, &str)) -> StatusCode {
         self.admin(Method::GET, "/admin/system/info", header, None).await.0
     }
 }
 
-async fn send(
+pub(super) async fn send(
     app: &Router,
     method: Method,
     path: &str,
@@ -123,7 +123,7 @@ fn call(id: u32, method: &str) -> Value {
     json!({"jsonrpc": "2.0", "id": id, "method": method, "params": []})
 }
 
-const NO_HEADER: (&str, &str) = ("X-Unrelated", "1");
+pub(super) const NO_HEADER: (&str, &str) = ("X-Unrelated", "1");
 
 #[tokio::test]
 async fn admin_rate_limit_can_be_disabled() {
