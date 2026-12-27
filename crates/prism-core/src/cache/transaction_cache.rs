@@ -232,7 +232,7 @@ impl TransactionCache {
     /// Returns the receipts of a block in the order of its transactions, or `None` unless all are
     /// cached.
     ///
-    /// Does not count as hits or misses of the receipt cache, see [`Self::record_receipt_lookup`].
+    /// Does not count as hits or misses of the receipt cache.
     #[must_use]
     pub fn get_receipts_of(&self, body: &BlockBody) -> Option<Vec<Arc<ReceiptRecord>>> {
         body.transactions
