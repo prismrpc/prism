@@ -21,8 +21,8 @@ For versions before `1.0.0`, the rules are relaxed:
 ```
 
 - **0.1.0** → Initial public release
-- **0.1.1** → Bug fix
-- **0.2.0** → New feature OR breaking change (both OK in 0.x)
+- **0.1.1** → Bug fix, or a small addition that does not break anything, for example support for another RPC method
+- **0.2.0** → Larger new feature OR breaking change (both OK in 0.x)
 - **1.0.0** → "Production ready" - committing to stability
 
 ### Pre-release Tags
@@ -122,8 +122,8 @@ Once you push the tag, GitHub Actions will:
 | Version | Meaning | When |
 |---------|---------|------|
 | **0.1.0** | Initial release | First public version |
-| **0.1.x** | Bug fixes | Fix issues found by users |
-| **0.2.0** | New features | Add Kubernetes support, new caching strategies |
+| **0.1.x** | Bug fixes and small additions | Fix issues found by users, support another RPC method |
+| **0.2.0** | Larger new features | Add Kubernetes support, new caching strategies |
 | **0.x.0** | Continue iterating | Add features, may have breaking changes |
 | **1.0.0** | Stable/Production | When API is stable and confident in the design |
 
