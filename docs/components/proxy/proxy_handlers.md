@@ -136,6 +136,9 @@ Handles `eth_getBlockReceipts` requests with cache lookup.
 - The block is in the cache as part of the chain. Without it, Prism cannot tell if the list is complete. A block that was only requested by its hash can be an abandoned one
 - There is one receipt for each transaction, in the same order, with the right hashes, block number and position. The same applies to the logs
 - The block was not replaced in the meantime (`CacheManager::store_if_current()`)
+- If the block was requested by its hash, no logs, transactions or receipts of another block at the same height are cached, because the answer does not show which of the blocks is the current one. If it was requested by its number, they are outdated and removed
+
+The logs are cached as well if the block was requested by its number and is not newer than `current_tip - safety_depth`. `eth_getLogs` is then answered from the cache for this block.
 
 The client gets the answer of the provider in any case. Receipts without `status`, from before the Byzantium fork, cannot be cached, so their blocks always come from a provider.
 

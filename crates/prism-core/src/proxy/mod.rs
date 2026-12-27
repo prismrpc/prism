@@ -48,6 +48,7 @@
 //! | `eth_getLogs` | `LogsHandler` | Partial range fulfillment |
 //! | `eth_getBlockByNumber` | `BlocksHandler` | Hot window + LRU |
 //! | `eth_getBlockByHash` | `BlocksHandler` | Hash-keyed lookup |
+//! | `eth_getBlockReceipts` | `BlocksHandler` | All receipts of a cached block, or none |
 //! | `eth_getTransactionByHash` | `TransactionsHandler` | LRU cache |
 //! | `eth_getTransactionReceipt` | `TransactionsHandler` | LRU cache |
 //! | Other allowed methods | Forward | No caching |

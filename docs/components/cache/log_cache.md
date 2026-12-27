@@ -547,7 +547,10 @@ The logs handler marks a range with `mark_filter_covered(filter)` after an upstr
 - Logs are inserted first and the range is marked last, so a concurrent query never sees a covered range without its logs.
 - If a response contradicts cached logs of a block (another block hash, or a cached log is gone), the block was replaced without a reported reorg. It is invalidated in all caches before the new logs are inserted.
 
-The `WebSocket` handler marks a block with `mark_filter_covered_since()` after all its receipts were cached.
+`CacheManager::insert_block_receipts()` marks a block with `mark_filter_covered_since()` after all its receipts were cached. It is used in two places:
+
+- For new blocks from a `WebSocket` connection, also near the tip. Prism knows their hashes, so it notices if one of them is replaced.
+- For answers to `eth_getBlockReceipts`, but only if the block was requested by its number and is not newer than `current_tip - safety_depth`. Logs, transactions and receipts of another block at the same height are removed first. In all other cases, only the receipts are cached and not their logs.
 
 ### Filters the Cache Does Not Support
 

@@ -698,7 +698,7 @@ impl WebSocketHandler {
                 .await;
         if let Some((receipts, snapshot)) = receipts.filter(|_| is_current()) {
             cache_manager
-                .insert_block_receipts(head.number, &head.hash, &receipts, snapshot)
+                .insert_block_receipts(head.number, &head.hash, &receipts, snapshot, true)
                 .await;
         }
 
@@ -907,7 +907,9 @@ mod tests {
         )
         .await
         {
-            cache_manager.insert_block_receipts(100, &head.hash, &receipts, snapshot).await;
+            cache_manager
+                .insert_block_receipts(100, &head.hash, &receipts, snapshot, true)
+                .await;
         }
         mock.assert_async().await;
         cache_manager

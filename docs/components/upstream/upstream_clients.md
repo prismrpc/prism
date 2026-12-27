@@ -671,7 +671,7 @@ Caches block header, body, and transactions.
 
 Fetches the receipts of a block with `eth_getBlockReceipts`. Receipts of another block at the same height are dropped.
 
-`CacheManager::insert_block_receipts()` in `cache/block_receipts.rs` then caches them with their logs. The handler of `eth_getBlockReceipts` uses the same function. The logs only count as all logs of the block if each of them could be read, and if there is a receipt for every transaction of the block.
+`CacheManager::insert_block_receipts()` in `cache/block_receipts.rs` then caches them with their logs. The handler of `eth_getBlockReceipts` uses the same function. The logs only count as all logs of the block if each of them could be read, and if there is a receipt for every transaction of the block. The handler only caches the logs of blocks that are deep enough below the tip, see [Marking Coverage](../cache/log_cache.md#marking-coverage).
 
 ---
 

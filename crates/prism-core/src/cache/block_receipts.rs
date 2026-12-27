@@ -24,20 +24,23 @@ fn is_complete_log_set(receipts: &[Value], log_count: usize) -> bool {
 }
 
 impl CacheManager {
-    /// Caches the receipts of a block and their logs.
+    /// Caches the receipts of a block and, if `with_logs` is set, their logs.
     ///
     /// The caller has to check that they belong to this block, and that the block is the current
     /// one of its height, before and after the call. `snapshot` has to be from before the
     /// receipts were requested.
     ///
-    /// Later requests for the logs of the block are answered from the cache, unless a log could
-    /// not be read or the cached block has more transactions than there are receipts.
+    /// With the logs, later requests for the logs of the block are answered from the cache, unless
+    /// a log could not be read or the cached block has more transactions than there are receipts.
+    /// So `with_logs` is only right for a block that is deep enough below the tip, or whose
+    /// replacement Prism would notice because it knows the hash of the block at this height.
     pub(crate) async fn insert_block_receipts(
         &self,
         block_number: u64,
         block_hash: &[u8; 32],
         receipts: &[Value],
         snapshot: CacheSnapshot,
+        with_logs: bool,
     ) {
         let mut logs: Vec<(LogId, Arc<LogRecord>)> = Vec::new();
         let mut records = Vec::with_capacity(receipts.len());
@@ -63,18 +66,20 @@ impl CacheManager {
                 "the provider did not return every receipt of the block"
             );
         }
-        let has_all_logs = has_all_receipts && is_complete_log_set(receipts, logs.len());
+        let has_all_logs =
+            with_logs && has_all_receipts && is_complete_log_set(receipts, logs.len());
         debug!(
             block_number,
             receipt_count = receipts.len(),
             cached_count = records.len(),
             log_count = logs.len(),
+            with_logs,
             has_all_logs,
             "caching the receipts of a block"
         );
 
         let store_logs = async {
-            if !logs.is_empty() {
+            if with_logs && !logs.is_empty() {
                 self.insert_logs_bulk_no_stats(logs).await;
                 if self.should_update_stats().await {
                     self.update_stats_on_demand().await;
@@ -129,7 +134,7 @@ mod tests {
 
             let snapshot = cache.log_cache.snapshot();
             cache
-                .insert_block_receipts(100, &[7; 32], &[json!({"logs": []})], snapshot)
+                .insert_block_receipts(100, &[7; 32], &[json!({"logs": []})], snapshot, true)
                 .await;
 
             let (_, ranges) = cache.log_cache.query_logs(&LogFilter::new(100, 100), 1000).await;

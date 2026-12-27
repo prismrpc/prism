@@ -86,6 +86,11 @@ impl Provider {
                 tokio::time::sleep(delay).await;
                 answer
             }
+            "eth_getTransactionReceipt" => {
+                let receipts = provider.receipts.lock().unwrap();
+                let mut receipts = receipts.as_array().unwrap().iter();
+                receipts.find(|r| r["transactionHash"] == request["params"][0]).cloned().into()
+            }
             "eth_getLogs" => json!([]),
             _ => Value::Null,
         };
@@ -97,11 +102,16 @@ struct Setup {
     provider: Provider,
     engine: Arc<ProxyEngine>,
     cache: Arc<CacheManager>,
+    chain: Arc<ChainState>,
     reorgs: ReorgManager,
 }
 
 impl Setup {
     async fn new(block: Value, receipts: Value) -> Self {
+        Self::at_tip(130, block, receipts).await
+    }
+
+    async fn at_tip(tip: u64, block: Value, receipts: Value) -> Self {
         let provider = Provider::default();
         *provider.block.lock().unwrap() = block;
         *provider.receipts.lock().unwrap() = receipts;
@@ -111,7 +121,7 @@ impl Setup {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let chain = Arc::new(ChainState::new());
-        let _ = chain.update_tip_simple(130).await;
+        let _ = chain.update_tip_simple(tip).await;
         let cache = CacheManager::new(&CacheManagerConfig::default(), chain.clone()).unwrap();
         let cache = Arc::new(cache);
         let upstreams = UpstreamManagerBuilder::new().chain_state(chain.clone()).build().unwrap();
@@ -127,16 +137,20 @@ impl Setup {
             Arc::new(MetricsCollector::new().unwrap()),
             Arc::new(AlertManager::new()),
         ));
-        let reorgs = ReorgManager::new(ReorgManagerConfig::default(), chain, cache.clone());
-        Self { provider, engine, cache, reorgs }
+        let reorgs = ReorgManager::new(ReorgManagerConfig::default(), chain.clone(), cache.clone());
+        Self { provider, engine, cache, chain, reorgs }
     }
 
     /// Same as [`Self::new`], but the block is in the cache already.
     async fn with_cached_block(block: Value, receipts: Value) -> Self {
         let setup = Self::new(block, receipts).await;
-        setup.call("eth_getBlockByNumber", json!(["0x64", false])).await;
-        assert!(setup.cache.get_block_by_number(100).is_some());
+        setup.load_block().await;
         setup
+    }
+
+    async fn load_block(&self) {
+        self.call("eth_getBlockByNumber", json!(["0x64", false])).await;
+        assert!(self.cache.get_block_by_number(100).is_some());
     }
 
     async fn call(&self, method: &str, params: Value) -> (Value, Option<CacheStatus>) {
@@ -148,6 +162,13 @@ impl Setup {
 
     async fn block_receipts(&self, block: Value) -> (Value, Option<CacheStatus>) {
         self.call("eth_getBlockReceipts", json!([block])).await
+    }
+
+    /// Returns the number of logs of block 100. The provider says that it has none.
+    async fn logs(&self) -> (usize, Option<CacheStatus>) {
+        let filter = json!([{"fromBlock": "0x64", "toBlock": "0x64"}]);
+        let (logs, status) = self.call("eth_getLogs", filter).await;
+        (logs.as_array().unwrap().len(), status)
     }
 
     fn requests(&self) -> usize {
@@ -198,13 +219,54 @@ async fn cached_receipts_equal_those_of_the_provider() {
 #[tokio::test]
 async fn receipts_and_logs_of_the_block_are_cached_as_well() {
     let setup = Setup::with_cached_block(block(BLOCK, &[1, 2, 3]), json!(receipts())).await;
-    setup.block_receipts(json!(hash(BLOCK))).await;
+    setup.block_receipts(json!("0x64")).await;
 
     let answer = setup.call("eth_getTransactionReceipt", json!([hash(2)])).await;
     assert_eq!(answer, (receipt(BLOCK, 2, 1), FULL));
-    let filter = json!([{"fromBlock": "0x64", "toBlock": "0x64"}]);
-    let (logs, status) = setup.call("eth_getLogs", filter).await;
-    assert_eq!((logs.as_array().unwrap().len(), status), (3, FULL));
+    assert_eq!(setup.logs().await, (3, FULL));
+}
+
+/// A provider can return the receipts of an abandoned block if it is asked for its hash.
+#[tokio::test]
+async fn logs_are_not_cached_if_the_block_is_requested_by_its_hash() {
+    let setup = Setup::with_cached_block(block(BLOCK, &[1, 2, 3]), json!(receipts())).await;
+    setup.block_receipts(json!(hash(BLOCK))).await;
+
+    assert_eq!(setup.block_receipts(json!(hash(BLOCK))).await, (json!(receipts()), FULL));
+    assert_eq!(setup.logs().await, (0, MISS));
+}
+
+/// Without a WebSocket connection, nobody tells Prism that a block near the tip was replaced.
+#[tokio::test]
+async fn logs_of_a_block_near_the_tip_are_not_cached() {
+    let setup = Setup::at_tip(111, block(BLOCK, &[1, 2, 3]), json!(receipts())).await;
+    setup.load_block().await;
+    setup.block_receipts(json!("0x64")).await;
+    assert_eq!(setup.block_receipts(json!("0x64")).await, (json!(receipts()), FULL));
+
+    let _ = setup.chain.update_tip_simple(130).await;
+    assert_eq!(setup.logs().await, (0, MISS));
+}
+
+#[tokio::test]
+async fn data_of_a_replaced_block_is_removed_if_the_block_is_requested_by_its_number() {
+    for (param, is_confirmed) in [(json!("0x64"), true), (json!(hash(BLOCK)), false)] {
+        let old_receipt = receipt(FORK, 9, 9);
+        let setup =
+            Setup::with_cached_block(block(BLOCK, &[1, 2, 3]), json!([old_receipt.clone()])).await;
+        let answer = setup.call("eth_getTransactionReceipt", json!([hash(9)])).await;
+        assert_eq!(answer, (old_receipt, MISS));
+        *setup.provider.receipts.lock().unwrap() = json!(receipts());
+
+        setup.block_receipts(param.clone()).await;
+
+        // The hash alone does not show which of the blocks is the current one
+        let status = if is_confirmed { FULL } else { MISS };
+        assert_eq!(setup.cache.get_receipt(&[9; 32]).is_none(), is_confirmed, "{param}");
+        assert_eq!(setup.block_receipts(param.clone()).await, (json!(receipts()), status));
+        let logs = if is_confirmed { (3, FULL) } else { (0, MISS) };
+        assert_eq!(setup.logs().await, logs, "{param}");
+    }
 }
 
 #[tokio::test]
@@ -279,6 +341,14 @@ async fn receipts_of_an_unknown_block_are_not_cached() {
     let setup = Setup::new(block(BLOCK, &[1, 2, 3]), json!(receipts())).await;
     for param in [json!("0x64"), json!(hash(BLOCK))] {
         assert_eq!(setup.block_receipts(param).await, (json!(receipts()), MISS));
+    }
+    assert!(setup.cache.get_receipt(&[1; 32]).is_none());
+
+    // The hash of a block does not tell if it is part of the chain
+    setup.call("eth_getBlockByHash", json!([hash(BLOCK), false])).await;
+    assert!(setup.cache.get_block_by_hash(&[BLOCK; 32]).is_some());
+    for _ in 0..2 {
+        assert_eq!(setup.block_receipts(json!(hash(BLOCK))).await, (json!(receipts()), MISS));
     }
     assert!(setup.cache.get_receipt(&[1; 32]).is_none());
 

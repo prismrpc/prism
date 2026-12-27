@@ -881,11 +881,40 @@ impl CacheManager {
     /// Invalidates a block if logs, transactions or receipts of another block are cached for its
     /// height.
     pub(crate) async fn drop_other_blocks(&self, block_number: u64, block_hash: &[u8; 32]) {
-        if self.log_cache.has_other_block(block_number, block_hash) ||
-            self.transaction_cache.has_other_block(block_number, block_hash)
-        {
+        if self.has_other_block(block_number, block_hash) {
             self.invalidate_block(block_number).await;
         }
+    }
+
+    /// Checks if logs, transactions or receipts of another block at the same height are cached.
+    pub(crate) fn has_other_block(&self, block_number: u64, block_hash: &[u8; 32]) -> bool {
+        self.log_cache.has_other_block(block_number, block_hash) ||
+            self.transaction_cache.has_other_block(block_number, block_hash)
+    }
+
+    /// Removes logs, transactions and receipts of other blocks at the height of a cached block
+    /// that a provider has just confirmed. The block itself stays in the cache.
+    ///
+    /// Returns a snapshot for storing data of the block, or `None` if it can have been replaced
+    /// since the given one.
+    pub(crate) async fn drop_other_blocks_since(
+        &self,
+        snapshot: CacheSnapshot,
+        block_number: u64,
+        block_hash: &[u8; 32],
+    ) -> Option<CacheSnapshot> {
+        if !self.log_cache.is_unchanged_since(snapshot) ||
+            self.is_replaced_block(block_number, block_hash)
+        {
+            return None;
+        }
+        if !self.has_other_block(block_number, block_hash) {
+            return Some(snapshot);
+        }
+        info!(block = block_number, "removing data of a block that was replaced");
+        let new_snapshot = self.log_cache.invalidate_blocks_since(snapshot, [block_number]);
+        self.transaction_cache.invalidate_block(block_number).await;
+        new_snapshot
     }
 
     /// Removes blocks whose logs turned out to be replaced, as [`Self::invalidate_block`] does.

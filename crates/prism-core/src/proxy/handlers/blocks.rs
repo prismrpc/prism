@@ -214,11 +214,13 @@ impl BlocksHandler {
         debug!(?block, "block receipts cache miss, fetching from upstream");
         self.ctx.metrics_collector.record_cache_miss("eth_getBlockReceipts");
 
-        let snapshot = self.ctx.cache_manager.log_cache.snapshot();
+        let cache_manager = &self.ctx.cache_manager;
+        let snapshot = cache_manager.log_cache.snapshot();
+        let safe_block = cache_manager.log_cache.safe_block(cache_manager.get_current_tip());
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(receipts) = response.result.as_ref().and_then(Value::as_array) {
-            self.cache_receipts_from_response(receipts, block, snapshot).await;
+            self.cache_receipts_from_response(receipts, block, snapshot, safe_block).await;
         }
 
         Ok(response)
@@ -237,16 +239,22 @@ impl BlocksHandler {
         Some(receipts.iter().map(|receipt| receipt_record_to_json(receipt)).collect())
     }
 
-    /// Caches the receipts of a block that a provider returned, along with their logs.
+    /// Caches the receipts of a block that a provider returned.
     ///
     /// Only the block itself tells if they are complete, so it has to be cached. It also has to be
     /// part of the chain: a transaction can be in an abandoned block as well, whose receipt must
     /// not replace the current one.
+    ///
+    /// A reorg can go unnoticed without a `WebSocket` connection. Only an answer to a request by
+    /// number shows that the block is still part of the chain. What is cached of another block at
+    /// its height is outdated then, and its logs are cached as well, unless the block is newer than
+    /// `safe_block` and can still be replaced.
     async fn cache_receipts_from_response(
         &self,
         receipts: &[Value],
         block: RequestedBlock,
         snapshot: CacheSnapshot,
+        safe_block: u64,
     ) {
         let cache_manager = &self.ctx.cache_manager;
         let number = match block {
@@ -280,8 +288,26 @@ impl BlocksHandler {
             );
             return;
         }
-        let store =
-            cache_manager.insert_block_receipts(header.number, &header.hash, receipts, snapshot);
+        let is_confirmed = matches!(block, RequestedBlock::Number(_));
+        let snapshot = if is_confirmed {
+            cache_manager
+                .drop_other_blocks_since(snapshot, header.number, &header.hash)
+                .await
+        } else {
+            (!cache_manager.has_other_block(header.number, &header.hash)).then_some(snapshot)
+        };
+        let Some(snapshot) = snapshot else {
+            debug!(?block, "block can have been replaced, not caching its receipts");
+            return;
+        };
+        let with_logs = is_confirmed && header.number <= safe_block;
+        let store = cache_manager.insert_block_receipts(
+            header.number,
+            &header.hash,
+            receipts,
+            snapshot,
+            with_logs,
+        );
         cache_manager
             .store_if_current(snapshot, header.number, &header.hash, store)
             .await;
