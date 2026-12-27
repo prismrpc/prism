@@ -9,7 +9,8 @@ use futures::future::join_all;
 use crate::{
     types::UpstreamConfig,
     upstream::{
-        circuit_breaker::CircuitBreakerState, endpoint::UpstreamEndpoint, http_client::HttpClient,
+        answers::AnswerChecks, circuit_breaker::CircuitBreakerState, endpoint::UpstreamEndpoint,
+        http_client::HttpClient,
     },
 };
 
@@ -61,6 +62,7 @@ pub struct LoadBalancer {
     upstreams: ArcSwap<Vec<Arc<UpstreamEndpoint>>>,
     current_index: AtomicUsize,
     config: LoadBalancerConfig,
+    answer_checks: Arc<AnswerChecks>,
 }
 
 impl Default for LoadBalancer {
@@ -86,14 +88,37 @@ impl LoadBalancer {
             upstreams: ArcSwap::from_pointee(Vec::new()),
             current_index: AtomicUsize::new(0),
             config,
+            answer_checks: Arc::default(),
         }
+    }
+
+    /// Sets the checks for the answers of upstreams that are added from now on.
+    #[must_use]
+    pub fn with_answer_checks(mut self, checks: Arc<AnswerChecks>) -> Self {
+        self.answer_checks = checks;
+        self
+    }
+
+    /// Returns the checks that all upstreams share.
+    #[must_use]
+    pub fn answer_checks(&self) -> &Arc<AnswerChecks> {
+        &self.answer_checks
+    }
+
+    fn create_upstream(
+        &self,
+        config: UpstreamConfig,
+        http_client: Arc<HttpClient>,
+    ) -> Arc<UpstreamEndpoint> {
+        let upstream = UpstreamEndpoint::new(config, http_client);
+        Arc::new(upstream.with_answer_checks(Arc::clone(&self.answer_checks)))
     }
 
     /// Adds a new upstream endpoint to the load balancer.
     ///
     /// Uses atomic read-copy-update to add without blocking readers.
     pub fn add_upstream(&self, config: UpstreamConfig, http_client: Arc<HttpClient>) {
-        let upstream = Arc::new(UpstreamEndpoint::new(config, http_client));
+        let upstream = self.create_upstream(config, http_client);
         self.upstreams.rcu(|current| {
             let mut new_upstreams = (**current).clone();
             new_upstreams.push(upstream.clone());
@@ -475,6 +500,7 @@ impl LoadBalancer {
                 .collect();
             new_upstreams
         });
+        self.answer_checks.forget_upstream(name);
     }
 
     /// Updates an upstream's configuration atomically.
@@ -499,7 +525,7 @@ impl LoadBalancer {
         }
 
         // Create the new upstream once, outside the rcu closure
-        let new_upstream = Arc::new(UpstreamEndpoint::new(new_config, http_client));
+        let new_upstream = self.create_upstream(new_config, http_client);
         let name_owned = name.to_string();
 
         self.upstreams.rcu(move |current| {
@@ -514,6 +540,7 @@ impl LoadBalancer {
             }
             new_upstreams
         });
+        self.answer_checks.forget_upstream(name);
         true
     }
 

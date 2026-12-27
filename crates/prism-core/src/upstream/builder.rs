@@ -1,6 +1,7 @@
 //! Builder pattern for constructing `UpstreamManager` with flexible configuration.
 
 use super::{
+    answers::AnswerChecks,
     consensus::{ConsensusConfig, ConsensusEngine},
     dynamic_registry::DynamicUpstreamRegistry,
     hedging::{HedgeConfig, HedgeExecutor},
@@ -10,7 +11,11 @@ use super::{
     router::{RoutingContext, SmartRouter},
     scoring::{ScoringConfig, ScoringEngine},
 };
-use crate::{chain::ChainState, config::AppConfig};
+use crate::{
+    chain::ChainState,
+    config::AppConfig,
+    verification::{VerificationConfig, Verifier},
+};
 use std::{path::PathBuf, sync::Arc};
 use thiserror::Error;
 use tokio::sync::RwLock;
@@ -56,6 +61,7 @@ pub struct UpstreamManagerBuilder {
     scoring_config: ScoringConfig,
     hedge_config: HedgeConfig,
     consensus_config: ConsensusConfig,
+    verification_config: VerificationConfig,
     router: Option<Arc<SmartRouter>>,
     dynamic_storage_path: Option<PathBuf>,
 }
@@ -71,6 +77,7 @@ impl UpstreamManagerBuilder {
             scoring_config: ScoringConfig::default(),
             hedge_config: HedgeConfig::default(),
             consensus_config: ConsensusConfig::default(),
+            verification_config: VerificationConfig::default(),
             router: None,
             dynamic_storage_path: None,
         }
@@ -138,6 +145,13 @@ impl UpstreamManagerBuilder {
         self
     }
 
+    /// Sets whether answers are checked against their hashes (default: enabled).
+    #[must_use]
+    pub fn verification_config(mut self, config: VerificationConfig) -> Self {
+        self.verification_config = config;
+        self
+    }
+
     /// Uses the hedging, scoring and consensus settings of the application, and its limit for the
     /// size of responses.
     #[must_use]
@@ -180,9 +194,12 @@ impl UpstreamManagerBuilder {
                 .map_err(|e| BuilderError::HttpClientInit(e.to_string()))?,
         );
 
-        let load_balancer = Arc::new(LoadBalancer::new());
-        let hedge_executor = Arc::new(HedgeExecutor::new(self.hedge_config));
+        let verifier = Arc::new(Verifier::new(&self.verification_config));
         let scoring_engine = Arc::new(ScoringEngine::new(self.scoring_config, chain_state.clone()));
+        let answer_checks = AnswerChecks::new(verifier).with_scoring(scoring_engine.clone());
+        let load_balancer =
+            Arc::new(LoadBalancer::new().with_answer_checks(Arc::new(answer_checks)));
+        let hedge_executor = Arc::new(HedgeExecutor::new(self.hedge_config));
         let consensus_engine = Arc::new(ConsensusEngine::new(self.consensus_config));
 
         // Create dynamic upstream registry

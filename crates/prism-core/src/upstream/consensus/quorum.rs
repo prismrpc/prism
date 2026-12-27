@@ -229,6 +229,17 @@ fn ignored_fields(config: &ConsensusConfig, method: &str) -> Vec<String> {
     optional.iter().map(ToString::to_string).chain(configured.cloned()).collect()
 }
 
+/// Returns `true` if two responses to this method are the same, except for fields that only some
+/// client software returns.
+pub(in crate::upstream) fn is_same_answer(
+    method: &str,
+    first: &JsonRpcResponse,
+    second: &JsonRpcResponse,
+) -> bool {
+    let ignored = ignored_fields(&ConsensusConfig::default(), method);
+    group_hash(first, &ignored) == group_hash(second, &ignored)
+}
+
 /// Returns the answer that this error stands for, for example a revert. An upstream that failed or
 /// refused the request did not give one.
 pub(super) fn answer_of_error(

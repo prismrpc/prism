@@ -117,6 +117,9 @@ mod subscription_tests;
 mod upstream_calls_tests;
 
 #[cfg(test)]
+mod verification_tests;
+
+#[cfg(test)]
 mod runtime_tests;
 
 #[cfg(test)]

@@ -311,7 +311,8 @@ pub struct JsonRpcResponse {
     #[serde(skip)]
     pub serving_upstream: Option<Arc<str>>,
     /// What consensus found out about this answer, or `None` if it came from one upstream without
-    /// consensus. Decides if it may be cached, and is not serialized to the client.
+    /// consensus. Decides if it may be cached, and is not serialized to the client. An answer that
+    /// does not match its hash has `Agreement::NONE`, also without consensus.
     #[serde(skip)]
     pub agreement: Option<Agreement>,
 }
@@ -328,6 +329,11 @@ pub struct Agreement {
     /// one if the configuration says that some fields of its answers are not compared, because
     /// they come from one upstream.
     pub only_for: Option<&'static str>,
+}
+
+impl Agreement {
+    /// For an answer that may not be cached.
+    pub(crate) const NONE: Self = Self { is_reached: false, height: None, only_for: None };
 }
 
 /// Writes either `error` or `result`, because clients take the presence of `error` for a failure.
