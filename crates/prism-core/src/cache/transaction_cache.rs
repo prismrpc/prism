@@ -232,7 +232,7 @@ impl TransactionCache {
     /// Returns the receipts of a block in the order of its transactions, or `None` unless all are
     /// cached.
     ///
-    /// Does not count as hits or misses of the receipt cache.
+    /// Does not count as hits or misses of the receipt cache, see [`Self::record_receipt_lookup`].
     #[must_use]
     pub fn get_receipts_of(&self, body: &BlockBody) -> Option<Vec<Arc<ReceiptRecord>>> {
         body.transactions
@@ -245,6 +245,16 @@ impl TransactionCache {
                     .map(|receipt| Arc::clone(&receipt))
             })
             .collect()
+    }
+
+    /// Counts a request for all receipts of a block as one hit or miss of the receipt cache.
+    pub(crate) fn record_receipt_lookup(&self, is_hit: bool) {
+        let counter = if is_hit {
+            &self.receipt_hits
+        } else {
+            &self.receipt_misses
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Checks if a transaction or receipt of another block at the same height is cached.

@@ -208,6 +208,9 @@ async fn cached_receipts_equal_those_of_the_provider() {
     }
     assert_eq!(setup.requests(), 1);
     assert_eq!(setup.cache.block_cache.hit_count(), blocks_read, "these are no block requests");
+    let receipts = &setup.cache.transaction_cache;
+    let lookups = (receipts.receipt_hit_count(), receipts.receipt_miss_count());
+    assert_eq!(lookups, (4, 1), "one for each request");
 
     let metrics = setup.engine.get_metrics_collector().get_prometheus_metrics();
     for name in ["rpc_cache_hits_total", "rpc_cache_misses_total"] {

@@ -142,6 +142,8 @@ The logs are cached as well if the block was requested by its number and is not 
 
 The client gets the answer of the provider in any case. Receipts without `status`, from before the Byzantium fork, cannot be cached, so their blocks always come from a provider.
 
+**Metrics**: Each request with a number or a hash counts once in `rpc_cache_hits_total` or `rpc_cache_misses_total`, and once as a hit or miss of the receipt cache, which the admin API and UI show.
+
 ---
 
 ### BlocksHandler::cache_block_from_response (private)

@@ -197,7 +197,9 @@ impl BlocksHandler {
             return self.ctx.forward_to_upstream(&request).await;
         };
 
-        if let Some(receipts) = self.receipts_from_cache(block) {
+        let cached = self.receipts_from_cache(block);
+        self.ctx.cache_manager.transaction_cache.record_receipt_lookup(cached.is_some());
+        if let Some(receipts) = cached {
             debug!(?block, "block receipts cache hit");
             self.ctx.metrics_collector.record_cache_hit("eth_getBlockReceipts");
 
