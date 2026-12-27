@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+* A call or a transaction that every provider refuses for the same reason, for example because its fee for blobs is too low, is not sent to further providers and does not count as a failure of the provider
+
 ## [Released]
 
 ## [Version 0.3.0](https://github.com/prismrpc/prism/releases/tag/v0.3.0)

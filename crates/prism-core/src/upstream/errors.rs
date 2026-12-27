@@ -38,6 +38,15 @@ const EXECUTION_MESSAGES: &[&str] = &[
     "insufficient funds",
     "insufficientfunds",
     "less than block base fee",
+    "max fee per blob gas less than",
+    "missing blob hashes",
+    "blob transaction has too many blobs",
+    "blob transaction of type create",
+    "has invalid hash version",
+    "eip-7702 transaction with empty auth list",
+    "eip-7702 transaction cannot be used to create",
+    "insufficient gas for floor data",
+    "nonce has max value",
     "exceeds block gas limit",
     "replacement transaction",
     "replacementnotallowed",
@@ -76,6 +85,10 @@ const REQUEST_MESSAGES: &[&str] = &[
     "too large",
     "response size",
     "execution aborted",
+    "proof window",
+    "too many storage keys",
+    "transaction type not supported",
+    "transaction gas limit too high",
 ];
 
 /// Parts of messages of upstreams that limit the number of requests.
@@ -140,6 +153,11 @@ impl RpcErrorCategory {
             -32601 => return Some(Self::RequestError),
             // Geth uses code 3 for reverts that contain data
             3 => return Some(Self::ExecutionError),
+            // eth_simulateV1: limits of the upstream, and a nonce that is too high, because an
+            // upstream that lags behind does not know the last transaction yet
+            -38026 | -38011 => return Some(Self::RequestError),
+            // eth_simulateV1: the simulated blocks or transactions are not valid
+            -38025..=-38010 => return Some(Self::ExecutionError),
             429 => return Some(Self::RateLimit),
             _ => {}
         }
@@ -554,6 +572,15 @@ mod tests {
             (-32000, "invalid opcode: INVALID"),
             (-32000, "invalid jump destination"),
             (1234, "something else"),
+            // Limits for proofs and simulations, and an upstream that lags behind
+            (-32602, "distance to target block exceeds maximum proof window"),
+            (-32602, "too many storage keys requested (max 1024, got 2000)"),
+            (4444, "pruned history unavailable"),
+            // Depends on the forks and limits that the upstream knows
+            (-32603, "transaction type not supported: blob tx (sender 0x12)"),
+            (-32603, "transaction gas limit too high (cap: 5, tx: 6)"),
+            (-38026, "too many blocks"),
+            (-38011, "nonce too high: address 0x12, tx: 5 state: 4"),
         ] {
             let category = RpcErrorCategory::from_code_and_message(code, message);
             assert_eq!(category, RpcErrorCategory::RequestError, "{code} {message}");
@@ -572,6 +599,29 @@ mod tests {
                 RpcErrorCategory::from_code_and_message(code, message),
                 RpcErrorCategory::ExecutionError
             );
+        }
+    }
+
+    #[test]
+    fn test_simulations_that_are_not_valid_are_execution_errors() {
+        for (code, message) in [
+            (-38010, "nonce too low: address 0x12, tx: 3 state: 4"),
+            (-38012, "max fee per gas less than block base fee: address 0x12"),
+            (-38015, "block gas limit reached: remaining: 5, required: 6"),
+            (-38020, "block numbers must be in order: 5 <= 6"),
+            (-38025, "max initcode size exceeded"),
+            // Geth has no code of its own for these
+            (-32603, "max fee per blob gas less than block blob gas fee: address 0x12"),
+            (-32603, "blob transaction missing blob hashes"),
+            (-32603, "blob transaction has too many blobs: have 9, max 6"),
+            (-32603, "blob 0 has invalid hash version"),
+            (-32603, "EIP-7702 transaction with empty auth list (sender 0x12)"),
+            (-32603, "nonce has max value: address 0x12, nonce: 18446744073709551615"),
+        ] {
+            let error = UpstreamError::RpcError(code, message.into(), None);
+            assert_eq!(error.rpc_category(), Some(RpcErrorCategory::ExecutionError), "{message}");
+            assert!(!error.should_penalize_upstream(), "{message}");
+            assert!(!error.should_try_next_upstream(), "{message}");
         }
     }
 
