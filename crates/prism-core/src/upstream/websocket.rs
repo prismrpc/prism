@@ -22,7 +22,7 @@ use crate::{
         CacheManager,
     },
     types::UpstreamConfig,
-    upstream::http_client::HttpClient,
+    upstream::{calls::Call, http_client::HttpClient},
     utils::hex_buffer::with_hex_u64,
 };
 
@@ -405,6 +405,9 @@ impl WebSocketHandler {
             "sending subscription message"
         );
 
+        self.http_client
+            .calls()
+            .record(Call::internal(&self.config.name, "eth_subscribe"));
         self.send(socket, Message::Text(subscribe_msg.to_string().into())).await?;
 
         tracing::debug!(upstream = %self.config.name, "subscription message sent successfully");
@@ -664,17 +667,13 @@ impl WebSocketHandler {
         reorg_manager: &Arc<ReorgManager>,
     ) -> Result<(), String> {
         let is_current = || reorg_manager.validate_block_hash(head.number, head.hash);
-        let block_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_getBlockByNumber",
-            "params": [with_hex_u64(head.number, std::string::ToString::to_string), true]
-        });
-
+        let block_params =
+            serde_json::json!([with_hex_u64(head.number, std::string::ToString::to_string), true]);
         let block_response = Self::send_json_request(
             http_client,
             url,
-            block_req,
+            "eth_getBlockByNumber",
+            block_params,
             Duration::from_secs(10),
             upstream_name,
             "block",
@@ -721,11 +720,18 @@ impl WebSocketHandler {
     async fn send_json_request(
         http_client: &Arc<HttpClient>,
         url: &str,
-        req: serde_json::Value,
+        method: &'static str,
+        params: serde_json::Value,
         timeout: Duration,
         upstream_name: &str,
         what: &str,
     ) -> Option<serde_json::Value> {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params
+        });
         let body = match serde_json::to_vec(&req) {
             Ok(b) => b,
             Err(e) => {
@@ -738,8 +744,9 @@ impl WebSocketHandler {
             }
         };
 
+        let call = Call::internal(upstream_name, method);
         let resp_bytes =
-            match http_client.send_request(url, bytes::Bytes::from(body), timeout).await {
+            match http_client.send_request(call, url, bytes::Bytes::from(body), timeout).await {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     tracing::warn!(
@@ -820,12 +827,8 @@ impl WebSocketHandler {
         upstream_name: &str,
         cache_manager: &Arc<CacheManager>,
     ) -> Option<(Vec<serde_json::Value>, CacheSnapshot)> {
-        let receipts_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_getBlockReceipts",
-            "params": [with_hex_u64(head.number, std::string::ToString::to_string)]
-        });
+        let receipts_params =
+            serde_json::json!([with_hex_u64(head.number, std::string::ToString::to_string)]);
 
         // The block can be replaced while its receipts are fetched.
         let snapshot = cache_manager.log_cache.snapshot();
@@ -833,7 +836,8 @@ impl WebSocketHandler {
         let mut response = Self::send_json_request(
             http_client,
             url,
-            receipts_req,
+            "eth_getBlockReceipts",
+            receipts_params,
             Duration::from_secs(10),
             upstream_name,
             "receipts",

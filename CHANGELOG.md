@@ -16,9 +16,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * For `latest`, `eth_getBlockReceipts` returns the receipts of the newest block that a healthy provider has, as `eth_getBlockByNumber` does with the block. The exception is a provider that lags behind and whose newest block is empty: its empty list is returned
 * `eth_getProof`, `eth_createAccessList`, `eth_simulateV1` and `eth_blobBaseFee`. Except for `eth_blobBaseFee`, they are sent to a provider that has the requested block. Failed calls in a simulation reach the client as the provider reports them
 * API keys without a list of allowed methods can use the new methods as well. Each request counts as one, although `eth_simulateV1`, `eth_getProof` and `eth_getBlockReceipts` can be expensive for a provider. Keys with a list do not get the new methods by themselves
+* Prism counts the calls that it really sends to each provider, with every retry, hedged request, consensus request and health check, and the new blocks it loads for the cache. `rpc_upstream_calls_total` has the labels `upstream`, `method` and `reason` (`client`, or `internal` for calls of Prism itself). The overview of the admin UI shows them next to the received requests, and the list of providers shows them for each provider. In the admin API, they are in `/admin/metrics/kpis` and as `calls` in `/admin/upstreams`
 
 ### Changed
 * Prism asks its providers for answers compressed with gzip, and unpacks them. Blocks, receipts and logs arrive much smaller, and nothing has to be configured. Providers that do not compress work as before
+* The total number of requests no longer leaves some out under load. This is the number on the overview of the admin UI and in `/admin/metrics/kpis`, and without Prometheus also the one on the traffic page and in `/admin/metrics/request-volume`. Without Prometheus, the numbers for each method can still miss some
+* In the library, `HttpClient::send_request` needs a `Call` as its first parameter, which says how the attempts are counted. `HttpClient::calls` returns the totals
 
 ### Fixed
 * `prism-cli config generate` writes `config/example.toml`, which works without changes. The old file had two settings that do not exist anymore, and two providers that do not work without an API key. The command also creates the directory of the file

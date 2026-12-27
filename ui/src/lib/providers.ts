@@ -1,11 +1,14 @@
 import { count, listOf, plural } from "@/lib/format"
-import type { Provider } from "@/lib/types"
+import type { Calls, Provider } from "@/lib/types"
 
 /**
  * Providers added through the admin API have a generated ID. Those from the config file use their
  * name as the ID, and Prism refuses to change or delete them.
  */
 export const isFromConfigFile = (provider: Provider) => provider.id === provider.name
+
+/** For whom the calls to providers were. */
+export const describeCalls = ({ client, internal }: Calls) => `${count(client)} for clients, ${count(internal)} for Prism itself`
 
 /** What the overview says first. */
 export function summarize(providers: Provider[]) {

@@ -15,6 +15,7 @@
 //! - `adversarial_tests`: Tests for adversarial scenarios and edge cases
 //! - `failover_tests`: Tests for failover between providers
 //! - `reorg_tests`: Tests for reorganizations and the chain tip
+//! - `upstream_calls_tests`: Tests for the count of calls that are sent to providers
 //! - `middleware_chain_tests`: Tests for middleware composition and ordering
 //! - `mock_infrastructure`: Reusable mock types for testing (WebSocket, RPC)
 //! - `e2e`: End-to-end tests against live devnet (requires `e2e` feature)
@@ -107,6 +108,9 @@ mod replaced_block_tests;
 
 #[cfg(test)]
 mod subscription_tests;
+
+#[cfg(test)]
+mod upstream_calls_tests;
 
 #[cfg(test)]
 mod runtime_tests;

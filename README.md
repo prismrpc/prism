@@ -195,7 +195,7 @@ enabled = true
 admin_token = "your-secure-token"  # At least 16 characters
 ```
 
-Then open `http://localhost:3031/ui/` in a browser and sign in with the `admin_token`, or with an API key with the scope `admin` or `full`. The UI shows how the providers and the cache are doing, and manages providers, alert rules and API keys.
+Then open `http://localhost:3031/ui/` in a browser and sign in with the `admin_token`, or with an API key with the scope `admin` or `full`. The UI shows how the providers and the cache are doing, and manages providers, alert rules and API keys. The [documentation](https://docs.prismrpc.dev/admin-ui) explains every page.
 
 The released binaries and the Docker image contain it. For your own builds, see [ui/README.md](ui/README.md). To leave the API on without the UI, set `ui_enabled = false`.
 
@@ -224,9 +224,9 @@ curl -H "X-Admin-Token: your-secure-token" http://localhost:3031/admin/system/st
 | Group | Endpoints | Description |
 |-------|-----------|-------------|
 | **System** | `/admin/system/*` | Health checks, version info, uptime, settings |
-| **Upstreams** | `/admin/upstreams/*` | List, create, update, delete upstreams; health checks; circuit breaker control. Upstreams that were added are still there after a restart |
+| **Upstreams** | `/admin/upstreams/*` | List, create, update, delete upstreams; calls sent to each one; health checks; circuit breaker control. Upstreams that were added are still there after a restart |
 | **Cache** | `/admin/cache/*` | Statistics, hit rates, memory usage, cache invalidation |
-| **Metrics** | `/admin/metrics/*` | KPIs, latency percentiles, request volume, error distribution |
+| **Metrics** | `/admin/metrics/*` | KPIs such as received requests and calls sent to upstreams, latency percentiles, request volume, error distribution |
 | **Alerts** | `/admin/alerts/*` | Alert management, rule configuration, acknowledgment. Rules are still there after a restart, alerts are not |
 | **API Keys** | `/admin/apikeys/*` | Key management (when auth is enabled) |
 | **Logs** | `/admin/logs/*` | Log querying and export |

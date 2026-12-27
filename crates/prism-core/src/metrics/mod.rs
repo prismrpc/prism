@@ -293,6 +293,17 @@ pub(crate) fn record_upstream_error(upstream: &str, error: &UpstreamError) {
         .set(error.as_gauge_value());
 }
 
+/// Counts one attempt to send a call to an upstream.
+pub(crate) fn record_upstream_call(upstream: &str, method: &'static str, reason: &'static str) {
+    counter!(
+        "rpc_upstream_calls_total",
+        "upstream" => upstream_to_static(upstream),
+        "method" => method,
+        "reason" => reason
+    )
+    .increment(1);
+}
+
 /// Counts a reorg after which the blocks from `first` to `last` can have been replaced.
 pub(crate) fn record_reorg(first: u64, last: u64) {
     let depth = last.saturating_sub(first).saturating_add(1);
@@ -1033,6 +1044,16 @@ impl MetricsCollector {
             total.store(0, Ordering::Relaxed);
         }
         tracing::info!("Metrics reset");
+    }
+
+    /// Keeps new requests out of the summary until the guard is dropped, like other requests do
+    /// under load.
+    ///
+    /// # Note
+    /// This is an internal API used for testing. Not intended for external use.
+    #[doc(hidden)]
+    pub async fn block_summary(&self) -> tokio::sync::RwLockReadGuard<'_, impl Sized> {
+        self.metrics.read().await
     }
 
     /// Get metrics summary

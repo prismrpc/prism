@@ -122,6 +122,7 @@ prism-core/src/
 │   ├── health.rs:9-146             # HealthChecker
 │   ├── http_client.rs              # HttpClient (reqwest wrapper)
 │   ├── load_balancer.rs            # LoadBalancer (round-robin fallback)
+│   ├── calls.rs                    # CallCounter (calls sent to each upstream)
 │   ├── circuit_breaker.rs          # CircuitBreaker pattern
 │   ├── websocket.rs                # WebSocketHandler (chain tip subscription)
 │   ├── scoring.rs                  # ScoringEngine (multi-factor upstream ranking)
