@@ -143,6 +143,11 @@ mod tests {
             "eth_getStorageAt",
             "eth_feeHistory",
             "eth_maxPriorityFeePerGas",
+            "eth_getBlockReceipts",
+            "eth_createAccessList",
+            "eth_getProof",
+            "eth_blobBaseFee",
+            "eth_simulateV1",
         ];
 
         for method in allowed_methods {

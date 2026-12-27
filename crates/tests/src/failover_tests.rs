@@ -408,8 +408,11 @@ async fn missing_data_is_looked_up_at_one_other_provider() {
     let lookups = [
         ("eth_getTransactionReceipt", hash.clone()),
         ("eth_getTransactionByHash", hash.clone()),
+        ("eth_getBlockReceipts", json!([{"blockHash": hash[0]}])),
+        ("eth_getBlockReceipts", hash.clone()),
         ("eth_getBlockByHash", hash),
         ("eth_getBlockByNumber", json!(["0x64", false])),
+        ("eth_getBlockReceipts", json!(["0x64"])),
     ];
     for hedging in [false, true] {
         for (method, params) in &lookups {
@@ -424,7 +427,7 @@ async fn missing_data_is_looked_up_at_one_other_provider() {
 
             assert_eq!(served_by(&result), "b", "{method}, hedging: {hedging}");
             let requests = (a.requests(), b.requests());
-            if *method == "eth_getBlockByNumber" {
+            if params[0] == "0x64" {
                 // Their heights are not known, so both are asked for it before. After that, the
                 // faster one comes first
                 assert!(matches!(requests, (1 | 2, 2)), "{requests:?}, hedging: {hedging}");
@@ -506,11 +509,12 @@ async fn blocks_above_the_tip_are_not_looked_up_twice() {
     let manager = manager(&[&a, &b]);
     manager.record_block_number("a", 100).await;
     manager.record_block_number("b", 100).await;
-    let request =
-        JsonRpcRequest::new("eth_getBlockByNumber", Some(json!(["0x65", false])), json!(7));
+    for method in ["eth_getBlockByNumber", "eth_getBlockReceipts"] {
+        let request = JsonRpcRequest::new(method, Some(json!(["0x65", false])), json!(7));
 
-    assert_eq!(served_by(&manager.send_request_auto(&request).await), "a");
-    assert_eq!(b.requests(), 0);
+        assert_eq!(served_by(&manager.send_request_auto(&request).await), "a");
+        assert_eq!(b.requests(), 0, "{method}");
+    }
 }
 
 /// Runs a request with hedging. A backup is asked if the first provider needs more than 100 ms.

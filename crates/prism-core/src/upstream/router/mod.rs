@@ -267,9 +267,10 @@ impl RoutingContext {
 ///
 /// Supports extracting block numbers from:
 /// - `eth_getBlockByNumber`: first param is block number/tag
-/// - `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`:
-///   second param is block number/tag, or an object with `blockNumber`
-/// - `eth_getStorageAt`: the same as third param
+/// - `eth_getBlockReceipts`: first param is block number/tag/hash, or an object with `blockNumber`
+/// - `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`,
+///   `eth_createAccessList`, `eth_simulateV1`: the same as second param
+/// - `eth_getStorageAt`, `eth_getProof`: the same as third param
 /// - `eth_feeHistory`: second param is the newest block of the range
 /// - `eth_getLogs`: `toBlock` from filter object (uses the higher bound)
 /// - `eth_getTransactionReceipt`, `eth_getTransactionByHash`: returns None (no block param)
@@ -278,7 +279,7 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
     let params = request.params.as_ref()?;
 
     match request.method.as_str() {
-        "eth_getBlockByNumber" => {
+        "eth_getBlockByNumber" | "eth_getBlockReceipts" => {
             let block_param = params.get(0).or_else(|| params.as_array()?.first())?;
             parse_block_param(block_param)
         }
@@ -287,11 +288,13 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
         "eth_getTransactionCount" |
         "eth_call" |
         "eth_estimateGas" |
+        "eth_createAccessList" |
+        "eth_simulateV1" |
         "eth_feeHistory" => {
             let block_param = params.get(1).or_else(|| params.as_array()?.get(1))?;
             parse_block_param(block_param)
         }
-        "eth_getStorageAt" => parse_block_param(params.get(2)?),
+        "eth_getStorageAt" | "eth_getProof" => parse_block_param(params.get(2)?),
         "eth_getLogs" => {
             let filter = params.get(0).or_else(|| params.as_array()?.first())?;
             if let Some(to_block) = filter.get("toBlock") {
@@ -306,15 +309,22 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
     }
 }
 
+/// Length of a block hash as a hex string with `0x`.
+const BLOCK_HASH_LENGTH: usize = 66;
+
 /// Parses a block parameter value (hex string or tag, or an object with `blockNumber` as in
 /// EIP-1898) into a block number.
 ///
 /// Returns None for special tags like "latest", "pending", "earliest" since
-/// these don't require a specific block number from the upstream.
+/// these don't require a specific block number from the upstream, and for block hashes.
 fn parse_block_param(value: &serde_json::Value) -> Option<u64> {
     use crate::utils::BlockParameter;
 
     let s = value.get("blockNumber").unwrap_or(value).as_str()?;
+    // With many leading zeros, a hash would look like a small number
+    if s.len() == BLOCK_HASH_LENGTH {
+        return None;
+    }
     BlockParameter::parse_number(s)
 }
 
@@ -375,6 +385,10 @@ pub fn may_exist_elsewhere(request: &JsonRpcRequest, response: &JsonRpcResponse,
         "eth_getBlockByNumber" => {
             extract_requested_block(request).is_some_and(|number| number <= tip)
         }
+        // Blocks that are named by a hash or a tag are expected to exist
+        "eth_getBlockReceipts" => {
+            extract_requested_block(request).is_none_or(|number| number <= tip)
+        }
         _ => false,
     }
 }
@@ -393,7 +407,14 @@ mod tests {
                 json!(1),
             ))
         };
-        for method in ["eth_getBalance", "eth_getTransactionCount", "eth_call", "eth_estimateGas"] {
+        for method in [
+            "eth_getBalance",
+            "eth_getTransactionCount",
+            "eth_call",
+            "eth_estimateGas",
+            "eth_createAccessList",
+            "eth_simulateV1",
+        ] {
             assert_eq!(requested(method, json!("0x10")), Some(16), "{method}");
             assert_eq!(requested(method, json!({"blockNumber": "0x10"})), Some(16), "{method}");
             assert_eq!(requested(method, json!({"blockHash": "0x10"})), None, "{method}");
@@ -403,18 +424,61 @@ mod tests {
         assert_eq!(requested("eth_feeHistory", json!("0x10")), Some(16));
         assert_eq!(requested("eth_sendRawTransaction", json!("0x10")), None);
         assert_eq!(requested("eth_maxPriorityFeePerGas", json!("0x10")), None);
+        assert_eq!(requested("eth_blobBaseFee", json!("0x10")), None);
     }
 
     #[test]
-    fn test_requested_block_of_storage_is_the_third_parameter() {
-        let requested = |params| {
-            extract_requested_block(&JsonRpcRequest::new("eth_getStorageAt", params, json!(1)))
-        };
+    fn test_requested_block_of_storage_and_proofs_is_the_third_parameter() {
         // The slot must not be taken for the block
-        assert_eq!(requested(Some(json!(["0xaa", "0x5", "0x10"]))), Some(16));
-        assert_eq!(requested(Some(json!(["0xaa", "0x5", {"blockNumber": "0x10"}]))), Some(16));
-        assert_eq!(requested(Some(json!(["0xaa", "0x5", "latest"]))), None);
-        assert_eq!(requested(Some(json!(["0xaa", "0x5"]))), None);
-        assert_eq!(requested(None), None);
+        for (method, slot) in [("eth_getStorageAt", json!("0x5")), ("eth_getProof", json!(["0x5"]))]
+        {
+            let requested = |block: Option<serde_json::Value>| {
+                let mut params = vec![json!("0xaa"), slot.clone()];
+                params.extend(block);
+                extract_requested_block(&JsonRpcRequest::new(method, Some(params.into()), json!(1)))
+            };
+            assert_eq!(requested(Some(json!("0x10"))), Some(16), "{method}");
+            assert_eq!(requested(Some(json!({"blockNumber": "0x10"}))), Some(16), "{method}");
+            assert_eq!(requested(Some(json!("latest"))), None, "{method}");
+            assert_eq!(requested(None), None, "{method}");
+            assert_eq!(extract_requested_block(&JsonRpcRequest::new(method, None, json!(1))), None);
+        }
+    }
+
+    /// A hash that would be 255 as a number.
+    const HASH: &str = "0x00000000000000000000000000000000000000000000000000000000000000ff";
+
+    fn block_receipts(block: &serde_json::Value) -> JsonRpcRequest {
+        JsonRpcRequest::new("eth_getBlockReceipts", Some(json!([block])), json!(1))
+    }
+
+    #[test]
+    fn test_requested_block_of_receipts() {
+        let requested = |block| extract_requested_block(&block_receipts(&block));
+        assert_eq!(requested(json!("0x10")), Some(16));
+        assert_eq!(requested(json!({"blockNumber": "0x10"})), Some(16));
+        for other in [json!("latest"), json!(HASH), json!({"blockHash": HASH}), json!(null)] {
+            assert_eq!(requested(other.clone()), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn test_missing_receipts_of_a_block_may_exist_elsewhere() {
+        let answer = |result| JsonRpcResponse::success(result, std::sync::Arc::new(json!(1)));
+        let missing =
+            |block| may_exist_elsewhere(&block_receipts(&block), &answer(json!(null)), 100);
+        for block in [
+            json!("0x64"),
+            json!({"blockNumber": "0x64"}),
+            json!(HASH),
+            json!({"blockHash": HASH}),
+            json!("latest"),
+        ] {
+            assert!(missing(block.clone()), "{block}");
+        }
+        assert!(!missing(json!("0x65")));
+        assert!(!missing(json!({"blockNumber": "0x65"})));
+        // A block without transactions
+        assert!(!may_exist_elsewhere(&block_receipts(&json!("0x64")), &answer(json!([])), 100));
     }
 }

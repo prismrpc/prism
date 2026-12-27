@@ -63,6 +63,11 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "eth_feeHistory",
     "eth_maxPriorityFeePerGas",
     "eth_getStorageAt",
+    "eth_getBlockReceipts",
+    "eth_createAccessList",
+    "eth_getProof",
+    "eth_blobBaseFee",
+    "eth_simulateV1",
 ];
 
 /// Pre-computed `HashSet` for O(1) method lookups

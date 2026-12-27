@@ -226,6 +226,11 @@ See [config.md](components/config/config.md) for complete configuration referenc
 - `eth_getStorageAt`
 - `eth_feeHistory`
 - `eth_maxPriorityFeePerGas`
+- `eth_blobBaseFee`
+- `eth_getBlockReceipts` - If a provider answers `null`, another one is asked. See [Missing Data](components/upstream/upstream_router.md#missing-data)
+- `eth_getProof`
+- `eth_createAccessList`
+- `eth_simulateV1`
 - `eth_sendRawTransaction` - Sent to one provider, and to the next one if that fails. See [Transactions](components/upstream/upstream_router.md#transactions)
 
 ## Metrics & Observability

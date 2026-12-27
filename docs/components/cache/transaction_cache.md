@@ -8,7 +8,6 @@ The cache enables fast responses to RPC methods like:
 - `eth_getTransactionByHash`
 - `eth_getTransactionReceipt`
 - `eth_getBlockByNumber` (transaction data)
-- `eth_getBlockReceipts`
 
 **Location**: `crates/prism-core/src/cache/transaction_cache.rs`
 
@@ -516,7 +515,6 @@ block_transactions: DashMap<u64, Vec<[u8; 32]>>
 
 **Benefits**:
 - Fast `eth_getBlockByNumber` responses
-- Fast `eth_getBlockReceipts` responses
 - Efficient reorg handling (invalidate entire block at once)
 
 **Lines**: 32, 69-71, 157-182, 207-241 in `crates/prism-core/src/cache/transaction_cache.rs`
@@ -891,7 +889,8 @@ async fn handle_get_transaction_by_hash(&self, params: Params) -> Result<Value> 
 - `eth_getTransactionReceipt`
 - `eth_getBlockByNumber` (uses transaction data)
 - `eth_getBlockByHash` (uses transaction data)
-- `eth_getBlockReceipts`
+
+`eth_getBlockReceipts` is not answered from the cache.
 
 ## Testing
 

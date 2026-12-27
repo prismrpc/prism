@@ -116,7 +116,7 @@ Environment variables override the file, with two underscores between section an
 | | Methods |
 |---|---|
 | **Cached** | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getLogs` |
-| **Sent to a provider** | `eth_blockNumber`, `eth_call`, `eth_chainId`, `eth_estimateGas`, `eth_feeHistory`, `eth_gasPrice`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount`, `eth_maxPriorityFeePerGas`, `eth_sendRawTransaction`, `net_version`, `web3_clientVersion` |
+| **Sent to a provider** | `eth_blobBaseFee`, `eth_blockNumber`, `eth_call`, `eth_chainId`, `eth_createAccessList`, `eth_estimateGas`, `eth_feeHistory`, `eth_gasPrice`, `eth_getBalance`, `eth_getBlockReceipts`, `eth_getCode`, `eth_getProof`, `eth_getStorageAt`, `eth_getTransactionCount`, `eth_maxPriorityFeePerGas`, `eth_sendRawTransaction`, `eth_simulateV1`, `net_version`, `web3_clientVersion` |
 
 Other methods get the JSON-RPC error `-32601`. `eth_getLogs` can cover up to 10,000 blocks per request.
 

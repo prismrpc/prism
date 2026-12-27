@@ -1,5 +1,5 @@
-//! Integration tests for sending transactions, counting them, calling contracts, and for fees and
-//! storage.
+//! Integration tests for sending transactions, counting them, calling contracts, and for fees,
+//! storage, proofs and receipts of blocks.
 
 use axum::{http::StatusCode, routing::post, Json, Router};
 use prism_core::{
@@ -238,7 +238,7 @@ async fn pending_count_is_the_highest_of_all_providers() {
 
 #[tokio::test]
 async fn reverts_reach_the_client_with_their_data() {
-    for method in ["eth_call", "eth_estimateGas"] {
+    for method in ["eth_call", "eth_estimateGas", "eth_createAccessList", "eth_simulateV1"] {
         let data = json!("0x08c379a0");
         let revert = Answer::Error(3, "execution reverted: rate limit", data.clone());
         let (a, b) = (Node::start(&[(method, revert)]).await, Node::start(&[]).await);
@@ -255,12 +255,67 @@ async fn reverts_reach_the_client_with_their_data() {
 }
 
 #[tokio::test]
-async fn next_provider_is_asked_if_one_has_no_answer_about_fees_or_storage() {
+async fn reverts_inside_of_a_result_are_no_error() {
+    let simulated = json!([{
+        "number": "0x11",
+        "calls": [
+            {"status": "0x1", "returnData": "0x", "gasUsed": "0x5208", "logs": []},
+            {
+                "status": "0x0", "returnData": "0x08c379a0", "gasUsed": "0x5300", "logs": [],
+                "error": {"code": 3, "message": "execution reverted", "data": "0x08c379a0"}
+            }
+        ]
+    }]);
+    let list = json!({"accessList": [], "error": "execution reverted", "gasUsed": "0x5300"});
+    for (method, result) in [("eth_simulateV1", simulated), ("eth_createAccessList", list)] {
+        let a = Node::start(&[(method, Answer::Result(result.clone()))]).await;
+        let b = Node::start(&[]).await;
+        let request = JsonRpcRequest::new(method, Some(json!([{}, "latest"])), json!(1));
+        let response = manager(&[&a, &b]).send_request_auto(&request).await.unwrap();
+        assert!(response.error.is_none(), "{method}");
+        assert_eq!(response.result, Some(result), "{method}");
+        assert!(b.requests.lock().unwrap().is_empty(), "{method}");
+    }
+}
+
+#[tokio::test]
+async fn simulations_that_are_not_valid_do_not_count_against_the_provider() {
+    let request = JsonRpcRequest::new("eth_simulateV1", Some(json!([{}, "latest"])), json!(1));
+    for (code, message) in [
+        (-38014, "insufficient funds for gas * price + value: address 0x12"),
+        (-38020, "block numbers must be in order: 5 <= 6"),
+        (-32603, "max fee per blob gas less than block blob gas fee: address 0x12"),
+    ] {
+        let invalid = Answer::Error(code, message, Value::Null);
+        let a = Node::start(&[("eth_simulateV1", invalid)]).await;
+        let b = Node::start(&[]).await;
+        let manager = manager(&[&a, &b]);
+        match manager.send_request_auto(&request).await {
+            Err(UpstreamError::RpcError(returned, text, _)) => {
+                assert_eq!((returned, text.as_str()), (code, message));
+            }
+            other => panic!("expected the original error, got {other:?}"),
+        }
+        assert!(b.requests.lock().unwrap().is_empty(), "{message}");
+        let failures = manager.get_all_upstreams()[0].get_circuit_breaker_failure_count().await;
+        assert_eq!(failures, 0, "{message}");
+    }
+}
+
+#[tokio::test]
+async fn next_provider_is_asked_if_one_has_no_answer_about_fees_or_state() {
+    let too_old =
+        Answer::Error(-32602, "distance to target block exceeds maximum proof window", json!({}));
     let beyond = Answer::Error(-32602, "request beyond head block: requested 5, head 4", json!({}));
     for (method, params, error) in [
         ("eth_maxPriorityFeePerGas", json!([]), Answer::Error(-32601, "not offered", Value::Null)),
         ("eth_feeHistory", json!(["0x1", "latest", [50]]), beyond),
         ("eth_getStorageAt", json!([HASH, "0x0", "latest"]), refused("missing trie node")),
+        ("eth_getProof", json!([HASH, [], "0x1"]), too_old),
+        ("eth_blobBaseFee", json!([]), Answer::Error(-32601, "not offered", Value::Null)),
+        ("eth_createAccessList", json!([{}, "0x1"]), refused("header not found")),
+        ("eth_simulateV1", json!([{}]), Answer::Error(-38026, "too many blocks", Value::Null)),
+        ("eth_getBlockReceipts", json!([HASH]), refused("pruned history unavailable")),
     ] {
         let a = Node::start(&[(method, error)]).await;
         let b = Node::start(&[(method, Answer::Result(json!("0x1")))]).await;

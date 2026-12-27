@@ -177,17 +177,22 @@ pub fn is_method_supported(method: &str) -> bool
 - `eth_gasPrice` - Current gas price
 - `eth_maxPriorityFeePerGas` - Suggested tip for a transaction
 - `eth_feeHistory` - Base fees and tips of a range of blocks
+- `eth_blobBaseFee` - Base fee for blobs in the next block
 - `eth_getBalance` - Account balance lookup
 - `eth_getBlockByHash` - Block retrieval by hash (cached)
 - `eth_getBlockByNumber` - Block retrieval by number (cached)
 - `eth_getLogs` - Event logs with advanced caching
 - `eth_getTransactionByHash` - Transaction lookup (cached)
 - `eth_getTransactionReceipt` - Transaction receipt (cached)
+- `eth_getBlockReceipts` - Receipts of all transactions of a block
 - `eth_getCode` - Code of a contract
 - `eth_getStorageAt` - Storage slot of a contract
+- `eth_getProof` - Account and storage slots with their Merkle proofs
 - `eth_getTransactionCount` - Number of transactions of an account
 - `eth_call` - Call of a contract without a transaction
 - `eth_estimateGas` - Gas that a transaction needs
+- `eth_createAccessList` - Addresses and storage slots that a transaction uses
+- `eth_simulateV1` - Simulates several blocks with calls
 - `eth_sendRawTransaction` - Sends a signed transaction
 
 **Implementation Note:**

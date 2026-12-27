@@ -637,6 +637,11 @@ All handlers use the `?` operator to propagate errors up to the `ProxyEngine`, w
 | `eth_getStorageAt` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
 | `eth_feeHistory` | ProxyEngine | `forward_to_upstream` | No caching (volatile) |
 | `eth_maxPriorityFeePerGas` | ProxyEngine | `forward_to_upstream` | No caching (volatile) |
+| `eth_blobBaseFee` | ProxyEngine | `forward_to_upstream` | No caching (volatile) |
+| `eth_getBlockReceipts` | ProxyEngine | `forward_to_upstream` | No caching yet |
+| `eth_getProof` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
+| `eth_createAccessList` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
+| `eth_simulateV1` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
 | `eth_sendRawTransaction` | ProxyEngine | `forward_to_upstream` | No caching (sends a transaction) |
 | `net_version` | ProxyEngine | `forward_to_upstream` | No caching (static value) |
 | `web3_clientVersion` | ProxyEngine | `forward_to_upstream` | No caching (differs between providers) |

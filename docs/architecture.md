@@ -775,6 +775,11 @@ api_key_middleware (middleware/auth.rs:89-117)
 | `eth_getStorageAt` | Forward to upstream | No |
 | `eth_feeHistory` | Forward to upstream | No |
 | `eth_maxPriorityFeePerGas` | Forward to upstream | No |
+| `eth_blobBaseFee` | Forward to upstream | No |
+| `eth_getBlockReceipts` | Forward to upstream | No |
+| `eth_getProof` | Forward to upstream | No |
+| `eth_createAccessList` | Forward to upstream | No |
+| `eth_simulateV1` | Forward to upstream | No |
 | `eth_sendRawTransaction` | Forward to upstream (never hedged, no consensus) | No |
 | `eth_getBlockByHash` | BlocksHandler | Yes (BlockCache) |
 | `eth_getBlockByNumber` | BlocksHandler | Yes (BlockCache) |

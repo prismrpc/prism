@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* `eth_getBlockReceipts`, which returns all receipts of a block with one request. The block can be a number, a tag or a hash. If a provider answers `null`, another one is asked, as for single receipts
+* `eth_getProof`, `eth_createAccessList`, `eth_simulateV1` and `eth_blobBaseFee`. Except for `eth_blobBaseFee`, they are sent to a provider that has the requested block. Failed calls in a simulation reach the client as the provider reports them
+* API keys without a list of allowed methods can use the new methods as well. Each request counts as one, although `eth_simulateV1`, `eth_getProof` and `eth_getBlockReceipts` can be expensive for a provider. Keys with a list do not get the new methods by themselves
+
 ### Fixed
+* A block hash with many leading zeros is not taken for a block number when Prism looks for a provider that has the block
 * Consensus does not penalize providers for different answers if the request contains `latest` or another tag in an object with `blockNumber`
 * A call or a transaction that every provider refuses for the same reason, for example because its fee for blobs is too low, is not sent to further providers and does not count as a failure of the provider
 
