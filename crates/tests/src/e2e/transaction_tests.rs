@@ -1,4 +1,4 @@
-//! Tests for calls, transactions, fees and storage
+//! Tests for calls, transactions, fees, storage and receipts of blocks
 //!
 //! The transactions are signed in advance with the last account of the devnet, which nothing else
 //! uses. The first run after a reset of the devnet sends the transaction, and later runs send it
@@ -158,4 +158,47 @@ async fn test_eth_get_storage_at() {
         let word = request(&client, "eth_getStorageAt", json!([RECEIVER, "0x0", block])).await;
         assert_eq!(word, Ok(json!(format!("0x{}", "0".repeat(64)))), "{block}");
     }
+}
+
+#[tokio::test]
+async fn test_eth_get_block_receipts() {
+    let client = setup().await;
+    let block = request(&client, "eth_getBlockByNumber", json!(["0x1", false])).await.unwrap();
+    let transactions = block["transactions"].as_array().unwrap();
+    let hash = &block["hash"];
+    for param in
+        [json!("0x1"), json!({"blockNumber": "0x1"}), hash.clone(), json!({"blockHash": hash})]
+    {
+        let receipts = request(&client, "eth_getBlockReceipts", json!([param])).await.unwrap();
+        let receipts = receipts.as_array().unwrap();
+        assert_eq!(receipts.len(), transactions.len(), "{param}");
+        assert!(receipts.iter().all(|receipt| receipt["blockHash"] == *hash), "{param}");
+    }
+    assert!(request(&client, "eth_getBlockReceipts", json!(["latest"]))
+        .await
+        .unwrap()
+        .is_array());
+
+    let unknown = json!([format!("0x{}", "ab".repeat(32))]);
+    assert_eq!(request(&client, "eth_getBlockReceipts", unknown).await, Ok(Value::Null));
+}
+
+#[tokio::test]
+async fn test_eth_get_proof() {
+    let client = setup().await;
+    let proof = request(&client, "eth_getProof", json!([SENDER, ["0x0"], "latest"]))
+        .await
+        .unwrap();
+    assert!(!proof["accountProof"].as_array().unwrap().is_empty(), "{proof}");
+    assert_eq!(proof["storageProof"][0]["value"], "0x0");
+}
+
+#[tokio::test]
+async fn test_eth_create_access_list() {
+    let client = setup().await;
+    // Code that reads storage slot 1
+    let call = json!({"from": SENDER, "data": "0x60015400"});
+    let list = request(&client, "eth_createAccessList", json!([call, "latest"])).await.unwrap();
+    let slot = &list["accessList"][0]["storageKeys"][0];
+    assert_eq!(*slot, format!("0x{:064x}", 1), "{list}");
 }

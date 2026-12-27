@@ -624,6 +624,11 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "eth_feeHistory",
     "eth_maxPriorityFeePerGas",
     "eth_getStorageAt",
+    "eth_getBlockReceipts",
+    "eth_createAccessList",
+    "eth_getProof",
+    "eth_blobBaseFee",
+    "eth_simulateV1",
 ];
 ```
 **File Reference:** `crates/prism-core/src/types.rs`
@@ -640,16 +645,20 @@ pub const ALLOWED_METHODS: &[&str] = &[
 - `eth_gasPrice`: Current gas price estimate
 - `eth_maxPriorityFeePerGas`: Suggested tip for a transaction
 - `eth_feeHistory`: Base fees and tips of a range of blocks
+- `eth_blobBaseFee`: Base fee for blobs in the next block
 
 **Account Queries (Read-Only):**
 - `eth_getBalance`: Get ETH balance for address
 - `eth_getCode`: Get code of a contract
 - `eth_getStorageAt`: Get a storage slot of a contract
+- `eth_getProof`: Get an account and storage slots with their Merkle proofs
 - `eth_getTransactionCount`: Get number of transactions, which is the next nonce
 
 **Contract Calls (Read-Only):**
 - `eth_call`: Call a contract without a transaction
 - `eth_estimateGas`: Estimate the gas of a transaction
+- `eth_createAccessList`: Get the addresses and storage slots that a transaction uses
+- `eth_simulateV1`: Simulate several blocks with calls, also with changed state
 
 **Sending:**
 - `eth_sendRawTransaction`: Send a transaction that the client has signed
@@ -661,6 +670,9 @@ pub const ALLOWED_METHODS: &[&str] = &[
 **Transaction Queries (Cacheable):**
 - `eth_getTransactionByHash`: Get transaction details
 - `eth_getTransactionReceipt`: Get transaction receipt
+
+**Receipts of a Block (Read-Only):**
+- `eth_getBlockReceipts`: Get the receipts of all transactions of a block
 
 **Log Queries (Advanced Caching):**
 - `eth_getLogs`: Get event logs with filter

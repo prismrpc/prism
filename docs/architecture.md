@@ -108,7 +108,7 @@ prism-core/src/
 │   ├── utils.rs                    # Utility functions
 │   └── handlers/
 │       ├── mod.rs                  # Handler exports
-│       ├── blocks.rs               # eth_getBlockByNumber, eth_getBlockByHash
+│       ├── blocks.rs               # eth_getBlockByNumber, eth_getBlockByHash, eth_getBlockReceipts
 │       ├── logs.rs:19-414          # eth_getLogs (with partial cache support)
 │       └── transactions.rs         # eth_getTransactionByHash, eth_getTransactionReceipt
 │
@@ -186,6 +186,7 @@ prism-core/src/
 │   │   │   eth_getLogs ──────────► LogsHandler                            │   │   │
 │   │   │   eth_getBlockByNumber ──► BlocksHandler                         │   │   │
 │   │   │   eth_getBlockByHash ────► BlocksHandler                         │   │   │
+│   │   │   eth_getBlockReceipts ──► BlocksHandler                         │   │   │
 │   │   │   eth_getTransactionByHash ► TransactionsHandler                 │   │   │
 │   │   │   eth_getTransactionReceipt ► TransactionsHandler                │   │   │
 │   │   │   other methods ─────────► forward_to_upstream()                 │   │   │
@@ -772,9 +773,14 @@ api_key_middleware (middleware/auth.rs:89-117)
 | `eth_getStorageAt` | Forward to upstream | No |
 | `eth_feeHistory` | Forward to upstream | No |
 | `eth_maxPriorityFeePerGas` | Forward to upstream | No |
+| `eth_blobBaseFee` | Forward to upstream | No |
+| `eth_getProof` | Forward to upstream | No |
+| `eth_createAccessList` | Forward to upstream | No |
+| `eth_simulateV1` | Forward to upstream | No |
 | `eth_sendRawTransaction` | Forward to upstream (never hedged, no consensus) | No |
 | `eth_getBlockByHash` | BlocksHandler | Yes (BlockCache) |
 | `eth_getBlockByNumber` | BlocksHandler | Yes (BlockCache) |
+| `eth_getBlockReceipts` | BlocksHandler | Yes (BlockCache and TransactionCache) |
 | `eth_getLogs` | LogsHandler | Yes (LogCache, partial support) |
 | `eth_getTransactionByHash` | TransactionsHandler | Yes (TransactionCache) |
 | `eth_getTransactionReceipt` | TransactionsHandler | Yes (TransactionCache) |

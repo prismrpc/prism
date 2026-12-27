@@ -211,6 +211,7 @@ See [config.md](components/config/config.md) for complete configuration referenc
 - `eth_getLogs` - Log cache with partial-range support
 - `eth_getTransactionByHash` - Transaction cache
 - `eth_getTransactionReceipt` - Transaction cache with resolved logs
+- `eth_getBlockReceipts` - Block and transaction cache, if every receipt of the block is there. If a provider answers `null`, another one is asked. See [Missing Data](components/upstream/upstream_router.md#missing-data)
 
 ### Forwarded Methods (no caching)
 - `net_version`
@@ -226,6 +227,10 @@ See [config.md](components/config/config.md) for complete configuration referenc
 - `eth_getStorageAt`
 - `eth_feeHistory`
 - `eth_maxPriorityFeePerGas`
+- `eth_blobBaseFee`
+- `eth_getProof`
+- `eth_createAccessList`
+- `eth_simulateV1`
 - `eth_sendRawTransaction` - Sent to one provider, and to the next one if that fails. See [Transactions](components/upstream/upstream_router.md#transactions)
 
 ## Metrics & Observability

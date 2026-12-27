@@ -379,6 +379,26 @@ mod tests {
     }
 
     #[test]
+    fn test_ignored_field_in_the_logs_of_block_receipts() {
+        let receipts = |log: serde_json::Value| {
+            test_response(Some(json!([{"status": "0x1", "logs": [log]}])), json!(1))
+        };
+        let responses = vec![
+            (Arc::from("up1"), receipts(json!({"data": "0x1"}))),
+            (Arc::from("up2"), receipts(json!({"data": "0x1", "blockTimestamp": "0x5"}))),
+            (Arc::from("up3"), receipts(json!({"data": "0x2"}))),
+        ];
+
+        let ignored = ["*.logs.*.blockTimestamp".to_string()];
+        let mut counts: Vec<_> = group_responses(responses, Some(&ignored))
+            .iter()
+            .map(|group| group.count)
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 2]);
+    }
+
+    #[test]
     fn test_apply_preferences_prefer_non_empty() {
         let mut groups = vec![
             ResponseGroup {

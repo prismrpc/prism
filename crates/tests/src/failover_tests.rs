@@ -306,10 +306,50 @@ async fn errors_caused_by_the_request_do_not_count_against_the_provider() {
 }
 
 #[tokio::test]
+async fn refused_methods_do_not_count_against_the_provider() {
+    let request = JsonRpcRequest::new("eth_simulateV1", Some(json!([{}, "latest"])), json!(7));
+    for (status, code, message) in [
+        (403, -32601, "rpc method is not whitelisted"),
+        (403, -32000, "eth_simulateV1 is not available on the Free tier"),
+        (403, -32600, "Unsupported method: eth_simulateV1"),
+        (404, -32601, "the method eth_simulateV1 does not exist"),
+    ] {
+        let a = Provider::start(Answer::RpcError(status, code, message)).await;
+        let only_a = manager(&[&a]);
+        for _ in 0..3 {
+            let result = only_a.send_request_auto(&request).await;
+            let Err(UpstreamError::RpcError(got_code, got_message, _)) = result else {
+                panic!("{message}: the client should get this error, got {result:?}");
+            };
+            assert_eq!((got_code, got_message.as_str()), (code, message));
+        }
+        let upstream = Arc::clone(&only_a.get_all_upstreams()[0]);
+        assert_eq!(upstream.get_circuit_breaker_failure_count().await, 0, "{message}");
+        assert_eq!(upstream.failed_requests(), 0, "{message}");
+
+        let b = Provider::start(ok()).await;
+        assert_eq!(served_by(&manager(&[&a, &b]).send_request_auto(&request).await), "b");
+
+        // A provider that refuses every method is still noticed
+        upstream.health_check().await;
+        assert!(!upstream.health_check().await, "{message}");
+        upstream.invalidate_health_cache();
+        assert!(!upstream.is_healthy().await, "{message}");
+    }
+}
+
+#[tokio::test]
 async fn errors_of_the_provider_open_its_breaker() {
     for failure in [
         Answer::Status(503),
         Answer::Status(401),
+        Answer::Status(403),
+        Answer::Status(404),
+        // A wrong API key, whatever the code is
+        Answer::RpcError(401, -32601, "method not found"),
+        Answer::RpcError(403, -32000, "invalid API key"),
+        Answer::RpcError(403, -32600, "Must be authenticated!"),
+        Answer::RpcError(404, -32000, "project not found"),
         Answer::RpcError(200, -32603, "Internal error"),
         Answer::RpcError(200, -32000, "internal server error"),
         Answer::BrokenGzip,
@@ -482,8 +522,11 @@ async fn missing_data_is_looked_up_at_one_other_provider() {
     let lookups = [
         ("eth_getTransactionReceipt", hash.clone()),
         ("eth_getTransactionByHash", hash.clone()),
+        ("eth_getBlockReceipts", json!([{"blockHash": hash[0]}])),
+        ("eth_getBlockReceipts", hash.clone()),
         ("eth_getBlockByHash", hash),
         ("eth_getBlockByNumber", json!(["0x64", false])),
+        ("eth_getBlockReceipts", json!(["0x64"])),
     ];
     for hedging in [false, true] {
         for (method, params) in &lookups {
@@ -498,7 +541,7 @@ async fn missing_data_is_looked_up_at_one_other_provider() {
 
             assert_eq!(served_by(&result), "b", "{method}, hedging: {hedging}");
             let requests = (a.requests(), b.requests());
-            if *method == "eth_getBlockByNumber" {
+            if params[0] == "0x64" {
                 // Their heights are not known, so both are asked for it before. After that, the
                 // faster one comes first
                 assert!(matches!(requests, (1 | 2, 2)), "{requests:?}, hedging: {hedging}");
@@ -580,11 +623,12 @@ async fn blocks_above_the_tip_are_not_looked_up_twice() {
     let manager = manager(&[&a, &b]);
     manager.record_block_number("a", 100).await;
     manager.record_block_number("b", 100).await;
-    let request =
-        JsonRpcRequest::new("eth_getBlockByNumber", Some(json!(["0x65", false])), json!(7));
+    for method in ["eth_getBlockByNumber", "eth_getBlockReceipts"] {
+        let request = JsonRpcRequest::new(method, Some(json!(["0x65", false])), json!(7));
 
-    assert_eq!(served_by(&manager.send_request_auto(&request).await), "a");
-    assert_eq!(b.requests(), 0);
+        assert_eq!(served_by(&manager.send_request_auto(&request).await), "a");
+        assert_eq!(b.requests(), 0, "{method}");
+    }
 }
 
 /// Runs a request with hedging. A backup is asked if the first provider needs more than 100 ms.

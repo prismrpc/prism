@@ -65,12 +65,15 @@ With scoring and with response-time selection, a request that an upstream cannot
 |-------|---------------|--------------------------------------------------|
 | Connection error, invalid response, an answer that cannot be unpacked | Yes | Yes |
 | HTTP errors, also 401, 403 and 404 | Yes | Yes |
+| HTTP 403 or 404 with a JSON-RPC error that says that the method is not offered, such as `-32601` or "method is not available" | Yes | No |
 | JSON-RPC `-32603` and messages such as "internal server error" | Yes | Yes |
 | Timeout of a cheap method, such as `eth_blockNumber` or `eth_getBlockByNumber` | Yes | Yes |
 | Timeout of other methods, such as `eth_call` or `eth_getLogs` | Yes | Score only. The upstream is avoided for 5 seconds, and a health check finds out if it still works |
 | HTTP 429, JSON-RPC `-32005` or messages about a rate limit | Yes | No. The upstream is avoided for 5 seconds, and its throttle rate rises |
 | Reverts and invalid parameters | No | No |
 | Rejected transactions: not enough funds, nonce too low, already known | No | No |
+| `eth_simulateV1`: simulated blocks or transactions that are not valid (`-38010` to `-38025`, except for `-38011`) | No | No |
+| `eth_simulateV1`: a limit of the provider (`-38026`), or a nonce that is too high (`-38011`), because the provider may lag behind | Yes | No |
 | Data, ranges or methods that the upstream does not serve, such as "header not found", "missing trie node", "query returned more than 10000 results" or "method not found". The error code does not matter, because some providers use `-32600` or `-32602` for their limits | Yes | No |
 | Other JSON-RPC errors, for example that a provider wants an address in `eth_getLogs` | Yes | No |
 | Prism's own limit for concurrent requests | No | No |
@@ -84,22 +87,22 @@ Errors that depend on the request do not count towards the circuit breaker, beca
 
 **Location**: `with_second_opinion()` in `router/smart.rs`
 
-An upstream that lags behind or lacks old data answers `null` for blocks, transactions and receipts that exist. If the answer to `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash` or `eth_getTransactionReceipt` is `null`, one other upstream is asked. It has 5 seconds. If it does not have the data either, fails or takes too long, the client gets `null`.
+An upstream that lags behind or lacks old data answers `null` for blocks, transactions and receipts that exist. If the answer to `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt` or `eth_getBlockReceipts` is `null`, one other upstream is asked. It has 5 seconds. If it does not have the data either, fails or takes too long, the client gets `null`.
 
-Tags and blocks above the known chain tip are not looked up twice. With consensus, the setting for empty answers applies instead.
+Blocks above the known chain tip are not looked up twice, and tags only for `eth_getBlockReceipts`. With consensus, the setting for empty answers applies instead.
 
 ### Newest Block
 
 **Location**: `with_newest_block()` in `router/smart.rs`
 
-An upstream that lags behind answers `eth_blockNumber` and `eth_getBlockByNumber` with `latest` with an old block. Clients would see new blocks late, and the chain would go back and forth between upstreams of different height. So the answer is compared to the newest block that a healthy upstream is known to have, from health checks, WebSocket notifications and earlier answers. If the answer is older:
+An upstream that lags behind answers `eth_blockNumber`, and `eth_getBlockByNumber` and `eth_getBlockReceipts` with `latest`, with an old block. Clients would see new blocks late, and the chain would go back and forth between upstreams of different height. So the answer is compared to the newest block that a healthy upstream is known to have, from health checks, WebSocket notifications and earlier answers. If the answer is older:
 
 - `eth_blockNumber` returns the number of the newest block. No additional request is sent
-- For `latest`, the newest block is requested by its number from an upstream that has it. The first answer is kept if that fails, takes longer than 5 seconds or finds nothing
+- For `latest`, the newest block, or its receipts, are requested by its number from an upstream that has it. The first answer is kept if that fails, takes longer than 5 seconds or finds nothing
 
 The newest block is never above the chain tip, so it goes down with a reorg as soon as Prism has noticed the reorg. A block that only an unhealthy upstream has does not count. With consensus for the method, its result is not changed.
 
-Other methods with `latest`, for example `eth_call` and `eth_getBalance`, still use the newest block of the upstream that answers. Their answers do not show which block that was.
+Other methods with `latest`, for example `eth_call` and `eth_getBalance`, still use the newest block of the upstream that answers. Their answers do not show which block that was. The same applies to `eth_getBlockReceipts` if the block has no transactions.
 
 ### Transactions
 
@@ -411,11 +414,12 @@ Extracts the requested block number from a JSON-RPC request for block availabili
 
 **Supported Methods**:
 - `eth_getBlockByNumber` → First param (block number/tag)
-- `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas` → Second param (block number/tag, or an object with `blockNumber`)
-- `eth_getStorageAt` → Third param (the same)
+- `eth_getBlockReceipts` → First param (block number/tag, or an object with `blockNumber`)
+- `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`, `eth_createAccessList`, `eth_simulateV1` → Second param (the same)
+- `eth_getStorageAt`, `eth_getProof` → Third param (the same)
 - `eth_feeHistory` → Second param (newest block of the range)
 - `eth_getLogs` → `toBlock` from filter object (uses higher bound)
-- Other methods → Returns `None` (no block-specific filtering)
+- Other methods, tags and block hashes → Returns `None` (no block-specific filtering)
 
 **Example**:
 ```rust

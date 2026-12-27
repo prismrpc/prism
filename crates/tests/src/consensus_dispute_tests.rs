@@ -22,6 +22,9 @@ use std::{
 
 const TIP: u64 = 10_000;
 
+/// A block hash that would be 255 as a number.
+const HASH: &str = "0x00000000000000000000000000000000000000000000000000000000000000ff";
+
 /// Upstreams named `a`, `b`, `c` and so on, and the engines that query them.
 struct Setup {
     engine: ConsensusEngine,
@@ -254,6 +257,17 @@ async fn nobody_is_penalized_for_not_having_new_data_yet() {
     }
     assert!(!Setup::is_penalized(&transaction, &pending, &Value::Null).await);
 
+    // The hash of a block does not show how old it is, but its receipts do
+    let receipts = JsonRpcRequest::new("eth_getBlockReceipts", Some(json!([HASH])), json!(1));
+    for (number, penalized) in [(TIP, false), (100, true)] {
+        let list = json!([mined(number), mined(number)]);
+        assert_eq!(
+            Setup::is_penalized(&receipts, &list, &Value::Null).await,
+            penalized,
+            "receipts of block {number}"
+        );
+    }
+
     // Different data is not a matter of time
     let (request, data) = block(TIP - 1);
     let other = json!({"number": data["number"], "hash": "0x2"});
@@ -262,7 +276,6 @@ async fn nobody_is_penalized_for_not_having_new_data_yet() {
 
 #[tokio::test]
 async fn nobody_is_penalized_if_the_requested_block_moves() {
-    const HASH: &str = "0x00000000000000000000000000000000000000000000000000000000000000ff";
     for (method, params, moves) in [
         ("eth_blockNumber", json!([]), true),
         ("eth_getBlockByNumber", json!(["pending", false]), true),
@@ -276,6 +289,16 @@ async fn nobody_is_penalized_if_the_requested_block_moves() {
         ("eth_getStorageAt", json!(["0x1", "0x0", "latest"]), true),
         ("eth_getStorageAt", json!(["0x1", "0x0"]), true),
         ("eth_getStorageAt", json!(["0x1", "0x0", "0x10"]), false),
+        ("eth_getStorageAt", json!(["0x1", "0x0", {"blockNumber": "latest"}]), true),
+        ("eth_getStorageAt", json!(["0x1", "0x0", {"blockNumber": "0x10"}]), false),
+        ("eth_getStorageAt", json!(["0x1", "0x0", {"blockHash": HASH}]), false),
+        ("eth_getProof", json!(["0x1", ["0x0"], "latest"]), true),
+        ("eth_getProof", json!(["0x1", ["0x0"]]), true),
+        ("eth_getProof", json!(["0x1", ["0x0"], "0x10"]), false),
+        ("eth_getBlockReceipts", json!(["latest"]), true),
+        ("eth_getBlockReceipts", json!(["0x10"]), false),
+        ("eth_getBlockReceipts", json!([HASH]), false),
+        ("eth_getBlockReceipts", json!([{"blockHash": HASH}]), false),
         ("eth_getLogs", json!([{"fromBlock": "0x1", "toBlock": "latest"}]), true),
         ("eth_getLogs", json!([{"fromBlock": "0x1"}]), true),
         ("eth_getLogs", json!([{"fromBlock": "0x1", "toBlock": "0x10"}]), false),
@@ -294,6 +317,9 @@ async fn nobody_is_penalized_for_another_estimate() {
         ("eth_gasPrice", json!([])),
         ("eth_maxPriorityFeePerGas", json!([])),
         ("eth_feeHistory", json!(["0x1", "0x10", [50]])),
+        ("eth_blobBaseFee", json!([])),
+        ("eth_createAccessList", json!([{}, "0x10"])),
+        ("eth_simulateV1", json!([{"blockStateCalls": [{}]}, "0x10"])),
     ] {
         let request = JsonRpcRequest::new(method, Some(params), json!(1));
         let penalized = Setup::is_penalized(&request, &json!("0x1"), &json!("0x2")).await;

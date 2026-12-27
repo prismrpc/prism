@@ -6,9 +6,11 @@ use crate::{
     cache::{
         converter::{
             block_header_and_body_to_json, block_with_transactions_to_json, json_block_to_records,
+            receipt_record_to_json,
         },
         log_cache::CacheSnapshot,
         types::{BlockBody, BlockHeader},
+        validation::are_receipts_of_block,
     },
     proxy::engine::SharedContext,
     types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
@@ -17,9 +19,45 @@ use crate::{
 
 use super::super::{errors::ProxyError, utils::parse_hash};
 
+/// Block that an `eth_getBlockReceipts` request asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestedBlock {
+    Number(u64),
+    Hash([u8; 32]),
+}
+
+impl RequestedBlock {
+    /// Reads the parameters of an `eth_getBlockReceipts` request: a number, a hash, or an object
+    /// with one of them as in EIP-1898.
+    ///
+    /// Returns `None` for tags, and for everything that Prism does not know, such as
+    /// `requireCanonical` or invalid parameters. A provider has to answer those.
+    fn from_params(params: Option<&Value>) -> Option<Self> {
+        let [block] = params?.as_array()?.as_slice() else {
+            return None;
+        };
+        let number = |value: &str| {
+            let number = value.starts_with("0x").then(|| BlockParameter::parse_number(value))?;
+            number.map(Self::Number)
+        };
+        let hash = |value: &str| parse_hash(value).ok().map(Self::Hash);
+        match block {
+            Value::String(block) => hash(block).or_else(|| number(block)),
+            Value::Object(block) if block.len() == 1 => {
+                let field = |name| block.get(name).and_then(Value::as_str);
+                field("blockHash")
+                    .and_then(hash)
+                    .or_else(|| field("blockNumber").and_then(number))
+            }
+            _ => None,
+        }
+    }
+}
+
 /// Handler for block-related RPC methods.
 ///
-/// Provides caching and upstream forwarding for `eth_getBlockByNumber` and `eth_getBlockByHash`.
+/// Provides caching and upstream forwarding for `eth_getBlockByNumber`, `eth_getBlockByHash` and
+/// `eth_getBlockReceipts`.
 pub struct BlocksHandler {
     ctx: Arc<SharedContext>,
 }
@@ -141,6 +179,140 @@ impl BlocksHandler {
         }
 
         Ok(response)
+    }
+
+    /// Handles `eth_getBlockReceipts` requests with cache lookup.
+    ///
+    /// The cache answers if it has the block and the receipt of every transaction in it. Tags
+    /// such as `latest` go directly to a provider, as for `eth_getBlockByNumber`.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError::Upstream`] if upstream request fails.
+    pub async fn handle_block_receipts_request(
+        &self,
+        request: JsonRpcRequest,
+    ) -> Result<JsonRpcResponse, ProxyError> {
+        let Some(block) = RequestedBlock::from_params(request.params.as_ref()) else {
+            debug!("forwarding request for block receipts to upstream");
+            return self.ctx.forward_to_upstream(&request).await;
+        };
+
+        let cached = self.receipts_from_cache(block);
+        self.ctx.cache_manager.transaction_cache.record_receipt_lookup(cached.is_some());
+        if let Some(receipts) = cached {
+            debug!(?block, "block receipts cache hit");
+            self.ctx.metrics_collector.record_cache_hit("eth_getBlockReceipts");
+
+            return Ok(JsonRpcResponse {
+                jsonrpc: JSONRPC_VERSION_COW,
+                result: Some(receipts),
+                error: None,
+                id: request.id,
+                cache_status: Some(CacheStatus::Full),
+                serving_upstream: None,
+            });
+        }
+
+        debug!(?block, "block receipts cache miss, fetching from upstream");
+        self.ctx.metrics_collector.record_cache_miss("eth_getBlockReceipts");
+
+        let cache_manager = &self.ctx.cache_manager;
+        let snapshot = cache_manager.log_cache.snapshot();
+        let safe_block = cache_manager.log_cache.safe_block(cache_manager.get_current_tip());
+        let response = self.ctx.forward_to_upstream(&request).await?;
+
+        if let Some(receipts) = response.result.as_ref().and_then(Value::as_array) {
+            self.cache_receipts_from_response(receipts, block, snapshot, safe_block).await;
+        }
+
+        Ok(response)
+    }
+
+    /// Builds the list of all receipts of a block, or returns `None` if one of them is missing.
+    fn receipts_from_cache(&self, block: RequestedBlock) -> Option<Value> {
+        let cache_manager = &self.ctx.cache_manager;
+        // Not with the functions for whole blocks, which count for the hit rate of block requests
+        let hash = match block {
+            RequestedBlock::Number(number) => cache_manager.get_header_by_number(number)?.hash,
+            RequestedBlock::Hash(hash) => hash,
+        };
+        let body = cache_manager.get_body_by_hash(&hash)?;
+        let receipts = cache_manager.transaction_cache.get_receipts_of(&body)?;
+        Some(receipts.iter().map(|receipt| receipt_record_to_json(receipt)).collect())
+    }
+
+    /// Caches the receipts of a block that a provider returned.
+    ///
+    /// Only the block itself tells if they are complete, so it has to be cached. It also has to be
+    /// part of the chain: a transaction can be in an abandoned block as well, whose receipt must
+    /// not replace the current one.
+    ///
+    /// A reorg can go unnoticed without a `WebSocket` connection. Only an answer to a request by
+    /// number shows that the block is still part of the chain. What is cached of another block at
+    /// its height is outdated then, and its logs are cached as well, unless the block is newer than
+    /// `safe_block` and can still be replaced.
+    async fn cache_receipts_from_response(
+        &self,
+        receipts: &[Value],
+        block: RequestedBlock,
+        snapshot: CacheSnapshot,
+        safe_block: u64,
+    ) {
+        let cache_manager = &self.ctx.cache_manager;
+        let number = match block {
+            RequestedBlock::Number(number) => Some(number),
+            RequestedBlock::Hash(hash) => {
+                cache_manager.get_header_by_hash(&hash).map(|header| header.number)
+            }
+        };
+        // The blocks that are found by their number are part of the chain
+        let header =
+            number
+                .and_then(|number| cache_manager.get_header_by_number(number))
+                .filter(|header| match block {
+                    RequestedBlock::Number(_) => true,
+                    RequestedBlock::Hash(hash) => header.hash == hash,
+                });
+        let Some((header, body)) = header.and_then(|header| {
+            let body = cache_manager.get_body_by_hash(&header.hash)?;
+            Some((header, body))
+        }) else {
+            debug!(?block, "block is not cached, not caching its receipts");
+            return;
+        };
+
+        if !are_receipts_of_block(receipts, header.number, &body) {
+            tracing::warn!(
+                block_number = header.number,
+                receipt_count = receipts.len(),
+                transaction_count = body.transactions.len(),
+                "provider returned other receipts than those of the cached block, not caching them"
+            );
+            return;
+        }
+        let is_confirmed = matches!(block, RequestedBlock::Number(_));
+        let snapshot = if is_confirmed {
+            cache_manager
+                .drop_other_blocks_since(snapshot, header.number, &header.hash)
+                .await
+        } else {
+            (!cache_manager.has_other_block(header.number, &header.hash)).then_some(snapshot)
+        };
+        let Some(snapshot) = snapshot else {
+            debug!(?block, "block can have been replaced, not caching its receipts");
+            return;
+        };
+        let with_logs = is_confirmed && header.number <= safe_block;
+        let store = cache_manager.insert_block_receipts(
+            header.number,
+            &header.hash,
+            receipts,
+            snapshot,
+            with_logs,
+        );
+        cache_manager
+            .store_if_current(snapshot, header.number, &header.hash, store)
+            .await;
     }
 
     /// Builds the answer from a cached block.

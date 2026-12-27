@@ -211,6 +211,9 @@ impl ProxyEngine {
                 self.blocks_handler.handle_block_by_number_request(request).await
             }
             "eth_getBlockByHash" => self.blocks_handler.handle_block_by_hash_request(request).await,
+            "eth_getBlockReceipts" => {
+                self.blocks_handler.handle_block_receipts_request(request).await
+            }
             "eth_getTransactionByHash" => {
                 self.transactions_handler.handle_transaction_by_hash_request(request).await
             }

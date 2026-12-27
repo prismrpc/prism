@@ -230,7 +230,7 @@ let response_bytes = http_client.send_request(
 - `UpstreamError::ResponseTooLarge`: A successful answer is larger than `max_response_size`. It is not read to the end, and not requested again
 - `UpstreamError::ConnectionFailed`: Network or protocol error, or an answer that cannot be unpacked
 
-If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one.
+If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one. With HTTP 403 and 404, this only applies to errors that say that the method is not offered. Others can mean a wrong API key or URL.
 
 **Retry Logic** (lines 133, 175-227):
 - **Max retries**: 2
@@ -677,54 +677,11 @@ Caches block header, body, and transactions.
    }
    ```
 
-##### `fetch_receipts_for_block(...)` and `cache_receipts(...)`
+##### `fetch_receipts_for_block(...)`
 
-Fetch the receipts of a block with `eth_getBlockReceipts`, and cache them with their logs. Receipts of another block at the same height are not cached.
+Fetches the receipts of a block with `eth_getBlockReceipts`. Receipts of another block at the same height are dropped.
 
-**Processing Receipts** (lines 677-703):
-
-1. **Extract Logs and Receipts** (lines 679-695):
-   ```rust
-   let mut log_records = Vec::new();
-   let mut receipts_vec = Vec::new();
-
-   for receipt_json in receipts_array {
-       // Extract logs from each receipt
-       if let Some(logs) = receipt_json.get("logs").and_then(|v| v.as_array()) {
-           for log in logs {
-               if let Some((log_id, log_record)) = json_log_to_log_record(log) {
-                   log_records.push((log_id, log_record));
-               }
-           }
-       }
-
-       // Convert receipt
-       if let Some(receipt) = json_receipt_to_receipt_record(receipt_json) {
-           receipts_vec.push(receipt);
-       }
-   }
-   ```
-
-2. **Parallel Caching** (lines 711-762):
-   ```rust
-   let logs_fut = async {
-       cache_manager.insert_logs_bulk_no_stats(log_records).await;
-       cache_manager.update_stats_on_demand().await;
-   };
-
-   let receipts_fut = async {
-       cache_manager.insert_receipts_bulk_no_stats(receipts_vec).await;
-       cache_manager.transaction_cache.update_stats_on_demand().await;
-   };
-
-   tokio::join!(logs_fut, receipts_fut);
-   ```
-
-**Performance Optimization**:
-- Uses `*_no_stats()` methods for faster insertion
-- Updates stats separately (on-demand)
-- Parallel insertion of logs and receipts via `tokio::join!`
-- Logs detailed timing information for conversion and insertion
+`CacheManager::insert_block_receipts()` in `cache/block_receipts.rs` then caches them with their logs. The handler of `eth_getBlockReceipts` uses the same function. The logs only count as all logs of the block if each of them could be read, and if there is a receipt for every transaction of the block. The handler only caches the logs of blocks that are deep enough below the tip, see [Marking Coverage](../cache/log_cache.md#marking-coverage).
 
 ---
 

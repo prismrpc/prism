@@ -53,13 +53,13 @@ fn asks_for_moving_block(request: &JsonRpcRequest) -> bool {
     let param = |index: usize| request.params.as_ref().and_then(|params| params.get(index));
     let block = match request.method.as_str() {
         "eth_blockNumber" => return true,
-        "eth_getBlockByNumber" => param(0),
+        "eth_getBlockByNumber" | "eth_getBlockReceipts" => param(0),
         "eth_getBalance" |
         "eth_getCode" |
         "eth_getTransactionCount" |
         "eth_call" |
         "eth_estimateGas" => param(1),
-        "eth_getStorageAt" => param(2),
+        "eth_getStorageAt" | "eth_getProof" => param(2),
         "eth_getLogs" => match param(0) {
             Some(filter) if filter.get("blockHash").is_some_and(|hash| !hash.is_null()) => {
                 return false;
@@ -70,24 +70,37 @@ fn asks_for_moving_block(request: &JsonRpcRequest) -> bool {
     };
     match block {
         None | Some(serde_json::Value::Null) => true,
+        // Some requests have the tag in an object, as in EIP-1898
         Some(block) => block
+            .get("blockNumber")
+            .unwrap_or(block)
             .as_str()
             .is_some_and(|tag| matches!(tag, "latest" | "pending" | "safe" | "finalized")),
     }
 }
 
-/// Returns `true` for estimates and suggestions. Each client software calculates them in its own
-/// way, and some providers use their own formula, so different answers are not wrong.
+/// Returns `true` for estimates, suggestions and simulations. Each client software calculates them
+/// in its own way, and some providers use their own formula, so different answers are not wrong.
+///
+/// Simulated blocks contain a time, a hash and error messages that the client software chooses.
 fn is_estimate(method: &str) -> bool {
     matches!(
         method,
-        "eth_estimateGas" | "eth_gasPrice" | "eth_maxPriorityFeePerGas" | "eth_feeHistory"
+        "eth_estimateGas" |
+            "eth_gasPrice" |
+            "eth_maxPriorityFeePerGas" |
+            "eth_blobBaseFee" |
+            "eth_feeHistory" |
+            "eth_createAccessList" |
+            "eth_simulateV1"
     )
 }
 
-/// Returns the block that the block, transaction or receipt in this answer belongs to.
+/// Returns the block that the block, transaction or receipts in this answer belong to.
 fn block_of_data(response: &JsonRpcResponse) -> Option<u64> {
     let result = response.result.as_ref()?;
+    // The receipts of a block are a list
+    let result = result.get(0).unwrap_or(result);
     let number = result.get("number").or_else(|| result.get("blockNumber"))?;
     BlockParameter::from_json_value(number)
 }
@@ -440,7 +453,7 @@ impl ConsensusEngine {
     ///
     /// Correct upstreams see new blocks and transactions at different times. So there is no penalty
     /// for requests that depend on the latest, safe or finalized block, and none if one side does
-    /// not have a block, transaction or receipt that is new. Estimates of gas and fees are no
+    /// not have a block, transaction or receipt that is new. Estimates and simulations are no
     /// reason either, see [`is_estimate`].
     async fn penalize(
         &self,
