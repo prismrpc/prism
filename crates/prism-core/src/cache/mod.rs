@@ -72,6 +72,7 @@
 //! - Block hash format validation
 //! - Log range boundary enforcement
 //! - Receipt transaction hash matching
+//! - Receipts of a block are compared with its transactions
 //!
 //! # Consistency Patterns
 //!
@@ -130,6 +131,7 @@
 //! [`CacheManager`]: cache_manager::CacheManager
 
 pub mod block_cache;
+mod block_receipts;
 pub mod cache_manager;
 pub mod converter;
 pub mod log_cache;

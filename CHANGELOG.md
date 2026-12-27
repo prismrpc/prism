@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * API keys without a list of allowed methods can use the new methods as well. Each request counts as one, although `eth_simulateV1`, `eth_getProof` and `eth_getBlockReceipts` can be expensive for a provider. Keys with a list do not get the new methods by themselves
 
 ### Fixed
+* If a provider returns fewer receipts for a new block than the block has transactions, the logs in them do not count as all logs of the block. `eth_getLogs` could miss logs after that
 * A block hash with many leading zeros is not taken for a block number when Prism looks for a provider that has the block
 * Consensus does not penalize providers for different answers if the request contains `latest` or another tag in an object with `blockNumber`
 * A call or a transaction that every provider refuses for the same reason, for example because its fee for blobs is too low, is not sent to further providers and does not count as a failure of the provider

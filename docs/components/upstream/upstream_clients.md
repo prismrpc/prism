@@ -667,54 +667,11 @@ Caches block header, body, and transactions.
    }
    ```
 
-##### `fetch_receipts_for_block(...)` and `cache_receipts(...)`
+##### `fetch_receipts_for_block(...)`
 
-Fetch the receipts of a block with `eth_getBlockReceipts`, and cache them with their logs. Receipts of another block at the same height are not cached.
+Fetches the receipts of a block with `eth_getBlockReceipts`. Receipts of another block at the same height are dropped.
 
-**Processing Receipts** (lines 677-703):
-
-1. **Extract Logs and Receipts** (lines 679-695):
-   ```rust
-   let mut log_records = Vec::new();
-   let mut receipts_vec = Vec::new();
-
-   for receipt_json in receipts_array {
-       // Extract logs from each receipt
-       if let Some(logs) = receipt_json.get("logs").and_then(|v| v.as_array()) {
-           for log in logs {
-               if let Some((log_id, log_record)) = json_log_to_log_record(log) {
-                   log_records.push((log_id, log_record));
-               }
-           }
-       }
-
-       // Convert receipt
-       if let Some(receipt) = json_receipt_to_receipt_record(receipt_json) {
-           receipts_vec.push(receipt);
-       }
-   }
-   ```
-
-2. **Parallel Caching** (lines 711-762):
-   ```rust
-   let logs_fut = async {
-       cache_manager.insert_logs_bulk_no_stats(log_records).await;
-       cache_manager.update_stats_on_demand().await;
-   };
-
-   let receipts_fut = async {
-       cache_manager.insert_receipts_bulk_no_stats(receipts_vec).await;
-       cache_manager.transaction_cache.update_stats_on_demand().await;
-   };
-
-   tokio::join!(logs_fut, receipts_fut);
-   ```
-
-**Performance Optimization**:
-- Uses `*_no_stats()` methods for faster insertion
-- Updates stats separately (on-demand)
-- Parallel insertion of logs and receipts via `tokio::join!`
-- Logs detailed timing information for conversion and insertion
+`CacheManager::insert_block_receipts()` in `cache/block_receipts.rs` then caches them with their logs. The handler of `eth_getBlockReceipts` uses the same function. The logs only count as all logs of the block if each of them could be read, and if there is a receipt for every transaction of the block.
 
 ---
 
