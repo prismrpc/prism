@@ -104,6 +104,30 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
   - If initialization fails, a warning is logged but the server continues without Prometheus integration
   - See [Prometheus Integration](../../README.md#prometheus-integration) in the main README for setup details
 
+### `prometheus_labels`
+
+- **Type**: Table of strings
+- **Default**: Empty
+- **Required**: Only if Prometheus scrapes several Prism servers
+- **Description**: Labels that this server has in Prometheus. All queries only use time series with these labels. Without them, the numbers of all Prism servers in the same Prometheus are added up.
+- **Validation**: Names can contain letters, digits and underscores, and cannot start with a digit
+- **Example**:
+  ```toml
+  prometheus_labels = { instance = "prism-1:3030" }
+  ```
+- **Notes**: `instance` is the address from the `targets` in the configuration of Prometheus, unless you set another one there
+
+### `ui_enabled`
+
+- **Type**: Boolean
+- **Default**: `true`
+- **Required**: No
+- **Description**: Whether the admin server also delivers the admin UI at `/ui/`. The files of the UI need no authentication. They contain no data, and the UI asks for the token or API key before it uses the API. The released binaries and the Docker image contain the UI. For your own builds, see [ui/README.md](../../ui/README.md).
+- **Example**:
+  ```toml
+  ui_enabled = false  # API only
+  ```
+
 ### `rate_limit_max_tokens`
 
 - **Type**: Integer (u32, optional)
@@ -170,6 +194,8 @@ The name can start with `PRISM_` or `PRISM__`. If both are set, `PRISM__` wins.
 | `PRISM_ADMIN__INSTANCE_NAME` | `admin.instance_name` | String | `prism-prod-1` |
 | `PRISM_ADMIN__ADMIN_TOKEN` | `admin.admin_token` | String | `your-secure-token` |
 | `PRISM_ADMIN__PROMETHEUS_URL` | `admin.prometheus_url` | String | `http://localhost:9090` |
+| `PRISM_ADMIN__PROMETHEUS_LABELS__INSTANCE` | `admin.prometheus_labels.instance` | String | `prism-1:3030` |
+| `PRISM_ADMIN__UI_ENABLED` | `admin.ui_enabled` | Boolean | `false` |
 | `PRISM_ADMIN__RATE_LIMIT_MAX_TOKENS` | `admin.rate_limit_max_tokens` | Integer | `100` |
 | `PRISM_ADMIN__RATE_LIMIT_REFILL_RATE` | `admin.rate_limit_refill_rate` | Integer | `10` |
 | `PRISM_ADMIN__DYNAMIC_UPSTREAMS_FILE` | `admin.dynamic_upstreams_file` | String | `db/dynamic_upstreams.json` |
