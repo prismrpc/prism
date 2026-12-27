@@ -52,6 +52,7 @@
 //! See [`SmartRouter`] implementation for details.
 
 pub mod builder;
+pub mod calls;
 pub mod circuit_breaker;
 pub mod consensus;
 pub mod dynamic_registry;
@@ -70,6 +71,7 @@ pub mod subscriptions;
 pub mod websocket;
 
 pub use builder::{BuilderError, UpstreamManagerBuilder};
+pub use calls::{Call, CallCounter, CallReason, CallTotals};
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerState};
 pub use consensus::{
     ConsensusConfig, ConsensusEngine, ConsensusMetadata, ConsensusResult, DisputeBehavior,

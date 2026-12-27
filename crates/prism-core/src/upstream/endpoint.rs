@@ -13,6 +13,7 @@ use crate::{
     metrics::record_upstream_error,
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig, UpstreamHealth},
     upstream::{
+        calls::{Call, CallReason},
         circuit_breaker::{CircuitBreaker, CircuitBreakerState},
         http_client::HttpClient,
         websocket::WebSocketHandler,
@@ -248,12 +249,23 @@ impl UpstreamEndpoint {
         &self,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        self.send(request).await.inspect_err(|error| self.count_error(error))
+        self.send_for(CallReason::Client, request)
+            .await
+            .inspect_err(|error| self.count_error(error))
     }
 
-    /// Like [`Self::send_request`], but does not count errors in the metrics. For health checks.
+    /// Like [`Self::send_request`], but for calls of Prism itself, such as health checks. Their
+    /// errors are not counted in the metrics.
     pub(super) async fn send(
         &self,
+        request: &JsonRpcRequest,
+    ) -> Result<JsonRpcResponse, UpstreamError> {
+        self.send_for(CallReason::Internal, request).await
+    }
+
+    async fn send_for(
+        &self,
+        reason: CallReason,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, UpstreamError> {
         let circuit_breaker_state = self.circuit_breaker.get_state().await;
@@ -281,11 +293,12 @@ impl UpstreamEndpoint {
 
         // The wait for other requests says nothing about how fast the upstream is
         let permit = self.http_client.wait_for_permit(&self.config.url).await?;
+        let call = Call::new(&self.config.name, &request.method, reason);
         let start_time = Instant::now();
         let unanswered = UnansweredRequest { upstream: self, sent: start_time };
         let result = self
             .http_client
-            .send_with_permit(permit, &self.config.url, bytes::Bytes::from(body), timeout)
+            .send_with_permit(permit, call, &self.config.url, bytes::Bytes::from(body), timeout)
             .await;
         unanswered.finished();
         let response_bytes = match result {
@@ -358,7 +371,12 @@ impl UpstreamEndpoint {
 
         let response_bytes = match self
             .http_client
-            .send_request(&self.config.url, bytes::Bytes::copy_from_slice(batch_data), timeout)
+            .send_request(
+                Call::batch(&self.config.name),
+                &self.config.url,
+                bytes::Bytes::copy_from_slice(batch_data),
+                timeout,
+            )
             .await
         {
             Ok(bytes) => bytes,

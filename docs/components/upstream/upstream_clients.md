@@ -86,6 +86,7 @@ pub struct HttpClient {
     client: Client,
     concurrent_limit: Arc<Semaphore>,
     config: HttpClientConfig,
+    calls: CallCounter,
 }
 ```
 
@@ -101,6 +102,8 @@ pub struct HttpClient {
   - Prevents overwhelming upstream providers
 
 - **`config`**: Configuration controlling timeouts and limits
+
+- **`calls`**: Number of calls sent to each upstream since the start
 
 #### PermitGuard
 
@@ -192,7 +195,7 @@ let client = HttpClient::with_config(config)?;
 
 #### Request Execution
 
-##### `send_request(&self, url: &str, body: bytes::Bytes, timeout: Duration) -> Result<bytes::Bytes, UpstreamError>`
+##### `send_request(&self, call: Call<'_>, url: &str, body: bytes::Bytes, timeout: Duration) -> Result<bytes::Bytes, UpstreamError>`
 
 Sends POST request to upstream RPC endpoint with retries and concurrency limiting.
 
@@ -201,6 +204,7 @@ Sends POST request to upstream RPC endpoint with retries and concurrency limitin
 ```rust
 let request_body = serde_json::to_vec(&json_rpc_request)?;
 let response_bytes = http_client.send_request(
+    Call::new("alchemy", "eth_call", CallReason::Client),
     "https://eth-mainnet.example.com",
     bytes::Bytes::from(request_body),
     Duration::from_secs(30),
@@ -208,6 +212,7 @@ let response_bytes = http_client.send_request(
 ```
 
 **Parameters**:
+- **`call`**: Upstream, method and reason under which each attempt is counted, see `HttpClient::calls()` and [Calls to Providers](../../deployment.md#calls-to-providers)
 - **`url`**: Upstream RPC endpoint URL
 - **`body`**: JSON-RPC request body as bytes (pre-serialized)
 - **`timeout`**: Timeout for all attempts together (not including permit acquisition)
@@ -617,7 +622,7 @@ Fetches a block with its transactions (`eth_getBlockByNumber`) and its receipts 
 
 Both are requested by number, because not every provider finds a new block by its hash at once. They are only cached if they have the announced hash, and if the block has not been replaced in the meantime.
 
-##### `send_json_request(http_client: &Arc<HttpClient>, url: &str, req: serde_json::Value, timeout: Duration, upstream_name: &str, what: &str) -> Option<serde_json::Value>`
+##### `send_json_request(http_client: &Arc<HttpClient>, url: &str, method: &'static str, params: serde_json::Value, timeout: Duration, upstream_name: &str, what: &str) -> Option<serde_json::Value>`
 
 Sends JSON-RPC request via HTTP client.
 
@@ -852,7 +857,7 @@ UpstreamError::ConnectionFailed("WebSocket send error: {e}")
 ### Example 1: Basic HTTP Request
 
 ```rust
-use prism_core::upstream::http_client::{HttpClient, HttpClientConfig};
+use prism_core::upstream::{Call, CallReason, HttpClient};
 use std::time::Duration;
 
 // Create HTTP client
@@ -870,6 +875,7 @@ let request_bytes = serde_json::to_vec(&request)?;
 
 // Send request
 let response_bytes = client.send_request(
+    Call::new("example", "eth_blockNumber", CallReason::Client),
     "https://eth-mainnet.example.com",
     bytes::Bytes::from(request_bytes),
     Duration::from_secs(10),
@@ -979,10 +985,10 @@ The WebSocket handler automatically processes `newHeads` notifications:
 ### Example 5: Error Handling Patterns
 
 ```rust
-use prism_core::upstream::UpstreamError;
+use prism_core::upstream::{Call, HttpClient, UpstreamError};
 
-async fn fetch_with_retry(client: &HttpClient, url: &str, body: bytes::Bytes) -> Result<bytes::Bytes, String> {
-    match client.send_request(url, body.clone(), Duration::from_secs(30)).await {
+async fn fetch_with_retry(client: &HttpClient, call: Call<'_>, url: &str, body: bytes::Bytes) -> Result<bytes::Bytes, String> {
+    match client.send_request(call, url, body.clone(), Duration::from_secs(30)).await {
         Ok(response) => Ok(response),
 
         Err(UpstreamError::Timeout) => {
@@ -993,7 +999,7 @@ async fn fetch_with_retry(client: &HttpClient, url: &str, body: bytes::Bytes) ->
         Err(UpstreamError::ConcurrencyLimit(_)) => {
             // Too many concurrent requests - wait and retry
             tokio::time::sleep(Duration::from_millis(100)).await;
-            client.send_request(url, body, Duration::from_secs(30))
+            client.send_request(call, url, body, Duration::from_secs(30))
                 .await
                 .map_err(|e| e.to_string())
         }

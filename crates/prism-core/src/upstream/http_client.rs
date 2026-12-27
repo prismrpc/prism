@@ -4,7 +4,11 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::{
     types::JsonRpcResponse,
-    upstream::{errors::RpcErrorCategory, UpstreamError},
+    upstream::{
+        calls::{Call, CallCounter},
+        errors::RpcErrorCategory,
+        UpstreamError,
+    },
     utils::mask_url,
 };
 
@@ -43,6 +47,7 @@ pub struct HttpClient {
     client: Client,
     concurrent_limit: Arc<Semaphore>,
     config: HttpClientConfig,
+    calls: CallCounter,
 }
 
 /// RAII guard ensuring semaphore permits are always released.
@@ -142,13 +147,21 @@ impl HttpClient {
             client,
             concurrent_limit: Arc::new(Semaphore::new(config.concurrent_limit)),
             config,
+            calls: CallCounter::default(),
         })
+    }
+
+    /// Returns how many calls were sent to each upstream, including those via WebSocket.
+    #[must_use]
+    pub fn calls(&self) -> &CallCounter {
+        &self.calls
     }
 
     /// Sends an HTTP POST request with semaphore-based concurrency control.
     ///
     /// Connection errors and HTTP 5xx answers are retried up to twice. The `timeout` covers all
-    /// attempts together, so a request that timed out is not repeated.
+    /// attempts together, so a request that timed out is not repeated. Each attempt is counted as
+    /// a `call`.
     ///
     /// # Errors
     ///
@@ -159,12 +172,13 @@ impl HttpClient {
     /// - [`UpstreamError::ConnectionFailed`] for network-related failures
     pub async fn send_request(
         &self,
+        call: Call<'_>,
         url: &str,
         body: bytes::Bytes,
         timeout: Duration,
     ) -> Result<bytes::Bytes, UpstreamError> {
         let permit = self.wait_for_permit(url).await?;
-        self.send_with_permit(permit, url, body, timeout).await
+        self.send_with_permit(permit, call, url, body, timeout).await
     }
 
     /// Waits until a request may be sent. Requests get their permits in the order they asked.
@@ -204,6 +218,7 @@ impl HttpClient {
     pub(super) async fn send_with_permit(
         &self,
         permit_guard: PermitGuard,
+        call: Call<'_>,
         url: &str,
         body: bytes::Bytes,
         timeout: Duration,
@@ -213,9 +228,10 @@ impl HttpClient {
             "http request started"
         );
 
-        let result = tokio::time::timeout(timeout, self.send_with_retries(url, body, timeout))
-            .await
-            .unwrap_or(Err(UpstreamError::Timeout));
+        let result =
+            tokio::time::timeout(timeout, self.send_with_retries(call, url, body, timeout))
+                .await
+                .unwrap_or(Err(UpstreamError::Timeout));
 
         tracing::trace!(
             available_permits = permit_guard.available_permits(),
@@ -228,6 +244,7 @@ impl HttpClient {
     /// Sends the request until it is answered, fails for good or was repeated twice.
     async fn send_with_retries(
         &self,
+        call: Call<'_>,
         url: &str,
         body: bytes::Bytes,
         timeout: Duration,
@@ -237,6 +254,9 @@ impl HttpClient {
         let mut retries = 0;
 
         loop {
+            // Before the answer, because the upstream may count attempts that are cancelled or time
+            // out, too
+            self.calls.record(call);
             let result = self
                 .client
                 .post(url)
@@ -333,7 +353,12 @@ impl HttpClient {
 #[allow(clippy::uninlined_format_args)]
 mod tests {
     use super::*;
+    use crate::upstream::calls::{CallReason, CallTotals};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_call() -> Call<'static> {
+        Call::new("test", "eth_chainId", CallReason::Client)
+    }
 
     #[test]
     fn test_http_client_config_default() {
@@ -443,7 +468,12 @@ mod tests {
         let _guard = PermitGuard::new(permit, client.concurrent_limit.clone());
 
         let result = client
-            .send_request("http://localhost:1", bytes::Bytes::from("test"), Duration::from_secs(5))
+            .send_request(
+                test_call(),
+                "http://localhost:1",
+                bytes::Bytes::from("test"),
+                Duration::from_secs(5),
+            )
             .await;
 
         assert!(result.is_err());
@@ -567,6 +597,7 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 let result = client_clone
                     .send_request(
+                        test_call(),
                         "http://localhost:1",
                         bytes::Bytes::from(r#"{"method":"test"}"#),
                         Duration::from_millis(100),
@@ -609,6 +640,7 @@ mod tests {
             handles.push(tokio::spawn(async move {
                 let result = client_clone
                     .send_request(
+                        test_call(),
                         "http://127.0.0.1:1",
                         bytes::Bytes::from(r#"{"jsonrpc":"2.0","method":"test","id":1}"#),
                         Duration::from_millis(200),
@@ -658,6 +690,7 @@ mod tests {
                 } else {
                     let _ = client_clone
                         .send_request(
+                            test_call(),
                             "http://localhost:1",
                             bytes::Bytes::from("test"),
                             Duration::from_millis(50),
@@ -688,12 +721,63 @@ mod tests {
 
         let client = HttpClient::new().expect("valid test client");
         let result = client
-            .send_request(&server.url(), bytes::Bytes::from("{}"), Duration::from_secs(5))
+            .send_request(
+                test_call(),
+                &server.url(),
+                bytes::Bytes::from("{}"),
+                Duration::from_secs(5),
+            )
             .await;
 
         let Err(UpstreamError::HttpError(400, text)) = result else {
             panic!("expected an HTTP 400 error, got {result:?}");
         };
         assert_eq!(text, format!("{}... (truncated)", "a".repeat(255)));
+    }
+
+    #[tokio::test]
+    async fn test_every_attempt_is_counted() {
+        let mut server = mockito::Server::new_async().await;
+        let client = HttpClient::new().expect("valid test client");
+        let body = bytes::Bytes::from("{}");
+
+        // A server error is retried twice, and an error of the request is not
+        for (status, attempts, sum) in [(503, 3, 3), (400, 1, 4), (200, 1, 5)] {
+            let mock = server.mock("POST", "/").with_status(status).expect(attempts);
+            let mock = mock.create_async().await;
+            let limit = Duration::from_secs(5);
+            let result = client.send_request(test_call(), &server.url(), body.clone(), limit).await;
+            assert_eq!(result.is_ok(), status == 200);
+            mock.assert_async().await;
+            mock.remove_async().await;
+            assert_eq!(
+                client.calls().of_upstream("test"),
+                CallTotals { client: sum, internal: 0 },
+                "after HTTP {status}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_calls_without_an_answer_are_counted() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let client = HttpClient::with_concurrency_limit(1).expect("valid test client");
+        let send = |limit| client.send_request(test_call(), &url, bytes::Bytes::new(), limit);
+
+        // Times out
+        assert!(send(Duration::from_millis(50)).await.is_err());
+        assert_eq!(client.calls().all().total(), 1);
+
+        // Is cancelled, like the slower one of two hedged requests
+        let cancelled = send(Duration::from_secs(5));
+        assert!(tokio::time::timeout(Duration::from_millis(50), cancelled).await.is_err());
+        assert_eq!(client.calls().all().total(), 2);
+
+        // Still waits for a permit, so nothing was sent
+        let _permit = client.wait_for_permit(&url).await.expect("a free permit");
+        let waiting = send(Duration::from_secs(5));
+        assert!(tokio::time::timeout(Duration::from_millis(50), waiting).await.is_err());
+        assert_eq!(client.calls().all().total(), 2);
     }
 }

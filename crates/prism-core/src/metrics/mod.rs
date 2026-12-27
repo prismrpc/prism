@@ -289,6 +289,17 @@ pub(crate) fn record_upstream_error(upstream: &str, error: &UpstreamError) {
         .set(error.as_gauge_value());
 }
 
+/// Counts one attempt to send a call to an upstream.
+pub(crate) fn record_upstream_call(upstream: &str, method: &'static str, reason: &'static str) {
+    counter!(
+        "rpc_upstream_calls_total",
+        "upstream" => upstream_to_static(upstream),
+        "method" => method,
+        "reason" => reason
+    )
+    .increment(1);
+}
+
 /// Counts a reorg after which the blocks from `first` to `last` can have been replaced.
 pub(crate) fn record_reorg(first: u64, last: u64) {
     let depth = last.saturating_sub(first).saturating_add(1);

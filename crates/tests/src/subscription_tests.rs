@@ -267,3 +267,40 @@ async fn test_cache_can_be_disabled() {
         runtime.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn test_calls_for_new_blocks_are_counted() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let hash = format!("0x{}", "11".repeat(32));
+    let block = BlockResponseBuilder::new(100).with_hash(&hash).with_parent_hash(&hash).build();
+    let mut http = mockito::Server::new_async().await;
+    let counter = Arc::clone(&requests);
+    http.mock("POST", "/")
+        .with_body_from_request(move |request| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let body = request.utf8_lossy_body().unwrap();
+            let result = if body.contains("eth_getBlockByNumber") {
+                &block
+            } else {
+                &Value::Null
+            };
+            json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string().into()
+        })
+        .create_async()
+        .await;
+    let provider = Provider::start(Behavior::Announce).await;
+    let runtime = start_runtime_with(&http.url(), Some(&provider.url), true);
+
+    let metrics = || runtime.metrics_collector().get_prometheus_metrics();
+    for method in ["eth_subscribe", "eth_getBlockByNumber", "eth_getBlockReceipts"] {
+        let line = format!(
+            r#"rpc_upstream_calls_total{{upstream="provider",method="{method}",reason="internal"}} "#
+        );
+        eventually(method, || metrics().contains(&line)).await;
+    }
+    // All HTTP requests, and the one for the subscription. The announced blocks do not count
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = runtime.upstream_manager().get_http_client().calls().of_upstream("provider");
+    assert_eq!((calls.client, calls.internal), (0, requests.load(Ordering::SeqCst) as u64 + 1));
+    runtime.shutdown().await;
+}
