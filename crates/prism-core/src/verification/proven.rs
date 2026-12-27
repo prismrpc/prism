@@ -1,0 +1,258 @@
+//! The blocks that the light client has proven to be part of the chain.
+
+use alloy_primitives::B256;
+use parking_lot::RwLock;
+use std::collections::BTreeMap;
+
+/// How many blocks are remembered, about one week. One takes about 50 bytes.
+const MAX_BLOCKS: usize = 50_000;
+
+/// A block by its number and hash.
+pub(crate) type BlockId = (u64, B256);
+
+/// The new blocks contradict a finalized one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Contradiction;
+
+/// Blocks that are linked with each other, from the newest that was proven back to older ones.
+///
+/// Those up to the finalized one can never be replaced. The others can, although this is rare: at
+/// least two thirds of the sync committee have signed them, or a block after them.
+#[derive(Default)]
+pub(crate) struct ProvenBlocks(RwLock<Blocks>);
+
+#[derive(Default)]
+struct Blocks {
+    hashes: BTreeMap<u64, B256>,
+    finalized: u64,
+}
+
+impl Blocks {
+    fn limit(&mut self) {
+        while self.hashes.len() > MAX_BLOCKS {
+            self.hashes.pop_first();
+        }
+    }
+
+    /// Forgets the blocks from this number on.
+    fn cut(&mut self, first: u64) {
+        self.hashes.split_off(&first);
+    }
+
+    fn is_final(&self, number: u64) -> bool {
+        number <= self.finalized && self.hashes.contains_key(&number)
+    }
+}
+
+impl ProvenBlocks {
+    pub(crate) fn hash(&self, number: u64) -> Option<B256> {
+        self.0.read().hashes.get(&number).copied()
+    }
+
+    /// Returns `true` if a block with this number is proven and cannot be replaced anymore.
+    pub(crate) fn is_final(&self, number: u64) -> bool {
+        self.0.read().is_final(number)
+    }
+
+    /// Returns the newest finalized block.
+    pub(crate) fn finalized(&self) -> Option<BlockId> {
+        let blocks = self.0.read();
+        Some((blocks.finalized, *blocks.hashes.get(&blocks.finalized)?))
+    }
+
+    /// Returns the oldest block of the chain that ends with the newest one.
+    pub(crate) fn oldest(&self) -> Option<u64> {
+        self.0.read().hashes.first_key_value().map(|(number, _)| *number)
+    }
+
+    /// Adds a new block after a known parent, and forgets the blocks that it replaces.
+    ///
+    /// Returns `false` if the parent is not known. Then nothing changes, and the blocks in between
+    /// are needed, see [`Self::replace_after_finalized`].
+    pub(crate) fn add_head(&self, (number, hash): BlockId, parent: B256) -> bool {
+        let mut blocks = self.0.write();
+        if blocks.hashes.get(&number) == Some(&hash) {
+            return true;
+        }
+        let has_parent =
+            number.checked_sub(1).and_then(|number| blocks.hashes.get(&number)) == Some(&parent);
+        if !has_parent || blocks.is_final(number) {
+            return false;
+        }
+        blocks.cut(number);
+        blocks.hashes.insert(number, hash);
+        blocks.limit();
+        true
+    }
+
+    /// Replaces all blocks after the finalized one with a head and blocks before it.
+    ///
+    /// If finalized blocks are among the new ones, they have to be the same.
+    pub(crate) fn replace_after_finalized(
+        &self,
+        head: BlockId,
+        before: &[BlockId],
+    ) -> Result<(), Contradiction> {
+        let mut blocks = self.0.write();
+        let new = || before.iter().copied().chain([head]);
+        if new().any(|(number, hash)| {
+            blocks.is_final(number) && blocks.hashes.get(&number) != Some(&hash)
+        }) {
+            return Err(Contradiction);
+        }
+        let first = blocks.finalized + 1;
+        blocks.cut(first);
+        blocks.hashes.extend(new());
+        blocks.limit();
+        Ok(())
+    }
+
+    /// Adds blocks before the oldest one.
+    pub(crate) fn add_older(&self, older: &[BlockId]) {
+        let mut blocks = self.0.write();
+        for (number, hash) in older {
+            blocks.hashes.entry(*number).or_insert(*hash);
+        }
+        blocks.limit();
+    }
+
+    /// Marks a block and those before it as finalized.
+    pub(crate) fn finalize(&self, (number, hash): BlockId) -> Result<(), Contradiction> {
+        let mut blocks = self.0.write();
+        if number <= blocks.finalized {
+            let known = blocks.hashes.get(&number);
+            return if known.is_none_or(|known| *known == hash) {
+                Ok(())
+            } else {
+                Err(Contradiction)
+            };
+        }
+        let first = blocks.finalized + 1;
+        match blocks.hashes.get(&number) {
+            Some(known) if *known == hash => {}
+            // Those after the last finalized one belong to another chain
+            Some(_) => blocks.cut(first),
+            // Nobody knows if the ones before it belong to the same chain. The ones after it are
+            // signed as well
+            None => blocks.hashes.retain(|other, _| *other < first || *other > number),
+        }
+        blocks.hashes.insert(number, hash);
+        blocks.finalized = number;
+        Ok(())
+    }
+
+    /// Forgets the blocks that can be replaced, because nothing new is known about them.
+    pub(crate) fn forget_after_finalized(&self) {
+        let mut blocks = self.0.write();
+        let first = blocks.finalized + 1;
+        blocks.cut(first);
+    }
+
+    /// Forgets everything.
+    pub(crate) fn clear(&self) {
+        *self.0.write() = Blocks::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(number: u64, chain: u8) -> BlockId {
+        let mut hash = B256::repeat_byte(chain);
+        hash[..8].copy_from_slice(&number.to_be_bytes());
+        (number, hash)
+    }
+
+    fn add(blocks: &ProvenBlocks, number: u64, chain: u8, parent: u8) -> bool {
+        blocks.add_head(block(number, chain), block(number - 1, parent).1)
+    }
+
+    #[test]
+    fn test_a_head_needs_its_parent() {
+        let blocks = ProvenBlocks::default();
+        assert!(!add(&blocks, 10, 1, 1));
+        blocks.finalize(block(9, 1)).unwrap();
+        assert!(add(&blocks, 10, 1, 1));
+        assert!(add(&blocks, 10, 1, 1));
+        assert!(!add(&blocks, 12, 1, 1));
+        assert_eq!(blocks.hash(10), Some(block(10, 1).1));
+        assert_eq!(blocks.hash(12), None);
+        assert!(blocks.is_final(9) && !blocks.is_final(10) && !blocks.is_final(8));
+    }
+
+    #[test]
+    fn test_a_reorg_replaces_the_blocks_from_there_on() {
+        let blocks = ProvenBlocks::default();
+        blocks.finalize(block(9, 1)).unwrap();
+        for number in 10..=13 {
+            assert!(add(&blocks, number, 1, 1));
+        }
+        assert!(add(&blocks, 11, 2, 1));
+        assert_eq!(blocks.hash(11), Some(block(11, 2).1));
+        assert_eq!(blocks.hash(12), None);
+        // A longer chain whose fork is not known
+        assert!(!add(&blocks, 12, 3, 3));
+        blocks
+            .replace_after_finalized(block(12, 3), &[block(9, 1), block(10, 3), block(11, 3)])
+            .unwrap();
+        assert_eq!(blocks.hash(10), Some(block(10, 3).1));
+        assert_eq!(blocks.hash(12), Some(block(12, 3).1));
+    }
+
+    #[test]
+    fn test_finalized_blocks_are_never_replaced() {
+        let blocks = ProvenBlocks::default();
+        blocks.finalize(block(9, 1)).unwrap();
+        assert!(add(&blocks, 10, 1, 1));
+        blocks.finalize(block(10, 1)).unwrap();
+        assert!(!add(&blocks, 10, 2, 1));
+        assert_eq!(
+            blocks.replace_after_finalized(block(11, 2), &[block(10, 2)]),
+            Err(Contradiction)
+        );
+        assert_eq!(blocks.finalize(block(9, 2)), Err(Contradiction));
+        assert_eq!(blocks.finalize(block(9, 1)), Ok(()));
+        assert_eq!(blocks.finalized(), Some(block(10, 1)));
+        // Not known, so nothing contradicts it
+        assert_eq!(blocks.finalize(block(5, 2)), Ok(()));
+    }
+
+    #[test]
+    fn test_another_finalized_block_replaces_those_that_were_not_final() {
+        let blocks = ProvenBlocks::default();
+        blocks.finalize(block(9, 1)).unwrap();
+        for number in 10..=13 {
+            assert!(add(&blocks, number, 1, 1));
+        }
+        blocks.finalize(block(12, 2)).unwrap();
+        assert_eq!((blocks.hash(10), blocks.hash(13)), (None, None));
+        assert!(blocks.is_final(12) && !blocks.is_final(11) && blocks.is_final(9));
+    }
+
+    /// This happens if no provider can prove the blocks in between.
+    #[test]
+    fn test_newer_blocks_stay_if_the_finalized_one_was_not_known() {
+        let blocks = ProvenBlocks::default();
+        blocks.finalize(block(9, 1)).unwrap();
+        blocks.replace_after_finalized(block(20, 1), &[]).unwrap();
+        blocks.finalize(block(15, 1)).unwrap();
+        assert_eq!(blocks.hash(20), Some(block(20, 1).1));
+        assert!(add(&blocks, 21, 1, 1));
+        blocks.finalize(block(25, 1)).unwrap();
+        assert_eq!((blocks.hash(20), blocks.hash(21)), (None, None));
+        assert!(blocks.is_final(15) && blocks.is_final(25));
+    }
+
+    #[test]
+    fn test_older_blocks_and_the_limit() {
+        let blocks = ProvenBlocks::default();
+        blocks.finalize(block(100_000, 1)).unwrap();
+        let older: Vec<_> = (40_000..100_000).map(|number| block(number, 1)).collect();
+        blocks.add_older(&older);
+        assert_eq!(blocks.oldest(), Some(100_001 - MAX_BLOCKS as u64));
+        assert!(blocks.is_final(99_999));
+        blocks.clear();
+        assert_eq!(blocks.finalized(), None);
+    }
+}

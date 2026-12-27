@@ -20,7 +20,7 @@ There are no additional requests as long as the answers match.
 
 ## What It Does Not Tell
 
-**The content is only checked against the block hash. Nothing here shows that the block with this hash is part of the chain.** A provider can invent a whole block with a hash that fits, or return an old block that was replaced. To compare the block hash between providers, use [consensus](../consensus/README.md).
+**The content is only checked against the block hash. Nothing here shows that the block with this hash is part of the chain.** A provider can invent a whole block with a hash that fits, or return an old block that was replaced. On Ethereum mainnet, the optional [light client](../light-client/README.md) proves the block hash. On other chains, compare it between providers with [consensus](../consensus/README.md).
 
 Not checked at all:
 
@@ -140,6 +140,7 @@ Further providers are asked until enough of them agree. With `failure_behavior =
 | `receipts` | All receipts of a block with their logs |
 | `receipt_transactions` | Hash, sender, recipient and new contract in these receipts |
 | `fields` | Fields that no hash covers |
+| `chain` | Whether it is the block that the [light client](../light-client/README.md) has proven. Only counted if there is one |
 
 | `outcome` | Meaning |
 |-----------|---------|
@@ -174,6 +175,7 @@ Most of the time goes into the senders of the transactions, which are remembered
 - `verification/content.rs`: compares an answer with its hashes, without deciding anything
 - `verification/rules.rs`: what each calculation depends on, and what a difference means
 - `verification/doubts.rs`: suspends calculations that do not fit the chain
+- `verification/proven.rs`: the blocks that the light client has proven
 - `verification/mod.rs`: `Verifier` returns `Verified` with the parts that were compared, `Mismatch` or `Unchecked`
 - `upstream/answers.rs`: sets answers aside and finds out who was wrong. `UpstreamEndpoint` checks every answer to a client here
 - `upstream/router/smart.rs`: `ask_others` asks the other providers and chooses an answer. `upstream/consensus/engine.rs` does the same for consensus

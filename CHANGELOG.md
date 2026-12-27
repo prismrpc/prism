@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* Optional light client for Ethereum mainnet. It proves which blocks are part of the chain, with the signatures of Ethereum's validators, and Prism compares the blocks, transactions and block receipts of all providers with them. A provider can then no longer invent a block, or return one that was replaced, once the block is proven. This takes about 12 seconds for a new block. When it starts, it also proves the blocks of the last 27 hours. If the block of a provider is not the proven one, other providers are asked. For finalized blocks, the client gets an error if none has the right one. It is a part of Prism, so there is no other program to run. It needs a beacon node, by default a public one, and a new version of Prism for each hard fork. `eth_getLogs`, single receipts, `eth_call` and balances are not proven. Turn it on with `enabled = true` in the new section `[light_client]`. See [light client](docs/components/light-client/README.md)
+* `rpc_light_client_block` shows the newest block that is proven, with the label `kind` (`head` or `finalized`). `rpc_answer_checks_total` has the new value `chain` for `check`
+
+### Changed
+* In the library, `AppConfig` has the new field `light_client`, and `Check` the new variant `Chain`
+
 ## [Released]
 
 ## [Version 0.4.0](https://github.com/prismrpc/prism/releases/tag/v0.4.0)

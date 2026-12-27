@@ -10,6 +10,7 @@ use prism_core::{
     cache::{reorg_manager::ReorgManager, CacheManager},
     chain::ChainState,
     config::AppConfig,
+    light_client,
     metrics::MetricsCollector,
     middleware::ApiKeyAuth,
     proxy::ProxyEngine,
@@ -241,6 +242,18 @@ async fn main() -> Result<()> {
         shutdown_tx.subscribe(),
     );
 
+    let light_client_handle = if config.light_client.enabled {
+        let handle = light_client::start(
+            &config.light_client,
+            services.upstream_manager.clone(),
+            services.reorg_manager.clone(),
+            shutdown_tx.subscribe(),
+        );
+        Some(handle.map_err(|e| anyhow::anyhow!("Light client initialization failed: {e}"))?)
+    } else {
+        None
+    };
+
     // Both servers share one key service, because it counts the usage of each key
     let api_keys = open_api_keys(&config).await?;
     let usage_flush_handle = api_keys.as_ref().map(|(_, auth)| auth.clone().start_usage_flush());
@@ -279,6 +292,9 @@ async fn main() -> Result<()> {
 
     let _ = shutdown_tx.send(());
     let _ = websocket_handle.await;
+    if let Some(handle) = light_client_handle {
+        let _ = handle.await;
+    }
     health_handle.abort();
     alert_evaluator_handle.abort();
     metrics_handle.abort();
@@ -452,6 +468,7 @@ mod tests {
             scoring: prism_core::upstream::ScoringConfig::default(),
             consensus: prism_core::upstream::ConsensusConfig::default(),
             verification: prism_core::verification::VerificationConfig::default(),
+            light_client: prism_core::light_client::LightClientConfig::default(),
             admin: AdminConfig::default(),
             unknown_settings: Vec::new(),
         }

@@ -118,6 +118,17 @@ enabled = true
 # it is certainly wrong, and it is not cached. Only for chains that calculate hashes like Ethereum
 strict = false
 
+# Proves which blocks are part of the Ethereum mainnet, with the signatures of its validators. The
+# check above then compares the blocks of all providers with the proven ones. Other chains are not
+# supported. The proof for a new block arrives about 12 seconds after the block.
+[light_client]
+enabled = false
+# Beacon nodes with the light client API, and services that name the starting point. Without these
+# lists, Prism uses public ones, which see the IP address of your server
+# beacon_urls = ["http://localhost:5052"]
+# checkpoint_urls = ["https://mainnet.checkpoint.sigp.io"]
+# checkpoint = "0x..."   # Finalized block of the beacon chain, instead of asking these services
+
 # Selects providers by latency, errors, rate limits and how far they are behind the chain tip,
 # instead of only by response time. `weight` of a provider applies in both cases.
 [scoring]

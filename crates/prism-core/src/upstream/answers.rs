@@ -259,11 +259,20 @@ impl AnswerChecks {
     fn penalize(&self, accused: &Accused) {
         let check = accused.mismatch.check;
         let Accused { upstream, consequences, .. } = accused;
-        tracing::warn!(
-            %upstream,
-            check = check.as_str(),
-            "provider sent wrong content, another one has content that matches the same hash"
-        );
+        if check == Check::Chain {
+            tracing::warn!(
+                %upstream,
+                block = accused.mismatch.block,
+                "provider sent a block that is not part of the chain, the light client has proven \
+                 another one"
+            );
+        } else {
+            tracing::warn!(
+                %upstream,
+                check = check.as_str(),
+                "provider sent wrong content, another one has content that matches the same hash"
+            );
+        }
         record_answer_check(upstream, check.as_str(), "wrong");
         consequences.failed_requests.fetch_add(1, Ordering::Relaxed);
         let until = super::endpoint::now_ms() + PAUSE_MS;
@@ -379,7 +388,8 @@ impl AnswerCheck {
                 let accused = Accused { upstream, mismatch: mismatch.clone(), consequences };
                 if mismatch.is_wrong {
                     self.shared.penalize(&accused);
-                } else {
+                } else if mismatch.check != Check::Chain {
+                    // A replaced block is normal during a reorg
                     self.shared.accuse(accused);
                 }
                 Err(Box::new(mismatch))

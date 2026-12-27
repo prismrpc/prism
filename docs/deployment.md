@@ -336,13 +336,16 @@ rpc_consensus_queries_total{method,outcome}   # agreed, conflict, timing or too_
 
 # Checks against the block hash
 rpc_answer_checks_total{upstream,check,outcome}   # verified, mismatch, wrong, differs, unchecked or suspended
+
+# Light client, if it is enabled
+rpc_light_client_block{kind}   # Newest proven block: head or finalized
 ```
 
 Methods that Prism does not support are counted as `method="unsupported"`.
 
 `outcome="conflict"` means that providers contradict each other, so one of them has wrong data. The log then contains a warning with their names. See [consensus](./components/consensus/README.md#key-metrics-to-track) for the other values.
 
-`outcome="wrong"` means that a provider returned a block, transaction or receipts that do not match their hash, while another one had content that does. See [verification](./components/verification/README.md).
+`outcome="wrong"` means that a provider returned a block, transaction or receipts that do not match their hash, while another one had content that does. See [verification](./components/verification/README.md). With `check="chain"`, the block is not the one that the [light client](./components/light-client/README.md) has proven.
 
 For percentiles, add up the buckets first:
 

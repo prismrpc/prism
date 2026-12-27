@@ -521,6 +521,29 @@ impl ReorgManager {
         }
     }
 
+    /// Drops everything that is cached for these heights and belongs to other blocks, because the
+    /// light client has proven that these are part of the chain.
+    pub(crate) async fn confirm_blocks(&self, blocks: &[(u64, [u8; 32])]) {
+        let _guard = self.update_lock.lock().await;
+        let first = self.chain_state.current_tip().saturating_sub(self.config.max_reorg_depth);
+        for (number, hash) in blocks {
+            let is_other = self.known_hash(*number).is_some_and(|known| known != *hash) ||
+                self.cache_manager
+                    .get_header_by_number(*number)
+                    .is_some_and(|header| header.hash != *hash);
+            // Before the invalidation, so that nothing of the other block is stored again
+            if *number >= first {
+                self.block_hash_history.insert(*number, *hash);
+            }
+            if is_other {
+                warn!(block = number, "another block was proven for this height");
+                self.cache_manager.invalidate_block(*number).await;
+            } else {
+                self.cache_manager.drop_other_blocks(*number, hash).await;
+            }
+        }
+    }
+
     /// Returns the current finalized block number.
     #[must_use]
     pub fn get_finalized_block(&self) -> u64 {

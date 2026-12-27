@@ -295,7 +295,7 @@ impl UpstreamEndpoint {
     /// Like [`Self::send_request`], but for calls of Prism itself, such as health checks. Their
     /// errors are not counted in the metrics, and their answers are not checked: reorgs and the
     /// finalized block have to be noticed on every chain.
-    pub(super) async fn send(
+    pub(crate) async fn send(
         &self,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, UpstreamError> {
