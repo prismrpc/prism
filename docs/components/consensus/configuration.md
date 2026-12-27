@@ -733,6 +733,8 @@ Queries that are not finished by then go on in the background, so upstreams that
 
 **What the cache answers for a method in `methods` was agreed on by `min_count` upstreams.** Everything else is not cached: answers without a consensus, whatever `dispute_behavior` does with them, and answers that nobody confirmed because there are too few upstreams. The next request asks the upstreams again. This also applies to the ranges of `eth_getLogs` that are missing in the cache.
 
+An upstream answers `eth_getLogs` without an error if it does not have the last blocks of the range yet. So a range is only cached up to the newest block that `min_count` of the upstreams with this answer are known to have.
+
 Most answers fill the cache for several methods, for example the receipts of a block for `eth_getTransactionReceipt` and `eth_getLogs`. If a method is not in `methods`, its answers come from one upstream, and are only stored where no method with consensus would use them:
 
 | Part of the cache | Used for |

@@ -157,7 +157,7 @@ Used when the request method requires consensus validation (e.g., `eth_getLogs`,
 3. Wait for quorum agreement
 4. Record success for all agreeing upstreams
 5. Extract and record block numbers
-6. Return consensus response, with `agreed` set if it may be cached
+6. Return consensus response, with an `agreement` that says if it may be cached
 
 **When Active**:
 - `consensus.enabled = true`

@@ -25,7 +25,7 @@ fn test_response(result: Option<serde_json::Value>, id: serde_json::Value) -> Js
         id: Arc::new(id),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     }
 }
 
@@ -116,7 +116,7 @@ fn test_group_responses() {
         id: Arc::new(serde_json::json!(2)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let responses = vec![
@@ -149,7 +149,7 @@ fn test_hash_response_with_error() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let response2 = JsonRpcResponse {
@@ -163,7 +163,7 @@ fn test_hash_response_with_error() {
         id: Arc::new(serde_json::json!(2)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     assert_eq!(quorum::hash_response(&response1), quorum::hash_response(&response2));
@@ -196,7 +196,7 @@ async fn test_execute_consensus_all_agree() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     // Note: This test requires actual mock upstreams
@@ -231,7 +231,7 @@ async fn test_execute_consensus_quorum_reached_with_disagreement() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let minority_response = JsonRpcResponse {
@@ -241,7 +241,7 @@ async fn test_execute_consensus_quorum_reached_with_disagreement() {
         id: Arc::new(serde_json::json!(2)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let responses = vec![
@@ -281,7 +281,7 @@ async fn test_execute_consensus_quorum_not_reached_return_error() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let response2 = JsonRpcResponse {
@@ -291,7 +291,7 @@ async fn test_execute_consensus_quorum_not_reached_return_error() {
         id: Arc::new(serde_json::json!(2)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let response3 = JsonRpcResponse {
@@ -301,7 +301,7 @@ async fn test_execute_consensus_quorum_not_reached_return_error() {
         id: Arc::new(serde_json::json!(3)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let responses = vec![
@@ -368,7 +368,7 @@ async fn test_dispute_behavior_prefer_block_head_leader() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -380,7 +380,7 @@ async fn test_dispute_behavior_prefer_block_head_leader() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -414,7 +414,7 @@ async fn test_dispute_behavior_prefer_highest_score() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -426,7 +426,7 @@ async fn test_dispute_behavior_prefer_highest_score() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -457,7 +457,7 @@ async fn test_dispute_behavior_accept_any_valid() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -469,7 +469,7 @@ async fn test_dispute_behavior_accept_any_valid() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -503,7 +503,7 @@ async fn test_dispute_behavior_return_error() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -515,7 +515,7 @@ async fn test_dispute_behavior_return_error() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -621,7 +621,7 @@ async fn test_error_responses_mixed_with_success() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let responses = vec![
@@ -869,7 +869,7 @@ fn test_group_responses_with_identical_hashes() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let responses = vec![
@@ -897,7 +897,7 @@ fn test_group_responses_all_different() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -909,7 +909,7 @@ fn test_group_responses_all_different() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -921,7 +921,7 @@ fn test_group_responses_all_different() {
                 id: Arc::new(serde_json::json!(3)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -947,7 +947,7 @@ async fn test_consensus_with_minimum_upstreams() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let responses =
@@ -981,7 +981,7 @@ async fn test_metadata_includes_all_response_groups() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let response2 = JsonRpcResponse {
@@ -991,7 +991,7 @@ async fn test_metadata_includes_all_response_groups() {
         id: Arc::new(serde_json::json!(2)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let responses = vec![
@@ -1077,7 +1077,7 @@ async fn test_penalty_application_verification() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let minority_response = JsonRpcResponse {
@@ -1087,7 +1087,7 @@ async fn test_penalty_application_verification() {
         id: Arc::new(serde_json::json!(2)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let responses = vec![
@@ -1156,7 +1156,7 @@ async fn test_consensus_with_scoring_disabled() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -1168,7 +1168,7 @@ async fn test_consensus_with_scoring_disabled() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -1222,7 +1222,7 @@ async fn test_consensus_metadata_selection_methods() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -1234,7 +1234,7 @@ async fn test_consensus_metadata_selection_methods() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -1259,7 +1259,7 @@ async fn test_consensus_metadata_selection_methods() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -1271,7 +1271,7 @@ async fn test_consensus_metadata_selection_methods() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -1302,7 +1302,7 @@ async fn test_consensus_with_mixed_successes_and_failures() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let response_b = JsonRpcResponse {
@@ -1312,7 +1312,7 @@ async fn test_consensus_with_mixed_successes_and_failures() {
         id: Arc::new(serde_json::json!(2)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let responses = vec![
@@ -1342,7 +1342,7 @@ async fn test_consensus_response_hash_collision_resistance() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let response2 = JsonRpcResponse {
@@ -1352,7 +1352,7 @@ async fn test_consensus_response_hash_collision_resistance() {
         id: Arc::new(serde_json::json!(2)),
         cache_status: None,
         serving_upstream: None,
-        agreed: None,
+        agreement: None,
     };
 
     let hash1 = quorum::hash_response(&response1);
@@ -1407,7 +1407,7 @@ async fn test_low_participants_all_behaviors() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -1419,7 +1419,7 @@ async fn test_low_participants_all_behaviors() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -1448,7 +1448,7 @@ async fn test_low_participants_all_behaviors() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -1460,7 +1460,7 @@ async fn test_low_participants_all_behaviors() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -1488,7 +1488,7 @@ fn test_response_type_nonempty_variants() {
             id: Arc::new(serde_json::json!(1)),
             cache_status: None,
             serving_upstream: None,
-            agreed: None,
+            agreement: None,
         };
         let response_type = ResponseType::from_response(&response);
         assert!(
@@ -1517,7 +1517,7 @@ fn test_response_type_empty_variants() {
             id: Arc::new(serde_json::json!(1)),
             cache_status: None,
             serving_upstream: None,
-            agreed: None,
+            agreement: None,
         };
         let response_type = ResponseType::from_response(&response);
         assert!(
@@ -1552,7 +1552,7 @@ fn test_response_type_error_variants() {
             id: Arc::new(serde_json::json!(1)),
             cache_status: None,
             serving_upstream: None,
-            agreed: None,
+            agreement: None,
         };
         let response_type = ResponseType::from_response(&response);
         assert!(
@@ -1589,7 +1589,7 @@ fn test_group_responses_includes_type_and_size() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -1601,7 +1601,7 @@ fn test_group_responses_includes_type_and_size() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -1637,7 +1637,7 @@ fn test_apply_preferences_prefer_non_empty_sorts_by_type() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::Empty,
             response_size: 4,
@@ -1653,7 +1653,7 @@ fn test_apply_preferences_prefer_non_empty_sorts_by_type() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::NonEmpty,
             response_size: 50,
@@ -1683,7 +1683,7 @@ fn test_apply_preferences_disabled_uses_count_only() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::NonEmpty,
             response_size: 50,
@@ -1699,7 +1699,7 @@ fn test_apply_preferences_disabled_uses_count_only() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::Empty,
             response_size: 4,
@@ -1729,7 +1729,7 @@ fn test_apply_preferences_prefer_larger_responses() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::NonEmpty,
             response_size: 10,
@@ -1747,7 +1747,7 @@ fn test_apply_preferences_prefer_larger_responses() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::NonEmpty,
             response_size: 100,
@@ -1777,7 +1777,7 @@ fn test_apply_preferences_combined() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::Empty,
             response_size: 4,
@@ -1794,7 +1794,7 @@ fn test_apply_preferences_combined() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::NonEmpty,
             response_size: 10,
@@ -1811,7 +1811,7 @@ fn test_apply_preferences_combined() {
                 id: Arc::new(serde_json::json!(3)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::NonEmpty,
             response_size: 100,
@@ -1852,7 +1852,7 @@ fn test_apply_preferences_type_priority_ordering() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::ConsensusError,
             response_size: 0,
@@ -1868,7 +1868,7 @@ fn test_apply_preferences_type_priority_ordering() {
                 id: Arc::new(serde_json::json!(2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::Empty,
             response_size: 4,
@@ -1884,7 +1884,7 @@ fn test_apply_preferences_type_priority_ordering() {
                 id: Arc::new(serde_json::json!(3)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
             response_type: ResponseType::NonEmpty,
             response_size: 50,
@@ -1925,7 +1925,7 @@ async fn test_find_consensus_prefer_non_empty_always() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -1937,7 +1937,7 @@ async fn test_find_consensus_prefer_non_empty_always() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -1949,7 +1949,7 @@ async fn test_find_consensus_prefer_non_empty_always() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];
@@ -1988,7 +1988,7 @@ async fn test_find_consensus_prefer_non_empty_requires_threshold() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -2000,7 +2000,7 @@ async fn test_find_consensus_prefer_non_empty_requires_threshold() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
         (
@@ -2012,7 +2012,7 @@ async fn test_find_consensus_prefer_non_empty_requires_threshold() {
                 id: Arc::new(serde_json::json!(1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             },
         ),
     ];

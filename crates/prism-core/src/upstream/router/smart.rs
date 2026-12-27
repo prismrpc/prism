@@ -2,11 +2,12 @@
 
 use super::{asks_for_head, extract_block_number, may_exist_elsewhere, RoutingContext};
 use crate::{
-    types::{JsonRpcRequest, JsonRpcResponse},
+    types::{Agreement, JsonRpcRequest, JsonRpcResponse},
     upstream::{consensus::SelectionMethod, endpoint::UpstreamEndpoint, errors::UpstreamError},
     utils::hex_buffer::format_hex_u64,
 };
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -68,6 +69,14 @@ impl SmartRouter {
             return Err(ctx.unavailable_error(request).await);
         }
 
+        // From before the request, because an upstream could catch up in the meantime
+        let mut heights = HashMap::with_capacity(capable_upstreams.len());
+        for upstream in &capable_upstreams {
+            let name = Arc::clone(&upstream.config().name);
+            heights.insert(name, upstream.get_health().await.latest_block);
+        }
+        let min_count = ctx.consensus_engine.get_config().await.min_count;
+
         let result = ctx
             .consensus_engine
             .execute_consensus(Arc::new(request.clone()), capable_upstreams, &ctx.scoring_engine)
@@ -82,7 +91,13 @@ impl SmartRouter {
             .map_or(vec![], |g| g.upstreams);
         let mut response = result.response;
         let method = result.metadata.selection_method;
-        response.agreed = Some(matches!(method, SelectionMethod::Consensus));
+        let mut confirmed: Vec<u64> =
+            upstreams.iter().filter_map(|name| *heights.get(name)?).collect();
+        confirmed.sort_unstable_by(|a, b| b.cmp(a));
+        response.agreement = Some(Agreement {
+            is_reached: matches!(method, SelectionMethod::Consensus),
+            height: confirmed.get(min_count.saturating_sub(1)).copied(),
+        });
 
         for upstream_name in &upstreams {
             Self::record_block(upstream_name, request, &response, ctx).await;

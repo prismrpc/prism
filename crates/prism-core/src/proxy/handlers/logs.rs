@@ -13,7 +13,9 @@ use crate::{
         types::{LogFilter, LogId, LogRecord},
     },
     proxy::engine::SharedContext,
-    types::{CacheStatus, JsonRpcError, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
+    types::{
+        Agreement, CacheStatus, JsonRpcError, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW,
+    },
     upstream::{consensus::CachedData, errors::UpstreamError},
 };
 
@@ -40,8 +42,8 @@ struct FetchStart {
 /// How far an upstream response can be trusted to contain all logs.
 #[derive(Clone, Copy)]
 struct FetchLimits {
-    /// The newest block that the upstream is known to have. An upstream that lags behind returns
-    /// the logs it has without an error.
+    /// The newest block that the upstream is known to have, or enough of them with consensus. An
+    /// upstream that lags behind returns the logs it has without an error.
     reached: u64,
     /// The newest block that may be marked as covered. Blocks after it can still be reorged, did
     /// not exist when the request started, or are not known to the upstream.
@@ -217,13 +219,16 @@ impl LogsHandler {
     async fn fetch_limits(
         &self,
         started: FetchStart,
-        agreed: Option<bool>,
+        agreement: Option<Agreement>,
         serving_upstream: Option<&str>,
     ) -> Option<FetchLimits> {
-        if !self.ctx.may_cache(agreed, CachedData::Logs).await {
+        if !self.ctx.may_cache(agreement, CachedData::Logs).await {
             return None;
         }
-        let reached = self.ctx.upstream_manager.get_latest_block_of(serving_upstream?).await?;
+        let reached = match agreement {
+            Some(agreement) => agreement.height?,
+            None => self.ctx.upstream_manager.get_latest_block_of(serving_upstream?).await?,
+        };
         let coverable = self.ctx.cache_manager.log_cache.safe_block(started.tip).min(reached);
         Some(FetchLimits { reached, coverable })
     }
@@ -270,7 +275,7 @@ impl LogsHandler {
             id: Arc::clone(&request.id),
             cache_status: Some(CacheStatus::Full),
             serving_upstream: None,
-            agreed: None,
+            agreement: None,
         })
     }
 
@@ -285,7 +290,7 @@ impl LogsHandler {
             id: Arc::new(serde_json::Value::Null),
             cache_status: Some(CacheStatus::Empty),
             serving_upstream: None,
-            agreed: None,
+            agreement: None,
         }
     }
 
@@ -339,7 +344,7 @@ impl LogsHandler {
                     id: Arc::clone(&request.id),
                     cache_status: Some(CacheStatus::Miss),
                     serving_upstream: None,
-                    agreed: None,
+                    agreement: None,
                 });
             }
             Err(e) => return Err(e),
@@ -377,7 +382,7 @@ impl LogsHandler {
             id: Arc::clone(&request.id),
             cache_status: Some(CacheStatus::Partial),
             serving_upstream: None,
-            agreed: None,
+            agreement: None,
         })
     }
 
@@ -642,13 +647,14 @@ impl LogsHandler {
 
         let t0 = std::time::Instant::now();
         let res = self.ctx.forward_to_upstream(&range_request).await.and_then(|response| {
-            let (agreed, serving_upstream) = (response.agreed, response.serving_upstream.clone());
-            Ok((Self::into_range_logs(response)?, agreed, serving_upstream))
+            let (agreement, serving_upstream) =
+                (response.agreement, response.serving_upstream.clone());
+            Ok((Self::into_range_logs(response)?, agreement, serving_upstream))
         });
         let upstream_ms = t0.elapsed().as_millis();
 
         match res {
-            Ok((logs, agreed, serving_upstream)) => {
+            Ok((logs, agreement, serving_upstream)) => {
                 debug!(
                     logs_count = logs.len(),
                     from_block = from_block,
@@ -657,7 +663,7 @@ impl LogsHandler {
                     "range fetch complete"
                 );
                 if let Some(limits) =
-                    self.fetch_limits(started, agreed, serving_upstream.as_deref()).await
+                    self.fetch_limits(started, agreement, serving_upstream.as_deref()).await
                 {
                     self.cache_logs_from_response(&logs, &range_filter, limits, started.snapshot)
                         .await;
@@ -1105,7 +1111,7 @@ impl LogsHandler {
                     "caching logs from upstream response"
                 );
                 if let Some(limits) = self
-                    .fetch_limits(started, response.agreed, response.serving_upstream.as_deref())
+                    .fetch_limits(started, response.agreement, response.serving_upstream.as_deref())
                     .await
                 {
                     self.cache_logs_from_response(logs_array, filter, limits, started.snapshot)

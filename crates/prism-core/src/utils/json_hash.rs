@@ -514,7 +514,7 @@ mod tests {
             id: Arc::new(json!(1)),
             cache_status: None,
             serving_upstream: None,
-            agreed: None,
+            agreement: None,
         }
     }
 
@@ -1479,7 +1479,7 @@ mod tests {
                 id: Arc::new(json!(id1)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             };
 
             let response2 = JsonRpcResponse {
@@ -1489,7 +1489,7 @@ mod tests {
                 id: Arc::new(json!(id2)),
                 cache_status: None,
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             };
 
             let hash1 = hash_json_response(&response1);

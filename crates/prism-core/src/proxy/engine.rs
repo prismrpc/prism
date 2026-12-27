@@ -4,7 +4,7 @@ use crate::{
     alerts::AlertManager,
     cache::CacheManager,
     metrics::{record_upstream_error, MetricsCollector},
-    types::{is_method_allowed, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
+    types::{is_method_allowed, Agreement, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
     upstream::{consensus::CachedData, manager::UpstreamManager, LoadBalancerStats},
 };
 
@@ -29,8 +29,8 @@ pub struct SharedContext {
 impl SharedContext {
     /// Returns whether an answer may be stored in this part of the cache, see
     /// [`ConsensusEngine::may_cache`](crate::upstream::ConsensusEngine::may_cache).
-    pub(super) async fn may_cache(&self, agreed: Option<bool>, data: CachedData) -> bool {
-        self.upstream_manager.get_consensus_engine().may_cache(agreed, data).await
+    pub(super) async fn may_cache(&self, agreement: Option<Agreement>, data: CachedData) -> bool {
+        self.upstream_manager.get_consensus_engine().may_cache(agreement, data).await
     }
 
     /// Forwards a request to upstream and marks the response as cache miss.
@@ -79,7 +79,7 @@ impl SharedContext {
                     id: Arc::clone(&request.id),
                     cache_status: Some(CacheStatus::Miss),
                     serving_upstream: None,
-                    agreed: None,
+                    agreement: None,
                 })
             }
         }

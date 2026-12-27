@@ -158,14 +158,19 @@ impl Setup {
         setup
     }
 
-    /// Adds a provider whose height is known.
-    async fn add(&self, name: &str, provider: &Provider) {
+    /// Adds a provider whose height is not known.
+    fn add_unchecked(&self, name: &str, provider: &Provider) {
         self.upstreams.add_upstream(UpstreamConfig {
             name: name.into(),
             url: provider.url.clone(),
             timeout_seconds: 10,
             ..UpstreamConfig::default()
         });
+    }
+
+    /// Adds a provider whose height is known.
+    async fn add(&self, name: &str, provider: &Provider) {
+        self.add_unchecked(name, provider);
         let upstreams = self.upstreams.get_all_upstreams();
         upstreams.last().unwrap().health_check().await;
     }
@@ -384,11 +389,7 @@ async fn enough_providers_with_a_new_block_do_not_wait_for_others() {
     let request = ("eth_getBlockByNumber", json!([format!("{TIP:#x}"), false]));
     let setup = Setup::new(&["0xaa", "0xaa", "0xaa"], consensus(&METHODS)).await;
     let hanging = Provider::at_height("0xaa", 0).await;
-    setup.upstreams.add_upstream(UpstreamConfig {
-        name: "hanging".into(),
-        url: hanging.url.clone(),
-        ..UpstreamConfig::default()
-    });
+    setup.add_unchecked("hanging", &hanging);
     let start = Instant::now();
     setup.call(&request).await;
     assert!(start.elapsed() < Duration::from_millis(500), "took {:?}", start.elapsed());
@@ -400,4 +401,35 @@ async fn enough_providers_with_a_new_block_do_not_wait_for_others() {
     setup.call(&request).await;
     assert!(start.elapsed() < Duration::from_millis(1500), "took {:?}", start.elapsed());
     assert_eq!(hanging.requests("eth_blockNumber"), 1);
+}
+
+/// Providers without a block answer with an empty list, which does not confirm anything.
+#[tokio::test]
+async fn logs_are_only_covered_as_far_as_enough_providers_have_the_blocks() {
+    // The end of the range is above the height of everyone, so all of them are asked
+    let (request, inside) = (logs(101, 600), logs(101, 110));
+    let empty = Some(CacheStatus::Empty);
+    for (heights, status) in [
+        (vec![Some(TIP), Some(TIP - 100)], MISS),
+        (vec![Some(TIP - 100), Some(TIP)], MISS),
+        (vec![Some(TIP), None], MISS),
+        (vec![Some(TIP), Some(TIP - 100), None], MISS),
+        (vec![Some(TIP), Some(TIP)], empty.clone()),
+        (vec![Some(TIP - 100), Some(TIP), Some(TIP)], empty.clone()),
+        (vec![Some(TIP), Some(109)], MISS),
+        (vec![Some(TIP), Some(110)], empty.clone()),
+    ] {
+        let setup = Setup::new(&[], consensus(&METHODS)).await;
+        for (index, height) in heights.iter().enumerate() {
+            let name = format!("provider-{index}");
+            match height {
+                Some(height) => {
+                    setup.add(&name, &Provider::at_height("0xaa", *height).await).await;
+                }
+                None => setup.add_unchecked(&name, &Provider::start("0xaa").await),
+            }
+        }
+        assert_eq!(setup.call(&request).await, ("[]".to_string(), MISS));
+        assert_eq!(setup.call(&inside).await.1, status, "{heights:?}");
+    }
 }

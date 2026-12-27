@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     metrics::record_consensus_query,
-    types::{JsonRpcRequest, JsonRpcResponse},
+    types::{Agreement, JsonRpcRequest, JsonRpcResponse},
     upstream::{
         endpoint::UpstreamEndpoint,
         errors::UpstreamError,
@@ -270,12 +270,12 @@ impl ConsensusEngine {
 
     /// Returns whether an answer may be stored in this part of the cache.
     ///
-    /// `agreed` is [`JsonRpcResponse::agreed`]. If enough upstreams agreed, the answer can be used
-    /// for all methods, and if they did not, for none. An answer from one upstream can be stored
-    /// unless one of the methods that use this data needs consensus.
-    pub async fn may_cache(&self, agreed: Option<bool>, data: CachedData) -> bool {
-        if let Some(agreed) = agreed {
-            return agreed;
+    /// `agreement` is [`JsonRpcResponse::agreement`]. If enough upstreams agreed, the answer can be
+    /// used for all methods, and if they did not, for none. An answer from one upstream can be
+    /// stored unless one of the methods that use this data needs consensus.
+    pub async fn may_cache(&self, agreement: Option<Agreement>, data: CachedData) -> bool {
+        if let Some(agreement) = agreement {
+            return agreement.is_reached;
         }
         let config = self.config.read().await;
         let needs_consensus = |method: &&str| config.methods.iter().any(|other| other == method);

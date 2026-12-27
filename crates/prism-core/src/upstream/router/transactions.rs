@@ -56,7 +56,7 @@ impl SmartRouter {
             id: Arc::clone(&request.id),
             cache_status: None,
             serving_upstream: None,
-            agreed: None,
+            agreement: None,
         })
     }
 

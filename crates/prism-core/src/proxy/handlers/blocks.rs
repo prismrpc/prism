@@ -13,7 +13,7 @@ use crate::{
         validation::are_receipts_of_block,
     },
     proxy::engine::SharedContext,
-    types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
+    types::{Agreement, CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
     upstream::consensus::CachedData,
     utils::{block_param::BlockTag, BlockParameter},
 };
@@ -113,7 +113,7 @@ impl BlocksHandler {
                 id: request.id,
                 cache_status: Some(CacheStatus::Full),
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             });
         }
 
@@ -125,8 +125,14 @@ impl BlocksHandler {
 
         if let Some(result) = response.result.as_ref() {
             let is_requested = |header: &BlockHeader| header.number == block_number;
-            self.cache_block_from_response(result, response.agreed, is_requested, true, snapshot)
-                .await;
+            self.cache_block_from_response(
+                result,
+                response.agreement,
+                is_requested,
+                true,
+                snapshot,
+            )
+            .await;
         }
 
         Ok(response)
@@ -167,7 +173,7 @@ impl BlocksHandler {
                 id: request.id,
                 cache_status: Some(CacheStatus::Full),
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             });
         }
 
@@ -179,8 +185,14 @@ impl BlocksHandler {
 
         if let Some(result) = response.result.as_ref() {
             let is_requested = |header: &BlockHeader| header.hash == block_hash_array;
-            self.cache_block_from_response(result, response.agreed, is_requested, false, snapshot)
-                .await;
+            self.cache_block_from_response(
+                result,
+                response.agreement,
+                is_requested,
+                false,
+                snapshot,
+            )
+            .await;
         }
 
         Ok(response)
@@ -215,7 +227,7 @@ impl BlocksHandler {
                 id: request.id,
                 cache_status: Some(CacheStatus::Full),
                 serving_upstream: None,
-                agreed: None,
+                agreement: None,
             });
         }
 
@@ -228,8 +240,8 @@ impl BlocksHandler {
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(receipts) = response.result.as_ref().and_then(Value::as_array) {
-            if self.ctx.may_cache(response.agreed, CachedData::Receipts).await {
-                let with_logs = self.ctx.may_cache(response.agreed, CachedData::Logs).await;
+            if self.ctx.may_cache(response.agreement, CachedData::Receipts).await {
+                let with_logs = self.ctx.may_cache(response.agreement, CachedData::Logs).await;
                 let safe_block = with_logs.then_some(safe_block);
                 self.cache_receipts_from_response(receipts, block, snapshot, safe_block).await;
             }
@@ -355,12 +367,12 @@ impl BlocksHandler {
     async fn cache_block_from_response(
         &self,
         block_json: &Value,
-        agreed: Option<bool>,
+        agreement: Option<Agreement>,
         is_requested: impl Fn(&BlockHeader) -> bool,
         canonical: bool,
         snapshot: CacheSnapshot,
     ) {
-        if block_json.is_null() || !self.ctx.may_cache(agreed, CachedData::Blocks).await {
+        if block_json.is_null() || !self.ctx.may_cache(agreement, CachedData::Blocks).await {
             return;
         }
         let Some((header, body, mut transactions)) = json_block_to_records(block_json) else {
@@ -374,7 +386,7 @@ impl BlocksHandler {
             );
             return;
         }
-        if !self.ctx.may_cache(agreed, CachedData::Transactions).await {
+        if !self.ctx.may_cache(agreement, CachedData::Transactions).await {
             transactions.clear();
         }
         let cache_manager = &self.ctx.cache_manager;
