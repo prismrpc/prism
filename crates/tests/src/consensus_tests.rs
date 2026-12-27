@@ -1231,6 +1231,8 @@ async fn test_misbehavior_tracking_dispute_threshold() {
         create_upstream_endpoint("misbehaving", &misbehaving_server.url()),
     ];
 
+    // The requested block is not a new one, for which upstreams may disagree
+    scoring_engine.record_block_number("correct-1", 0x1000).await;
     let request = Arc::new(create_test_request("eth_getBlockByNumber"));
 
     for _ in 0..2 {
@@ -1244,6 +1246,11 @@ async fn test_misbehavior_tracking_dispute_threshold() {
             .iter()
             .any(|n| n.as_ref() == "misbehaving"));
     }
+
+    // Now it has to sit out
+    let result = engine.execute_consensus(request, upstreams, &scoring_engine).await.unwrap();
+    assert_eq!(result.total_queried, 2);
+    assert!(result.disagreeing_upstreams.is_empty());
 }
 
 #[tokio::test]

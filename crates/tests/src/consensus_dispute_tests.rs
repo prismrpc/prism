@@ -893,3 +893,19 @@ async fn a_changed_upstream_does_not_sit_out_for_the_old_one() {
     manager.send_request_auto(&balance).await.expect("all agree");
     assert_eq!(correct.requests(), 1);
 }
+
+#[tokio::test]
+async fn an_upstream_is_left_out_after_repeated_disputes() {
+    let config = ConsensusConfig { dispute_threshold: Some(2), ..config() };
+    for (request, asked) in [(block(100), 2), (block(TIP + 1), 3)] {
+        let answers = answers(&[json!("0x1"), json!("0x1"), json!("0x2")]);
+        let setup = Setup::at_tip(&answers, config.clone()).await;
+        for _ in 0..2 {
+            let result = setup.query(request.clone()).await.expect("two upstreams agree");
+            assert_eq!(result.total_queried, 3);
+        }
+        let result = setup.query(request.clone()).await.expect("two upstreams agree");
+        assert_eq!(result.total_queried, asked, "{:?}", request.params);
+        assert_eq!(setup.requests(), [3, 3, asked]);
+    }
+}
