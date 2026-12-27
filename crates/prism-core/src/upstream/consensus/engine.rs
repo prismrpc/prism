@@ -70,7 +70,10 @@ fn asks_for_moving_block(request: &JsonRpcRequest) -> bool {
     };
     match block {
         None | Some(serde_json::Value::Null) => true,
+        // Some requests have the tag in an object, as in EIP-1898
         Some(block) => block
+            .get("blockNumber")
+            .unwrap_or(block)
             .as_str()
             .is_some_and(|tag| matches!(tag, "latest" | "pending" | "safe" | "finalized")),
     }
