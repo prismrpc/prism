@@ -47,6 +47,11 @@ jobs:
       - name: Run clippy
         run: cargo clippy --lib --bins --tests --examples --all-features -- -W clippy::pedantic -D warnings
 
+      - name: Check code documentation
+        run: cargo doc --workspace --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings
+
       - name: Show sccache stats
         if: always()
         run: |

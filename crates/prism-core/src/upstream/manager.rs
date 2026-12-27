@@ -283,7 +283,8 @@ impl UpstreamManager {
     ///
     /// Returns [`UpstreamError::NoHealthyUpstreams`] if no upstreams are available after retries.
     /// Returns [`UpstreamError::RpcError`] if the upstream returns a JSON-RPC error response.
-    /// Returns [`UpstreamError::RequestFailed`] if network or HTTP errors occur.
+    /// Returns [`UpstreamError::ConnectionFailed`], [`UpstreamError::Network`] or
+    /// [`UpstreamError::HttpError`] if network or HTTP errors occur.
     /// Returns [`UpstreamError::Timeout`] if the request exceeds the configured timeout.
     pub async fn send_request_auto(
         &self,

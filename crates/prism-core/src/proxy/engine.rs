@@ -16,7 +16,7 @@ use super::{
 /// Shared context for all proxy handlers.
 ///
 /// Reduces Arc cloning overhead by grouping commonly shared references.
-/// All handlers receive a single Arc<SharedContext> instead of individual
+/// All handlers receive a single `Arc<SharedContext>` instead of individual
 /// Arc references, reducing memory allocation and improving initialization efficiency.
 #[derive(Clone)]
 pub struct SharedContext {

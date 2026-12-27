@@ -215,7 +215,7 @@ See [config.md](components/config/config.md) for complete configuration referenc
 ### Forwarded Methods (no caching)
 - `net_version`
 - `web3_clientVersion`
-- `eth_blockNumber`
+- `eth_blockNumber` - Raised to the newest block that any healthy provider is known to have. See [Newest Block](components/upstream/upstream_router.md#newest-block)
 - `eth_chainId`
 - `eth_gasPrice`
 - `eth_getBalance`
