@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* Prism counts the calls that it really sends to each provider, with every retry, hedged request, consensus request and health check, and the new blocks it loads for the cache. `rpc_upstream_calls_total` has the labels `upstream`, `method` and `reason` (`client`, or `internal` for calls of Prism itself). The overview of the admin UI shows them next to the received requests, and the list of providers shows them for each provider. In the admin API, they are in `/admin/metrics/kpis` and as `calls` in `/admin/upstreams`
+
+### Changed
+* The number of requests in the admin UI and in `/admin/metrics/kpis` is complete. Before, some were left out under load
+
 ## [Released]
 
 ## [Version 0.3.0](https://github.com/prismrpc/prism/releases/tag/v0.3.0)

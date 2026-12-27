@@ -300,6 +300,7 @@ rpc_cache_hits_total{method}
 rpc_cache_misses_total{method}
 
 # Upstream metrics
+rpc_upstream_calls_total{upstream,method,reason}
 rpc_upstream_health{upstream}         # 1 = healthy, 0 = unhealthy
 rpc_healthy_upstreams
 rpc_circuit_breaker_state{upstream}   # 0 = closed, 0.5 = half-open, 1 = open
@@ -312,6 +313,32 @@ For percentiles, add up the buckets first:
 ```
 histogram_quantile(0.95, sum by (le) (rate(rpc_request_duration_seconds_bucket[5m])))
 ```
+
+#### Calls to Providers
+
+`rpc_requests_total` counts every request of a client once, also if the cache answers it. Requests that Prism rejects, such as those with an unsupported method, are not included. `rpc_upstream_calls_total` counts what Prism really sends to a provider. Compare this one with the numbers of your provider. `reason` says why a call was sent:
+
+| `reason` | Calls |
+|----------|-------|
+| `client` | To answer requests of clients. Hedging, consensus, retries and the parts of a log query that are not in the cache can turn one request into several calls |
+| `internal` | For Prism itself: health checks, checks of the block height and for reorgs, blocks and receipts that are loaded into the cache after a new block was announced, and the subscription to new blocks |
+
+- Every attempt counts, also if there is no answer, or if Prism does not wait for it anymore because another provider was faster. An attempt that never reached the provider, for example because it refused the connection, counts as well. Nothing is counted while the circuit breaker is open, because nothing is sent then.
+- Via WebSocket, only the subscription request counts, as `eth_subscribe`. New connections, pings and the announced blocks do not. Some providers charge for announced blocks, so their number can be higher.
+- `method` is a supported method, `eth_getBlockReceipts` or `eth_subscribe`. Programs that use Prism as a library can also send batches, and each one counts once as `batch`.
+- Calls of `prism-cli`, for example to test providers, are not included.
+- The calls of a provider that was removed stay, like all counters. They belong to its name, so a provider that gets a new name starts at zero.
+
+```
+# Calls to each provider in the last day
+sum by (upstream) (increase(rpc_upstream_calls_total[1d]))
+
+# Requests received, and calls sent for them
+sum(increase(rpc_requests_total[1d]))
+sum(increase(rpc_upstream_calls_total{reason="client"}[1d]))
+```
+
+The admin API has the totals since Prism started, also without Prometheus: for all providers in `/admin/metrics/kpis` (`upstream-calls`, `upstream-calls-client` and `upstream-calls-internal`, next to `total-requests`), and for each provider as `calls` in `/admin/upstreams`.
 
 ### Grafana Dashboard
 
