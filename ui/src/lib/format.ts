@@ -40,16 +40,30 @@ export function uptime(value: string) {
   return minutes ? plural(minutes, "minute") : "less than a minute"
 }
 
+const UNITS = [
+  [86_400, "day"],
+  [3600, "hour"],
+  [60, "minute"],
+  [1, "second"],
+] as const
+
+/** A time that someone has set, such as a timeout. Exact, because 90 seconds are not 2 minutes. */
 export function duration(seconds: number) {
-  if (seconds < 60) return plural(Math.round(seconds), "second")
-  if (seconds < 3600) return plural(Math.round(seconds / 60), "minute")
-  if (seconds < 86_400) return plural(Math.round(seconds / 3600), "hour")
-  return plural(Math.round(seconds / 86_400), "day")
+  let rest = Math.round(seconds)
+  const parts: string[] = []
+  for (const [size, name] of UNITS) {
+    const value = Math.floor(rest / size)
+    if (value > 0) parts.push(plural(value, name))
+    rest -= value * size
+  }
+  return parts.join(" ") || plural(0, "second")
 }
 
 export function ago(timestamp: string | number, now = Date.now()) {
   const seconds = (now - new Date(timestamp).getTime()) / 1000
-  return seconds < 5 ? "just now" : `${duration(seconds)} ago`
+  if (seconds < 5) return "just now"
+  const [size, name] = UNITS.find(([size]) => seconds >= size)!
+  return `${plural(Math.round(seconds / size), name)} ago`
 }
 
 export const dateTime = (timestamp: string | number) =>

@@ -14,10 +14,12 @@ test("numbers get a unit that fits their size", () => {
 
 test("times are written as words", () => {
   expect([1, 30, 300, 7200, 172_800].map(duration)).toEqual(["1 second", "30 seconds", "5 minutes", "2 hours", "2 days"])
+  expect([0, 90, 5400, 90_061].map(duration)).toEqual(["0 seconds", "1 minute 30 seconds", "1 hour 30 minutes", "1 day 1 hour 1 minute 1 second"])
   expect(["0d 0h 0m", "0d 0h 1m", "0d 3h 14m", "2d 0h 14m"].map(uptime)).toEqual(["less than a minute", "1 minute", "3 hours", "2 days"])
   const now = Date.parse("2026-01-01T12:00:00Z")
   expect(ago("2026-01-01T11:59:58Z", now)).toBe("just now")
   expect(ago("2026-01-01T11:51:00Z", now)).toBe("9 minutes ago")
+  expect(ago("2026-01-01T11:58:15Z", now)).toBe("2 minutes ago")
 })
 
 test("every condition of a rule can be read as a sentence", () => {
