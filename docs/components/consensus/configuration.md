@@ -176,7 +176,7 @@ dispute_behavior = "RejectConflicts"
 | Different blocks at the same height near the tip, because of a reorg | Error. The client can repeat the request, and nobody is penalized |
 | Data from one upstream, and `null` from another, for something that is more than 64 blocks old | Error |
 | Data from one upstream, and `null` or a pending transaction from another, for something that is at most 64 blocks old | As with `PreferBlockHeadLeader` |
-| The request is for `latest`, `pending`, `safe` or `finalized`, or for a block above the known chain tip | As with `PreferBlockHeadLeader` |
+| The request is for `latest`, `pending`, `safe` or `finalized`, or for a block above the known chain tip | As with `PreferBlockHeadLeader`. For the newest block, see [below](#the-newest-block) |
 | Estimates and simulations, for example `eth_estimateGas` and `eth_gasPrice` | As with `PreferBlockHeadLeader` |
 | Only one answer, because the others failed or do not exist | This answer. See `failure_behavior` and `low_participants_behavior` |
 
@@ -186,13 +186,25 @@ With `failure_behavior = "UseHighestScore"`, answers that contradict each other 
 
 ---
 
+#### The Newest Block
+
+Every upstream answers a request for `latest` with its own newest block, and they get new blocks at different times. So for `eth_getBlockByNumber` and `eth_getBlockReceipts` with `latest`, and for `eth_blockNumber`, the answer is the newest block that `min_count` upstreams have. For example, with `min_count = 2` and upstreams at the blocks 101, 100 and 99, it is block 100.
+
+If the first answers do not agree on this block, Prism requests it once more by its number, from the upstreams that have it. This takes at most 5 seconds, and counts as a second query in `rpc_consensus_queries_total`. If they do not agree on it either, the first result stays. This applies to every `dispute_behavior`, except that with `ReturnError` different first answers are an error.
+
+- A block that only one upstream has is not the newest one yet, because nobody confirms it. So `latest` can be behind the first upstream for a moment. `eth_blockNumber` is not one of the default methods with consensus. Without it, it returns the newest block of any upstream, which can be one that `latest` does not return yet. Add it to `methods` if both have to fit together.
+- With fewer than `min_count` working upstreams, the answer is the one of the first result.
+- An empty list of receipts does not say which block it belongs to, so it stays if the upstreams agree on it.
+
+---
+
 #### DisputeBehavior::PreferBlockHeadLeader
 
 **Description**: Prefer the response from the upstream with the highest block number (most synced to chain tip).
 
 **Use Case**: An answer is more important than being sure about it - assume the most up-to-date node has the correct data
 
-The height of an upstream is the newest block that Prism knows about, from health checks, WebSocket notifications and answers.
+The height of an upstream is the newest block that Prism knows about, from health checks, WebSocket notifications and answers. For a request for the newest block, it is the block in the answer.
 
 **Example**:
 ```toml

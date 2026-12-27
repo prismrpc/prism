@@ -8,7 +8,7 @@ use crate::{
     types::{counted_method, Agreement, JsonRpcRequest, JsonRpcResponse},
     upstream::{
         answers::{is_unmatched, uncached, CheckedResponse, Relation, SetAside},
-        consensus::{quorum::is_same_answer, SelectionMethod},
+        consensus::{quorum::is_same_answer, ResponseGroup, SelectionMethod},
         endpoint::UpstreamEndpoint,
         errors::UpstreamError,
         hedging::{Hedged, RunningRequests},
@@ -45,7 +45,8 @@ const SECOND_OPINION_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// Without consensus, a request that fails because of the upstream is sent to the next one, and one
 /// more upstream is asked if the first one does not have the block, transaction or receipt. If the
-/// newest block was requested and another upstream has a newer one, that is the answer.
+/// newest block was requested and another upstream has a newer one, that is the answer. With
+/// consensus, it is the newest one that `min_count` upstreams have.
 ///
 /// If a block, a transaction or the receipts of a block do not match their hash, up to two more
 /// upstreams are asked, see `ask_others`.
@@ -60,6 +61,24 @@ pub(super) struct Failure {
     pub(super) error: UpstreamError,
     /// Whether an upstream may have done what was requested although it failed.
     pub(super) is_outcome_unknown: bool,
+}
+
+/// The answer that the consensus engine selected.
+pub(super) struct Selected {
+    response: JsonRpcResponse,
+    /// Whether at least `min_count` upstreams have this answer.
+    pub(super) is_agreed: bool,
+    /// The upstreams with this answer.
+    upstreams: Vec<Arc<str>>,
+    /// All answers, the selected one first.
+    pub(super) groups: Vec<ResponseGroup>,
+}
+
+impl Selected {
+    /// Returns `false` if the upstreams agree on content that does not match its hash.
+    fn matches_hash(&self) -> bool {
+        !self.is_agreed || self.response.agreement.is_none_or(|agreement| agreement.is_reached)
+    }
 }
 
 /// Returns `true` if the upstream says that there is no such block or transaction.
@@ -81,11 +100,32 @@ impl SmartRouter {
     }
 
     /// Routes using consensus validation.
+    ///
+    /// The newest block is the newest one that `min_count` upstreams have, see
+    /// `with_newest_agreed_block`.
     async fn route_with_consensus(
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        let (capable_upstreams, unchecked) = ctx.get_upstreams_for_consensus(request).await;
+        let agreed = Self::ask_for_consensus(request, &[], ctx).await?;
+        let agreed = Self::with_newest_agreed_block(request, agreed, ctx).await;
+        for upstream_name in &agreed.upstreams {
+            Self::record_block(upstream_name, request, &agreed.response, ctx).await;
+        }
+        Ok(agreed.response)
+    }
+
+    /// Asks several upstreams, but not those in `without`, and returns the answer that the
+    /// consensus engine selects.
+    async fn ask_for_consensus(
+        request: &JsonRpcRequest,
+        without: &[Arc<str>],
+        ctx: &RoutingContext,
+    ) -> Result<Selected, UpstreamError> {
+        let (mut capable_upstreams, mut unchecked) = ctx.get_upstreams_for_consensus(request).await;
+        for upstreams in [&mut capable_upstreams, &mut unchecked] {
+            upstreams.retain(|upstream| !without.contains(&upstream.config().name));
+        }
         if capable_upstreams.is_empty() {
             return Err(ctx.unavailable_error(request).await);
         }
@@ -113,12 +153,8 @@ impl SmartRouter {
             .await?;
 
         // The group of the selected response comes first
-        let upstreams = result
-            .metadata
-            .response_groups
-            .into_iter()
-            .next()
-            .map_or(vec![], |g| g.upstreams);
+        let groups = result.metadata.response_groups;
+        let upstreams = groups.first().map_or(vec![], |group| group.upstreams.clone());
         let mut response = result.response;
         // Has to be read before the agreement is set
         let is_unmatched = is_unmatched(&response);
@@ -136,12 +172,55 @@ impl SmartRouter {
             only_for: ignores_fields.then(|| counted_method(&request.method)),
         });
 
-        for upstream_name in &upstreams {
-            Self::record_block(upstream_name, request, &response, ctx).await;
-        }
+        response.serving_upstream = upstreams.first().cloned();
+        let is_agreed = matches!(method, SelectionMethod::Consensus);
+        Ok(Selected { response, is_agreed, upstreams, groups })
+    }
 
-        response.serving_upstream = upstreams.into_iter().next();
-        Ok(response)
+    /// Replaces the selected answer to `eth_blockNumber`, or to a request for the block `latest` or
+    /// its receipts, if it is not about the newest block that `min_count` upstreams have.
+    ///
+    /// Each upstream answers with its own newest block. Shortly after a new block, upstreams that
+    /// lag behind can agree on an old one, or there is no agreement at all.
+    ///
+    /// The number is known. The block, or its receipts, are requested by that number, but not from
+    /// upstreams that just answered with an older one. The selected answer is kept if the others do
+    /// not agree on this one either, are too slow, or if only the new one does not match its hash.
+    /// A newer block that fewer upstreams have does not count, because nobody confirms it.
+    async fn with_newest_agreed_block(
+        request: &JsonRpcRequest,
+        mut selected: Selected,
+        ctx: &RoutingContext,
+    ) -> Selected {
+        let Some((newest, behind)) = ctx.newest_agreed_block(request, &selected).await else {
+            return selected;
+        };
+        let newest = serde_json::Value::String(format_hex_u64(newest));
+        if request.method == "eth_blockNumber" {
+            selected.response.result = Some(newest);
+            return selected;
+        }
+        let Some(by_number) = Self::with_block(request, newest) else {
+            return selected;
+        };
+        let answer = Self::ask_for_consensus(&by_number, &behind, ctx);
+        match tokio::time::timeout(SECOND_OPINION_TIMEOUT, answer).await {
+            Ok(Ok(newer))
+                if newer.is_agreed &&
+                    !is_missing(&newer.response) &&
+                    (newer.matches_hash() || !selected.matches_hash()) =>
+            {
+                newer
+            }
+            _ => selected,
+        }
+    }
+
+    /// Returns the request with this block as its first parameter.
+    fn with_block(request: &JsonRpcRequest, number: serde_json::Value) -> Option<JsonRpcRequest> {
+        let mut by_number = request.clone();
+        *by_number.params.as_mut()?.get_mut(0)? = number;
+        Some(by_number)
     }
 
     /// Sends the request to one upstream after the other until one of them answers.
@@ -592,11 +671,9 @@ impl SmartRouter {
             return response;
         }
 
-        let mut by_number = request.clone();
-        let Some(block) = by_number.params.as_mut().and_then(|params| params.get_mut(0)) else {
+        let Some(by_number) = Self::with_block(request, newest) else {
             return response;
         };
-        *block = newest;
         let mut others = ctx.get_capable_upstreams(&by_number).await;
         others.retain(|other| Some(&other.config().name) != response.serving_upstream.as_ref());
         let mut known = Self::names(&others);
