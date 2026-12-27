@@ -764,7 +764,7 @@ api_key_middleware (middleware/auth.rs:89-117)
 |--------|---------|-----------|
 | `net_version` | Forward to upstream | No |
 | `web3_clientVersion` | Forward to upstream | No |
-| `eth_blockNumber` | Forward to upstream | No |
+| `eth_blockNumber` | Forward to upstream (raised to the newest block of any healthy upstream) | No |
 | `eth_chainId` | Forward to upstream | No |
 | `eth_gasPrice` | Forward to upstream | No |
 | `eth_getBalance` | Forward to upstream | No |

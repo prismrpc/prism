@@ -451,6 +451,83 @@ async fn test_eth_block_number_forwards_to_upstream() {
     assert_eq!(response.cache_status, Some(CacheStatus::Miss));
 }
 
+/// Asks the engine for the newest block. The answer has to come from the first upstream.
+async fn block_number(engine: &ProxyEngine) -> u64 {
+    let request = JsonRpcRequest::new("eth_blockNumber", None, json!(1));
+    let response = engine.process_request(request).await.expect("Request should succeed");
+    assert_eq!(response.serving_upstream.as_deref(), Some("mock-upstream"));
+    let result = response.result.expect("Response should contain result");
+    let hex = result
+        .as_str()
+        .and_then(|number| number.strip_prefix("0x"))
+        .expect("hex number");
+    u64::from_str_radix(hex, 16).expect("hex number")
+}
+
+/// Creates an engine whose first upstream is at block 900 and whose second one is at block 1000.
+///
+/// The second one is slower, so that the first one answers the requests.
+async fn create_engine_with_lagging_upstream(
+) -> (ProxyEngine, Arc<ChainState>, RpcMockBuilder, RpcMockBuilder) {
+    let mut lagging = RpcMockBuilder::new().await;
+    let mut current = RpcMockBuilder::new().await;
+    let (engine, chain_state) = create_engine_at_tip(&mut lagging, 900).await;
+    let slow_answer = current
+        .get_server()
+        .mock("POST", "/")
+        .match_body(Matcher::Regex("eth_blockNumber".to_string()))
+        .with_chunked_body(|writer| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            writer.write_all(br#"{"jsonrpc":"2.0","id":1,"result":"0x3e8"}"#)
+        })
+        .create();
+    let manager = engine.get_upstream_manager();
+    manager.add_upstream(upstream_config("current", &current.url()));
+    let upstreams = manager.get_all_upstreams();
+    let upstream = upstreams.iter().find(|u| &*u.config().name == "current").expect("added");
+    assert!(upstream.health_check().await, "the mock should answer the health check");
+    slow_answer.assert();
+    (engine, chain_state, lagging, current)
+}
+
+#[tokio::test]
+#[serial]
+async fn test_block_number_does_not_lag_behind_another_provider() {
+    let (engine, chain_state, _lagging, _current) = create_engine_with_lagging_upstream().await;
+    let _ = chain_state.update_tip_simple(1000).await;
+
+    for _ in 0..10 {
+        assert_eq!(block_number(&engine).await, 1000, "another provider has this block");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn test_block_number_is_a_block_that_a_provider_has() {
+    let mut mock = RpcMockBuilder::new().await;
+    let (engine, chain_state) = create_engine_at_tip(&mut mock, 900).await;
+    // Only a provider that is gone had this block
+    let _ = chain_state.update_tip_simple(1000).await;
+
+    assert_eq!(block_number(&engine).await, 900);
+}
+
+#[tokio::test]
+#[serial]
+async fn test_block_number_goes_down_with_the_chain() {
+    let (engine, chain_state, mut lagging, _current) = create_engine_with_lagging_upstream().await;
+    let _ = chain_state.update_tip_simple(1000).await;
+    assert_eq!(block_number(&engine).await, 1000);
+
+    // A reorg to a shorter chain, which the health checks have not seen yet
+    chain_state.force_update_tip(950, [1; 32]).await;
+    lagging.mock_block_number(950);
+
+    for _ in 0..10 {
+        assert_eq!(block_number(&engine).await, 950, "block 1000 does not exist anymore");
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn test_upstream_rpc_error_returned_as_valid_response() {

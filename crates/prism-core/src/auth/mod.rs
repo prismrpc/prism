@@ -240,7 +240,7 @@ impl From<sqlx::Error> for AuthError {
 
 /// Authenticated API key with permissions and quota information.
 ///
-/// Returned after successful authentication via [`ApiKeyRepository::find_and_verify_key`].
+/// Returned after successful authentication via [`find_and_verify_key`](repository::ApiKeyRepository::find_and_verify_key).
 /// Contains all authorization and rate limiting configuration needed to process
 /// a request without additional database lookups.
 ///

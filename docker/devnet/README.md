@@ -180,6 +180,10 @@ curl -s http://localhost:8547 -X POST -H "Content-Type: application/json" \
   -d '{"jsonrpc":"2.0","method":"admin_peers","params":[],"id":1}'
 ```
 
+The RPC nodes are only connected to the sealer, and Geth restores this connection if it is lost.
+
+After a restart, a node ignores new blocks until its first sync. A reorg in this time can stall it for some minutes, so wait until all nodes have received a new block before you use `devnet.sh reorg`. The reorg tests do this on their own.
+
 ### Clean Reset
 
 If nodes get out of sync or corrupted:
@@ -193,7 +197,7 @@ docker compose -f docker/devnet/docker-compose.yml up -d
 First startup takes ~30-60 seconds for:
 1. Genesis initialization
 2. Account import (sealer)
-3. P2P peer discovery
+3. P2P connection to the sealer
 4. Initial block sync
 
 Subsequent startups are faster as data is persisted in Docker volumes.

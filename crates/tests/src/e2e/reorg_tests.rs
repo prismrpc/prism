@@ -12,7 +12,7 @@
 //! 4. Verify Prism returns the new block hash (cache invalidated)
 
 use super::{
-    client::{format_hex_u64, retry_with_backoff, E2eClient, E2eError},
+    client::{format_hex_u64, parse_hex_u64, retry_with_backoff, E2eClient, E2eError},
     config::E2eConfig,
     fixtures::TestFixtures,
 };
@@ -29,8 +29,38 @@ async fn setup() -> (E2eClient, TestFixtures) {
         .wait_for_environment(Duration::from_secs(30))
         .await
         .expect("Environment not ready");
+    wait_for_next_block_on_all_nodes(&client).await;
 
     (client, fixtures)
+}
+
+/// Asks a node directly for its block number
+async fn node_block_number(client: &E2eClient, url: &str) -> u64 {
+    let answer = client
+        .direct_request::<String>(url, "eth_blockNumber", serde_json::json!([]))
+        .await
+        .expect("Node does not answer");
+    parse_hex_u64(&answer.response.result.expect("No block number")).expect("Invalid block number")
+}
+
+/// Waits until all nodes have received a new block
+///
+/// After a restart, a node ignores new blocks until its first sync, and a rollback before that can
+/// cost it the connection to the sealer. Right after a new block there is also enough time to roll
+/// back all nodes before the next one.
+async fn wait_for_next_block_on_all_nodes(client: &E2eClient) {
+    let config = client.config();
+    let next = node_block_number(client, &config.geth_sealer_url).await + 1;
+    let start = std::time::Instant::now();
+    for url in config.all_node_urls() {
+        while node_block_number(client, url).await < next {
+            assert!(
+                start.elapsed() < Duration::from_secs(300),
+                "{url} has not received block {next}, is it connected to the sealer?"
+            );
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    }
 }
 
 /// Trigger a reorg using the devnet.sh script
@@ -552,4 +582,30 @@ async fn test_reorg_within_safety_depth() {
 
     println!("Block {test_block} hash changed: {hash1} -> {new_hash}");
     println!("Safety depth test passed!");
+}
+
+#[tokio::test]
+#[serial]
+async fn test_block_number_does_not_follow_a_node_that_is_behind() {
+    let (client, _fixtures) = setup().await;
+    // The node with the highest weight, so it answers the requests
+    let node = &client.config().geth_rpc_1_url;
+    let current_block = node_block_number(&client, node).await;
+
+    let target = format_hex_u64(current_block - 3);
+    let answer = client
+        .direct_request::<serde_json::Value>(node, "debug_setHead", serde_json::json!([target]))
+        .await
+        .expect("Failed to roll back the node");
+    assert!(answer.response.error.is_none(), "{:?}", answer.response.error);
+
+    for _ in 0..10 {
+        let block = client.get_block_number().await.expect("Failed to get block number");
+        assert!(block >= current_block, "{block} is older than block {current_block}");
+    }
+    let behind = node_block_number(&client, node).await;
+    assert!(behind < current_block, "the node was at block {behind} already, nothing was tested");
+
+    // The next tests need all nodes
+    wait_for_next_block_on_all_nodes(&client).await;
 }
