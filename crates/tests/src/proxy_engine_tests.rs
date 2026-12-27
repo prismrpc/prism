@@ -45,6 +45,15 @@ fn create_test_proxy_engine_with_chain_state(
     upstream_url: &str,
     chain_state: Arc<ChainState>,
 ) -> ProxyEngine {
+    create_test_proxy_engine_with(upstream_url, chain_state, UpstreamManagerBuilder::new())
+}
+
+/// Same as [`create_test_proxy_engine_with_chain_state`], with these settings for the upstreams.
+fn create_test_proxy_engine_with(
+    upstream_url: &str,
+    chain_state: Arc<ChainState>,
+    upstreams: UpstreamManagerBuilder,
+) -> ProxyEngine {
     // Create cache manager with default config
     let cache_config = CacheManagerConfig::default();
     let cache_manager = Arc::new(
@@ -54,7 +63,7 @@ fn create_test_proxy_engine_with_chain_state(
 
     // Create upstream manager
     let upstream_manager = Arc::new(
-        UpstreamManagerBuilder::new()
+        upstreams
             .chain_state(chain_state)
             .concurrency_limit(100)
             .build()
@@ -186,6 +195,24 @@ async fn test_valid_request_passes_validation() {
     let result = engine.process_request(request).await;
 
     assert!(result.is_ok(), "Valid request should pass validation: {result:?}");
+}
+
+#[tokio::test]
+async fn test_client_is_told_that_an_answer_is_too_large() {
+    let mut mock = RpcMockBuilder::new().await;
+    mock.mock_get_logs(&create_test_logs(100, 102, 2));
+    let engine = create_test_proxy_engine_with(
+        &mock.url(),
+        Arc::new(ChainState::new()),
+        UpstreamManagerBuilder::new().max_response_size(1000),
+    );
+
+    let request =
+        JsonRpcRequest::new("eth_getLogs", Some(json!([create_log_filter(100, 102)])), json!(1));
+    let error = engine.process_request(request).await.unwrap_err();
+
+    assert_eq!(error.json_rpc_code(), -32602);
+    assert!(error.to_string().contains("smaller block range"), "{error}");
 }
 
 #[tokio::test]

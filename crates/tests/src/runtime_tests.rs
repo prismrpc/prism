@@ -45,6 +45,7 @@ fn create_test_runtime_config() -> AppConfig {
                 circuit_breaker_threshold: 2,
                 circuit_breaker_timeout_seconds: 1,
             }],
+            ..Default::default()
         },
         ..Default::default()
     }
@@ -76,6 +77,7 @@ fn create_multi_upstream_config() -> AppConfig {
                     circuit_breaker_timeout_seconds: 1,
                 },
             ],
+            ..Default::default()
         },
         ..Default::default()
     }

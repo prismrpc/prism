@@ -8,6 +8,9 @@
 //! 2. **Config file**: TOML file specified by `PRISM_CONFIG` env var
 //! 3. **Environment variables**: `PRISM_*` env vars override specific fields
 //!
+//! Text values in the file can contain other environment variables as `${NAME}`, so that secrets do
+//! not have to be in it.
+//!
 //! # Configuration Sections
 //!
 //! - [`ServerConfig`]: HTTP server settings (bind address, concurrency)
@@ -20,7 +23,8 @@
 //! # Validation
 //!
 //! Configuration is validated at load time. Invalid configurations (e.g.,
-//! zero cache sizes, invalid URLs) return errors rather than failing silently.
+//! zero cache sizes, invalid URLs) return errors rather than failing silently. Settings in the file
+//! that Prism does not know are kept in [`AppConfig::unknown_settings`] and cause a warning.
 //!
 //! # Example
 //!
@@ -38,16 +42,22 @@
 //! timeout_seconds = 5
 //! ```
 
+mod unknown;
+mod variables;
+
 use crate::{
     cache::CacheManagerConfig,
     types::UpstreamConfig,
-    upstream::{ConsensusConfig, HedgeConfig, ScoringConfig},
+    upstream::{
+        http_client::DEFAULT_MAX_RESPONSE_SIZE_MB, ConsensusConfig, HedgeConfig, ScoringConfig,
+    },
     utils::MASKED,
 };
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tracing::{error, warn};
+pub use variables::escape as escape_variables;
 
 /// HTTP server configuration settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -141,8 +151,17 @@ fn default_circuit_breaker_timeout_seconds() -> u64 {
 /// Must contain at least one provider for the application to function.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamsConfig {
+    /// Largest answer of a provider that Prism reads, in MB. Compressed answers count with their
+    /// unpacked size. The client gets an error instead of a larger one. Defaults to `512`.
+    #[serde(default = "default_max_response_size_mb")]
+    pub max_response_size_mb: usize,
+
     /// List of configured upstream RPC providers. Cannot be empty.
     pub providers: Vec<UpstreamProvider>,
+}
+
+fn default_max_response_size_mb() -> usize {
+    DEFAULT_MAX_RESPONSE_SIZE_MB
 }
 
 /// Health check configuration for monitoring upstream provider availability.
@@ -403,6 +422,11 @@ pub struct AppConfig {
     /// Consensus and data validation configuration.
     #[serde(default)]
     pub consensus: ConsensusConfig,
+
+    /// Paths of the settings in the file that Prism does not know, for example
+    /// `upstreams.providers[0].wieght`. [`Self::validate`] logs a warning for each.
+    #[serde(skip)]
+    pub unknown_settings: Vec<String>,
 }
 
 fn default_environment() -> String {
@@ -423,6 +447,7 @@ impl Default for ServerConfig {
 impl Default for UpstreamsConfig {
     fn default() -> Self {
         Self {
+            max_response_size_mb: default_max_response_size_mb(),
             providers: vec![
                 UpstreamProvider {
                     name: "infura".to_string(),
@@ -522,6 +547,7 @@ impl Default for AppConfig {
             hedging: HedgeConfig::default(),
             scoring: ScoringConfig::default(),
             consensus: ConsensusConfig::default(),
+            unknown_settings: Vec::new(),
         }
     }
 }
@@ -533,10 +559,14 @@ impl AppConfig {
     /// Use `__` as a separator for nested fields (e.g., `PRISM__SERVER__BIND_PORT=8080`). A single
     /// underscore after `PRISM` works as well (e.g., `PRISM_SERVER__BIND_PORT=8080`).
     ///
+    /// `${NAME}` in a text value of the file is replaced with the environment variable `NAME`, for
+    /// example for API keys in provider URLs. `$${` is a literal `${`.
+    ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if the file cannot be read, parsed, or deserialized. If there is no
-    /// such file, the defaults apply. See [`Self::from_existing_file`].
+    /// Returns [`ConfigError`] if the file cannot be read, parsed, or deserialized, or if it uses a
+    /// variable that is missing or empty. If there is no such file, the defaults apply. See
+    /// [`Self::from_existing_file`].
     pub fn from_file<P: AsRef<Path>>(config_path: P) -> Result<Self, ConfigError> {
         Self::read(config_path.as_ref(), false)
     }
@@ -552,6 +582,12 @@ impl AppConfig {
     }
 
     fn read(config_path: &Path, is_required: bool) -> Result<Self, ConfigError> {
+        let mut file = Config::builder()
+            .add_source(File::with_name(&config_path.to_string_lossy()).required(is_required))
+            .build()?;
+        let replaced = variables::replace(&mut file.cache, |name| std::env::var_os(name))?;
+        let settings_in_file = file.cache.clone();
+
         let config_builder = Config::builder()
             .set_default("environment", "development")?
             .set_default("server.bind_address", "127.0.0.1")?
@@ -564,14 +600,15 @@ impl AppConfig {
             .set_default("metrics.enabled", true)?
             .set_default("logging.level", "info")?
             .set_default("logging.format", "pretty")?
-            .add_source(File::with_name(&config_path.to_string_lossy()).required(is_required))
+            .add_source(file)
             .add_source(single_underscore_variables(std::env::vars_os().filter_map(
                 |(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)),
             )))
             .add_source(Environment::with_prefix("PRISM").separator("__"))
             .build()?;
 
-        config_builder.try_deserialize()
+        unknown::deserialize(config_builder, &settings_in_file)
+            .map_err(|error| replaced.hide_in(error))
     }
 
     /// Loads configuration from `config/config.toml` with fallback to defaults.
@@ -641,6 +678,12 @@ impl AppConfig {
         Duration::from_secs(self.server.request_timeout_seconds)
     }
 
+    /// Returns the size of the largest answer of a provider that is read, in bytes.
+    #[must_use]
+    pub fn max_response_size(&self) -> usize {
+        self.upstreams.max_response_size_mb.saturating_mul(1024 * 1024)
+    }
+
     /// Returns the health check interval as a [`Duration`].
     ///
     /// Converts `health_check.interval_seconds` to a [`Duration`] for scheduling health checks.
@@ -658,10 +701,16 @@ impl AppConfig {
     /// - All numeric values are greater than zero where required
     /// - Logging level and format are known
     ///
+    /// Settings that have no effect, for example because of a typing error, only cause a warning.
+    ///
     /// # Errors
     ///
     /// Returns a descriptive error string if validation fails.
     pub fn validate(&self) -> Result<(), String> {
+        for path in &self.unknown_settings {
+            warn!("{}", unknown::describe(path));
+        }
+
         self.validate_providers()?;
 
         if self.cache.cache_ttl_seconds.is_some() {
@@ -771,6 +820,9 @@ impl AppConfig {
         let providers = &self.upstreams.providers;
         if providers.is_empty() {
             return Err("No upstream RPC endpoints configured".to_string());
+        }
+        if self.upstreams.max_response_size_mb == 0 {
+            return Err("max_response_size_mb of the upstreams must be greater than 0".to_string());
         }
 
         for provider in providers {
@@ -1113,10 +1165,12 @@ cache_ttl_seconds = 600
         assert_eq!(load_toml(&same_chain).validate(), Ok(()));
 
         let log_cache = "[cache.manager_config.log_cache]\nchunk_size = 0\n";
+        let response_size = "[upstreams]\nmax_response_size_mb = 0\n".to_string();
         for (toml, message) in [
             (provider("a", 1) + &provider("b", 137), "same chain_id, but a has 1 and b has 137"),
             (provider("a", 1) + "timeout_seconds = 0\n", "timeout_seconds of upstream a"),
             (provider("a", 1) + log_cache, "chunk_size"),
+            (response_size + &provider("a", 1), "max_response_size_mb"),
         ] {
             let error = load_toml(&toml).validate().unwrap_err();
             assert!(error.contains(message), "{error}");
@@ -1132,6 +1186,18 @@ cache_ttl_seconds = 600
         let path = dir.path().join("config.toml");
         std::fs::write(&path, toml).unwrap();
         AppConfig::from_file(&path).unwrap()
+    }
+
+    #[test]
+    fn test_max_response_size() {
+        let provider =
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\nhttps_url = \"https://a\"\n";
+        let size = |toml: &str| load_toml(toml).max_response_size();
+
+        assert_eq!(size(provider), 512 * 1024 * 1024);
+        let limit = "[upstreams]\nmax_response_size_mb = 2\n";
+        assert_eq!(size(&format!("{limit}{provider}")), 2 * 1024 * 1024);
+        assert_eq!(size(&format!("{provider}{limit}")), 2 * 1024 * 1024);
     }
 
     #[test]
@@ -1209,6 +1275,7 @@ cache_ttl_seconds = 600
 
         let config = load_toml(example);
         assert!(config.validate().is_ok());
+        assert_eq!(config.unknown_settings, [""; 0]);
         assert_eq!(config.upstreams.providers.len(), 2);
     }
 }

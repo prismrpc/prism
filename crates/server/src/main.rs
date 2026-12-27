@@ -452,6 +452,7 @@ mod tests {
             scoring: prism_core::upstream::ScoringConfig::default(),
             consensus: prism_core::upstream::ConsensusConfig::default(),
             admin: AdminConfig::default(),
+            unknown_settings: Vec::new(),
         }
     }
 

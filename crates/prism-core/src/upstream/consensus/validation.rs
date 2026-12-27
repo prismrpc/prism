@@ -29,6 +29,7 @@ use tracing::warn;
 /// - `UpstreamError::RpcError` with the most common error, if there is no result because the
 ///   upstreams rejected the request. Clients need the original error, for example to split the
 ///   block range of a log query.
+/// - `UpstreamError::ResponseTooLarge` if this is the most common error
 /// - `UpstreamError::Timeout` if no upstream answered in time
 /// - `UpstreamError::NoHealthyUpstreams` if there is no result for other reasons
 #[allow(clippy::type_complexity)]
@@ -53,7 +54,7 @@ pub fn process_query_results(
                     warn!(upstream = %name, error = %e, "consensus query failed");
                     failed += 1;
                 } else if let Some((_, count)) =
-                    request_errors.iter_mut().find(|(other, _)| is_same_rpc_error(other, &e))
+                    request_errors.iter_mut().find(|(other, _)| is_same_error(other, &e))
                 {
                     *count += 1;
                 } else {
@@ -81,20 +82,21 @@ pub fn process_query_results(
     Err(most_common.map_or(UpstreamError::NoHealthyUpstreams, |(error, _)| error))
 }
 
-/// Returns `true` for JSON-RPC errors that are an answer to the request, not a problem of the
-/// upstream.
+/// Returns `true` for JSON-RPC errors that are an answer to the request, and for answers that are
+/// too large. They are not a problem of the upstream.
 fn is_caused_by_request(error: &UpstreamError) -> bool {
-    matches!(error, UpstreamError::RpcError(..)) &&
+    matches!(error, UpstreamError::RpcError(..) | UpstreamError::ResponseTooLarge) &&
         !error.is_rate_limit() &&
         !error.should_penalize_upstream()
 }
 
-fn is_same_rpc_error(a: &UpstreamError, b: &UpstreamError) -> bool {
+fn is_same_error(a: &UpstreamError, b: &UpstreamError) -> bool {
     match (a, b) {
         (
             UpstreamError::RpcError(code_a, message_a, _),
             UpstreamError::RpcError(code_b, message_b, _),
         ) => code_a == code_b && message_a == message_b,
+        (UpstreamError::ResponseTooLarge, UpstreamError::ResponseTooLarge) => true,
         _ => false,
     }
 }

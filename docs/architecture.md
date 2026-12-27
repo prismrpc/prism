@@ -487,22 +487,19 @@ Request with Cache Miss
 **Configuration Example:**
 
 ```toml
-[upstream.routing]
-strategy = "smart"  # Options: "smart", "simple", "scoring-only"
-
-[upstream.consensus]
+[consensus]
 enabled = true
-min_confirmations = 3
-critical_methods = ["eth_getBlockByNumber", "eth_getBlockByHash"]
+min_count = 2
+methods = ["eth_getBlockByNumber", "eth_getBlockByHash"]
 
-[upstream.hedging]
+[scoring]
 enabled = true
-initial_timeout_ms = 50
-max_hedge_requests = 2
+weights = { latency = 8.0, error_rate = 4.0 }
 
-[upstream.scoring]
-enabled = true
-weights = { latency = 0.4, error_rate = 0.3, reputation = 0.2, health = 0.1 }
+[hedging]  # Not used if scoring is enabled
+enabled = false
+min_delay_ms = 50
+max_parallel = 2
 ```
 
 See component-specific documentation for detailed configuration:

@@ -15,11 +15,11 @@ use utoipa::ToSchema;
 use crate::admin::{audit, AdminState};
 use prism_core::{
     config::{
-        AdminConfig, AuthConfig, CacheConfig, HealthCheckConfig, LoggingConfig, MetricsConfig,
-        ServerConfig, UpstreamProvider, UpstreamsConfig,
+        escape_variables, AdminConfig, AuthConfig, CacheConfig, HealthCheckConfig, LoggingConfig,
+        MetricsConfig, ServerConfig, UpstreamProvider, UpstreamsConfig,
     },
     upstream::{ConsensusConfig, DynamicUpstreamConfig, HedgeConfig, ScoringConfig},
-    utils::{mask_url, MASKED},
+    utils::{mask_url, mask_variables, MASKED},
 };
 
 /// Query parameters for config export.
@@ -130,7 +130,9 @@ impl ConfigExport {
         }
 
         let mut admin = app_config.admin.clone();
+        let mut auth = app_config.auth.clone();
         if !include_secrets {
+            auth.database_url = mask_variables(&auth.database_url);
             admin.admin_token = admin.admin_token.map(|_| MASKED.to_string());
             admin.prometheus_url = admin.prometheus_url.as_deref().map(mask_url);
             for provider in &mut providers {
@@ -144,10 +146,10 @@ impl ConfigExport {
         Self {
             environment: app_config.environment.clone(),
             server: app_config.server.clone(),
-            upstreams: UpstreamsConfig { providers },
+            upstreams: UpstreamsConfig { providers, ..app_config.upstreams.clone() },
             cache: app_config.cache.clone(),
             health_check: app_config.health_check.clone(),
-            auth: app_config.auth.clone(),
+            auth,
             metrics: app_config.metrics.clone(),
             logging: app_config.logging.clone(),
             admin,
@@ -155,6 +157,23 @@ impl ConfigExport {
             scoring: app_config.scoring.clone(),
             consensus: app_config.consensus.clone(),
         }
+    }
+
+    /// Writes the export as `json` or `toml`.
+    ///
+    /// With secrets, a `${` in a value is escaped, so that the export can be loaded as it is.
+    /// Without them, `${NAME}` stays, because it is the name of a variable.
+    fn render(&self, format: &str, include_secrets: bool) -> Result<String, String> {
+        let text = if format == "json" {
+            serde_json::to_string_pretty(self).map_err(|e| e.to_string())?
+        } else {
+            toml::to_string_pretty(self).map_err(|e| e.to_string())?
+        };
+        Ok(if include_secrets {
+            escape_variables(&text)
+        } else {
+            text
+        })
     }
 }
 
@@ -221,40 +240,25 @@ pub async fn export_config(
         query.dynamic_only,
     );
 
-    // Serialize to requested format
-    match query.format.as_str() {
-        "toml" => {
-            let toml_string = toml::to_string_pretty(&config_export).map_err(|e| {
-                tracing::error!(
-                    correlation_id = ?correlation_id,
-                    error = %e,
-                    "failed to serialize config to TOML"
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to serialize config to TOML: {e}"),
-                )
-            })?;
+    let content_type = if query.format == "json" {
+        "application/json"
+    } else {
+        "application/toml"
+    };
+    let text = config_export.render(&query.format, query.include_secrets).map_err(|e| {
+        tracing::error!(
+            correlation_id = ?correlation_id,
+            format = %query.format,
+            error = %e,
+            "failed to serialize config"
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to serialize config to {}: {e}", query.format.to_uppercase()),
+        )
+    })?;
 
-            Ok((StatusCode::OK, [("Content-Type", "application/toml")], toml_string))
-        }
-        "json" => {
-            let json_string = serde_json::to_string_pretty(&config_export).map_err(|e| {
-                tracing::error!(
-                    correlation_id = ?correlation_id,
-                    error = %e,
-                    "failed to serialize config to JSON"
-                );
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("Failed to serialize config to JSON: {e}"),
-                )
-            })?;
-
-            Ok((StatusCode::OK, [("Content-Type", "application/json")], json_string))
-        }
-        _ => unreachable!(), // Already validated above
-    }
+    Ok((StatusCode::OK, [("Content-Type", content_type)], text))
 }
 
 /// Request body for config persist endpoint.
@@ -403,9 +407,62 @@ mod tests {
                 serde_json::to_string_pretty(&export).expect("JSON"),
             ]
         };
+        assert!(export(false).iter().all(|text| text.contains("max_response_size_mb")));
         for (field, value) in expected {
             assert!(export(false).iter().all(|text| !text.contains(value)), "{field} is exported");
             assert!(export(true).iter().all(|text| text.contains(value)), "{field} is missing");
+        }
+    }
+
+    #[test]
+    fn test_export_does_not_contain_values_of_variables() {
+        let directory = tempfile::tempdir().expect("directory");
+        let load = |name: &str, content: &str| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, content).expect("written file");
+            AppConfig::from_existing_file(&path).expect("valid configuration")
+        };
+        // Cargo sets this variable. Its value does not look like a key
+        let config = load(
+            "config.toml",
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\n\
+             https_url = \"https://a.io/v2/${CARGO_PKG_NAME}?a=$${b}\"\n\
+             wss_url = \"wss://a.io/v2/${CARGO_PKG_NAME}\"\n\
+             [auth]\ndatabase_url = \"sqlite://db/${CARGO_PKG_NAME}.db\"\n\
+             [admin]\nadmin_token = \"token-${CARGO_PKG_NAME}\"\n\
+             prometheus_url = \"http://me:${CARGO_PKG_NAME}@localhost:9090\"\n",
+        );
+        let value = env!("CARGO_PKG_NAME");
+        assert_eq!(
+            config.upstreams.providers[0].https_url,
+            format!("https://a.io/v2/{value}?a=${{b}}")
+        );
+
+        for format in ["toml", "json"] {
+            let export = |include_secrets| {
+                ConfigExport::from_app_config(&config, Vec::new(), include_secrets, false)
+                    .render(format, include_secrets)
+                    .expect("export")
+            };
+
+            let masked = export(false);
+            assert!(masked.contains("https://a.io/v2/${CARGO_PKG_NAME}"), "{masked}");
+            assert!(masked.contains("sqlite://db/${CARGO_PKG_NAME}.db"), "{masked}");
+            for secret in [
+                format!("/v2/{value}"),
+                format!("db/{value}"),
+                format!("token-{value}"),
+                format!("me:{value}"),
+            ] {
+                assert!(!masked.contains(&secret), "{masked}");
+            }
+
+            let loaded = load(&format!("export.{format}"), &export(true));
+            assert_eq!(
+                loaded.upstreams.providers[0].https_url,
+                config.upstreams.providers[0].https_url
+            );
+            assert_eq!(loaded.admin.admin_token, config.admin.admin_token);
         }
     }
 }

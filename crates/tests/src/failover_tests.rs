@@ -4,7 +4,7 @@
 //! provider is taken out of rotation, and that errors caused by the request itself do not count
 //! against the provider.
 
-use axum::{http::StatusCode, routing::post, Json, Router};
+use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 use prism_core::{
     chain::ChainState,
     metrics::MetricsCollector,
@@ -37,6 +37,8 @@ pub(crate) enum Answer {
     RpcError(u16, i32, &'static str),
     /// Only an HTTP status, without a JSON-RPC body.
     Status(u16),
+    /// A body that is said to be compressed with gzip, but is not.
+    BrokenGzip,
     /// Never answers.
     Hang,
     /// Answers everything but `eth_call`.
@@ -75,6 +77,9 @@ impl Provider {
                             }),
                         ),
                         Answer::Status(status) => (status, json!("no JSON-RPC response")),
+                        Answer::BrokenGzip => {
+                            return ([("content-encoding", "gzip")], "not gzip").into_response();
+                        }
                         Answer::HangOnCalls if request["method"] != "eth_call" => {
                             (200, json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}))
                         }
@@ -84,7 +89,7 @@ impl Provider {
                         }
                         Answer::Hang | Answer::HangOnCalls => std::future::pending().await,
                     };
-                    (StatusCode::from_u16(status).unwrap(), Json(body))
+                    (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
                 }
             }),
         );
@@ -164,6 +169,7 @@ async fn failed_request_goes_to_the_next_provider() {
         Answer::Status(401),
         Answer::Status(404),
         Answer::RpcError(200, -32603, "Internal error"),
+        Answer::BrokenGzip,
     ] {
         let (a, b) = (Provider::start(failure).await, Provider::start(ok()).await);
         let manager = manager(&[&a, &b]);
@@ -346,6 +352,7 @@ async fn errors_of_the_provider_open_its_breaker() {
         Answer::RpcError(404, -32000, "project not found"),
         Answer::RpcError(200, -32603, "Internal error"),
         Answer::RpcError(200, -32000, "internal server error"),
+        Answer::BrokenGzip,
     ] {
         let a = Provider::start(failure).await;
         let endpoint = a.endpoint();
@@ -354,6 +361,72 @@ async fn errors_of_the_provider_open_its_breaker() {
         }
         assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Open);
         assert!(!endpoint.is_healthy().await, "an open breaker should apply immediately");
+    }
+}
+
+/// With `eth_call`, the answer of another provider would be just as large.
+#[tokio::test]
+async fn answers_that_are_too_large_do_not_count_against_the_provider() {
+    let builder = || {
+        UpstreamManagerBuilder::new()
+            .chain_state(Arc::new(ChainState::new()))
+            .max_response_size(1000)
+    };
+    let consensus = ConsensusConfig {
+        enabled: true,
+        methods: vec!["eth_call".to_string()],
+        ..ConsensusConfig::default()
+    };
+    for (builder, providers_per_request) in [
+        (builder(), 1),
+        (builder().enable_scoring(), 1),
+        (builder().enable_hedging(), 1),
+        (builder().consensus_config(consensus), 2),
+    ] {
+        let large = Answer::Result(json!("x".repeat(1000)));
+        let (a, b) = (Provider::start(large.clone()).await, Provider::start(large).await);
+        let manager = builder.build().unwrap();
+        manager.add_upstream(a.config("a"));
+        manager.add_upstream(b.config("b"));
+
+        for _ in 0..3 {
+            let result = manager.send_request_auto(&call()).await;
+            assert!(matches!(result, Err(UpstreamError::ResponseTooLarge)), "{result:?}");
+        }
+
+        assert_eq!(a.requests() + b.requests(), 3 * providers_per_request);
+        for upstream in manager.get_all_upstreams().iter() {
+            assert_eq!(upstream.get_circuit_breaker_failure_count().await, 0);
+            assert_eq!(upstream.failed_requests(), 0);
+            assert!(upstream.is_healthy().await && !upstream.should_be_avoided());
+        }
+    }
+}
+
+/// The result of `eth_getBalance` is always small, so another provider can answer.
+#[tokio::test]
+async fn small_result_is_requested_elsewhere_if_the_answer_is_too_large() {
+    let builder = || {
+        UpstreamManagerBuilder::new()
+            .chain_state(Arc::new(ChainState::new()))
+            .max_response_size(1000)
+    };
+    let balance = JsonRpcRequest::new(
+        "eth_getBalance",
+        Some(json!(["0x0000000000000000000000000000000000000001", "latest"])),
+        json!(7),
+    );
+    for builder in [builder(), builder().enable_scoring(), builder().enable_hedging()] {
+        let a = Provider::start(Answer::Result(json!("x".repeat(1000)))).await;
+        let b = Provider::start(ok()).await;
+        let manager = builder.build().unwrap();
+        manager.add_upstream(a.config("a"));
+        manager.add_upstream(b.config("b"));
+
+        assert_eq!(served_by(&manager.send_request_auto(&balance).await), "b");
+        assert_eq!(a.requests(), 1, "the first provider should have been tried first");
+        assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Closed);
+        assert_eq!(manager.get_all_upstreams()[0].failed_requests(), 0);
     }
 }
 
@@ -420,6 +493,7 @@ async fn own_connection_limit_does_not_count_against_the_provider() {
             permit_timeout_ms: 20,
             permit_timeout_scarce_ms: 20,
             scarce_permit_threshold: 0,
+            ..HttpClientConfig::default()
         })
         .unwrap(),
     );
