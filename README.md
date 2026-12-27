@@ -186,7 +186,7 @@ enabled = true
 admin_token = "your-secure-token"  # At least 16 characters
 ```
 
-Then open `http://localhost:3031/ui/` in a browser and sign in with the `admin_token`, or with an API key with the scope `admin` or `full`. The UI shows how the providers and the cache are doing, and manages providers, alert rules and API keys.
+Then open `http://localhost:3031/ui/` in a browser and sign in with the `admin_token`, or with an API key with the scope `admin` or `full`. The UI shows how the providers and the cache are doing, and manages providers, alert rules and API keys. The [documentation](https://docs.prismrpc.dev/admin-ui) explains every page.
 
 The released binaries and the Docker image contain it. For your own builds, see [ui/README.md](ui/README.md). To leave the API on without the UI, set `ui_enabled = false`.
 
