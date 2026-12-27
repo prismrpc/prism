@@ -218,11 +218,16 @@ fn ignored_fields(config: &ConsensusConfig, method: &str) -> Vec<String> {
         "eth_getLogs" => &["*.blockTimestamp"],
         "eth_getTransactionReceipt" => &["logs.*.blockTimestamp"],
         "eth_getBlockReceipts" => &["*.logs.*.blockTimestamp"],
-        // `yParity` is the same as `v`
-        "eth_getTransactionByHash" => &["blockTimestamp", "yParity"],
-        "eth_getBlockByNumber" | "eth_getBlockByHash" => {
-            &["totalDifficulty", "transactions.*.blockTimestamp", "transactions.*.yParity"]
+        // `yParity` is the same as `v`, and `authority` follows from the signature
+        "eth_getTransactionByHash" => {
+            &["blockTimestamp", "yParity", "authorizationList.*.authority"]
         }
+        "eth_getBlockByNumber" | "eth_getBlockByHash" => &[
+            "totalDifficulty",
+            "transactions.*.blockTimestamp",
+            "transactions.*.yParity",
+            "transactions.*.authorizationList.*.authority",
+        ],
         _ => &[],
     };
     let configured = config.ignore_fields.get(method).into_iter().flatten();
@@ -494,6 +499,30 @@ mod tests {
             .collect();
         counts.sort_unstable();
         assert_eq!(counts, [1, 2]);
+    }
+
+    #[test]
+    fn test_additional_fields_of_some_providers_are_the_same_answer() {
+        let is_same = |method, first, second| {
+            let ignored = ignored_fields(&ConsensusConfig::default(), method);
+            let hash = |result| group_hash(&test_response(Some(result), json!(1)), &ignored);
+            hash(first) == hash(second)
+        };
+        let receipts = |receipt| json!([receipt]);
+        let plain = receipts(json!({"status": "0x1", "logs": []}));
+        let zero = receipts(json!({"status": "0x1", "logs": [], "blobGasUsed": "0x0"}));
+        let other = receipts(json!({"status": "0x0", "logs": [], "blobGasUsed": "0x0"}));
+        assert!(is_same("eth_getBlockReceipts", plain.clone(), zero));
+        assert!(!is_same("eth_getBlockReceipts", plain, other));
+
+        let with = |authorization| json!({"hash": "0x1", "authorizationList": [authorization]});
+        let plain = with(json!({"nonce": "0x1"}));
+        let authority = with(json!({"nonce": "0x1", "authority": "0x2"}));
+        let other = with(json!({"nonce": "0x2", "authority": "0x2"}));
+        assert!(is_same("eth_getTransactionByHash", plain.clone(), authority.clone()));
+        assert!(!is_same("eth_getTransactionByHash", plain.clone(), other));
+        let block = |transaction| json!({"number": "0x1", "transactions": [transaction]});
+        assert!(is_same("eth_getBlockByNumber", block(plain), block(authority)));
     }
 
     #[test]

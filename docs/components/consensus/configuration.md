@@ -660,7 +660,8 @@ eth_getTransactionReceipt = ["l1Fee", "logs.*.data"]
 
 Prism always ignores differences that say nothing about the data:
 
-- Fields that only some client software returns: `blockTimestamp` in logs, also in those of receipts, and in transactions, `totalDifficulty` in blocks, and `yParity` in transactions, which is the same as `v`
+- Fields that only some client software returns: `blockTimestamp` in logs, also in those of receipts, and in transactions, `totalDifficulty` in blocks, `yParity` in transactions, which is the same as `v`, and `authority` in the authorizations of a transaction, which follows from their signature
+- A `blobGasUsed` of zero, which some providers return for transactions without blobs
 - A field that is `null` and one that is missing are the same
 - Upper and lower case in hex strings, for example in an address with a checksum
 
