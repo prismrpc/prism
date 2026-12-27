@@ -1,8 +1,14 @@
 use clap::Subcommand;
-use prism_core::{config::AppConfig, utils::mask_url};
+use prism_core::{
+    config::AppConfig,
+    utils::{mask_url, mask_variables},
+};
 use std::path::Path;
 
 use super::utils::{call_rpc, print_error, print_info, print_success, CliResult};
+
+/// The file that `config generate` writes. The Dockerfile has to copy it for the build.
+const EXAMPLE_CONFIG: &str = include_str!("../../../../config/example.toml");
 
 #[derive(Subcommand)]
 pub enum ConfigCommands {
@@ -11,6 +17,10 @@ pub enum ConfigCommands {
         /// Path to config file (defaults to config/config.toml)
         #[arg(short, long, default_value = "config/config.toml")]
         file: String,
+
+        /// Fail if the file has settings that Prism does not know, instead of only warning
+        #[arg(long)]
+        strict: bool,
     },
 
     /// Show current configuration
@@ -24,7 +34,7 @@ pub enum ConfigCommands {
         show_sensitive: bool,
     },
 
-    /// Generate a sample configuration file
+    /// Write an example configuration file, which works with public Ethereum providers
     Generate {
         /// Output path for the config file
         #[arg(short, long, default_value = "config/config.toml")]
@@ -49,14 +59,14 @@ pub enum ConfigCommands {
 
 pub async fn handle_config_command(command: ConfigCommands) -> CliResult<()> {
     match command {
-        ConfigCommands::Validate { file } => validate_config(&file),
+        ConfigCommands::Validate { file, strict } => validate_config(&file, strict),
         ConfigCommands::Show { file, show_sensitive } => show_config(&file, show_sensitive),
         ConfigCommands::Generate { output, force } => generate_config(&output, force),
         ConfigCommands::TestUpstreams { file, timeout } => test_upstreams(&file, timeout).await,
     }
 }
 
-fn validate_config(file: &str) -> CliResult<()> {
+fn validate_config(file: &str, strict: bool) -> CliResult<()> {
     if !Path::new(file).exists() {
         print_error(&format!("Configuration file not found: {file}"));
         return Err(super::utils::CliError::Config(format!("File not found: {file}")));
@@ -77,6 +87,12 @@ fn validate_config(file: &str) -> CliResult<()> {
         .finish();
     let _ = tracing_subscriber::util::SubscriberInitExt::try_init(subscriber);
     config.validate().map_err(super::utils::CliError::Config)?;
+    if strict && !config.unknown_settings.is_empty() {
+        return Err(super::utils::CliError::Config(format!(
+            "{file} has settings without effect: {}",
+            config.unknown_settings.join(", ")
+        )));
+    }
 
     print_success("Configuration is valid!");
 
@@ -162,8 +178,10 @@ fn render_config(config: &AppConfig, show_sensitive: bool) -> String {
     // Auth
     lines.push("\n[Authentication]".to_string());
     lines.push(format!("  Enabled: {}", config.auth.enabled));
-    if show_sensitive || !config.auth.enabled {
+    if show_sensitive {
         lines.push(format!("  Database URL: {}", config.auth.database_url));
+    } else if !config.auth.enabled {
+        lines.push(format!("  Database URL: {}", mask_variables(&config.auth.database_url)));
     } else {
         lines.push("  Database URL: [hidden - use --show-sensitive to reveal]".to_string());
     }
@@ -187,87 +205,15 @@ fn generate_config(output: &str, force: bool) -> CliResult<()> {
         )));
     }
 
-    let sample_config = r#"# Prism RPC Aggregator Configuration
-# This is a sample configuration file with sensible defaults
+    if let Some(directory) = Path::new(output).parent() {
+        std::fs::create_dir_all(directory).map_err(super::utils::CliError::from)?;
+    }
+    std::fs::write(output, EXAMPLE_CONFIG).map_err(super::utils::CliError::from)?;
 
-[server]
-bind_address = "127.0.0.1"
-bind_port = 3030
-max_concurrent_requests = 100
-request_timeout_seconds = 90
-
-# Configure your RPC providers
-[[upstreams.providers]]
-name = "infura"
-chain_id = 1
-https_url = "https://mainnet.infura.io/v3/YOUR_API_KEY"
-wss_url = "wss://mainnet.infura.io/ws/v3/YOUR_API_KEY"
-weight = 1
-timeout_seconds = 30
-circuit_breaker_threshold = 2
-circuit_breaker_timeout_seconds = 1
-
-[[upstreams.providers]]
-name = "alchemy"
-chain_id = 1
-https_url = "https://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY"
-wss_url = "wss://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY"
-weight = 1
-timeout_seconds = 30
-circuit_breaker_threshold = 2
-circuit_breaker_timeout_seconds = 1
-
-[cache]
-enabled = true
-retain_blocks = 1000
-
-[cache.manager_config]
-retain_blocks = 1000
-vector_pool_max_size = 100
-
-[cache.manager_config.log_cache]
-chunk_size = 1000
-max_exact_results = 10000
-max_bitmap_entries = 100000
-safety_depth = 12
-
-[cache.manager_config.block_cache]
-hot_window_size = 200
-max_headers = 10000
-max_bodies = 10000
-safety_depth = 12
-
-[cache.manager_config.transaction_cache]
-max_transactions = 50000
-max_receipts = 50000
-safety_depth = 12
-
-[cache.manager_config.reorg_manager]
-safety_depth = 64
-max_reorg_depth = 256
-
-[health_check]
-interval_seconds = 60
-
-[auth]
-enabled = false
-database_url = "sqlite://db/auth.db"
-
-[metrics]
-enabled = true
-
-[logging]
-level = "info"
-format = "pretty"
-"#;
-
-    std::fs::write(output, sample_config).map_err(super::utils::CliError::from)?;
-
-    print_success(&format!("Sample configuration generated: {output}"));
-    print_info("Remember to:");
-    print_info("  1. Replace YOUR_API_KEY placeholders with real API keys");
-    print_info("  2. Configure additional upstream providers as needed");
-    print_info("  3. Adjust cache and rate limiting settings for your use case");
+    print_success(&format!("Example configuration written to {output}"));
+    print_info("It works as it is, with public Ethereum providers. Remember to:");
+    print_info("  1. Replace them with your own providers");
+    print_info(&format!("  2. Check your changes with: prism-cli config validate --file {output}"));
 
     Ok(())
 }
@@ -332,6 +278,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_unknown_settings_are_only_an_error_with_strict() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml").display().to_string();
+        let provider =
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\nhttps_url = \"https://a.io\"\n";
+
+        std::fs::write(&path, provider).unwrap();
+        assert!(validate_config(&path, true).is_ok());
+
+        std::fs::write(&path, format!("{provider}wieght = 2\n[consensu]\nenabled = true")).unwrap();
+        assert!(validate_config(&path, false).is_ok());
+        let error = validate_config(&path, true).unwrap_err().to_string();
+        assert!(error.contains("consensu, upstreams.providers[0].wieght"), "{error}");
+    }
+
+    #[test]
     fn test_show_config_prints_api_keys_only_on_request() {
         let mut config = AppConfig::default();
         config.upstreams.providers[0].https_url = "https://a.io/v3/provider-key-123456789".into();
@@ -340,6 +302,29 @@ mod tests {
         for key in ["provider-key-123456789", "ws-key-123456789"] {
             assert!(!render_config(&config, false).contains(key));
             assert!(render_config(&config, true).contains(key));
+        }
+    }
+
+    #[test]
+    fn test_show_config_prints_names_of_variables() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        // Cargo sets this variable. Its value does not look like a key
+        std::fs::write(
+            &path,
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\n\
+             https_url = \"https://a.io/v2/${CARGO_PKG_NAME}\"\n\
+             [auth]\ndatabase_url = \"sqlite://db/${CARGO_PKG_NAME}.db\"\n",
+        )
+        .unwrap();
+        let config = AppConfig::from_existing_file(&path).unwrap();
+
+        let names = ["https://a.io/v2/${CARGO_PKG_NAME}", "sqlite://db/${CARGO_PKG_NAME}.db"];
+        for name in names {
+            let value = name.replace("${CARGO_PKG_NAME}", env!("CARGO_PKG_NAME"));
+            let (masked, sensitive) = (render_config(&config, false), render_config(&config, true));
+            assert!(masked.contains(name) && !masked.contains(&value), "{masked}");
+            assert!(sensitive.contains(&value), "{sensitive}");
         }
     }
 
@@ -403,103 +388,53 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_config_creates_sample_content() {
-        // Test that the sample config contains expected sections
-        let sample_config = r#"# Prism RPC Aggregator Configuration
-# This is a sample configuration file with sensible defaults
+    fn test_generated_config_works_without_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("new/config.toml").display().to_string();
+        generate_config(&path, false).unwrap();
 
-[server]
-bind_address = "127.0.0.1"
-bind_port = 3030
-max_concurrent_requests = 100
-request_timeout_seconds = 90
+        let config = AppConfig::from_existing_file(&path).unwrap();
+        assert_eq!(config.unknown_settings, [""; 0]);
+        assert_eq!(config.validate(), Ok(()));
+        assert!(!config.upstreams.providers.is_empty());
+        for provider in &config.upstreams.providers {
+            assert!(!provider.https_url.contains("YOUR_"), "{}", provider.name);
+        }
+    }
 
-# Configure your RPC providers
-[[upstreams.providers]]
-name = "infura"
-chain_id = 1
-https_url = "https://mainnet.infura.io/v3/YOUR_API_KEY"
-wss_url = "wss://mainnet.infura.io/ws/v3/YOUR_API_KEY"
-weight = 1
-timeout_seconds = 30
-circuit_breaker_threshold = 2
-circuit_breaker_timeout_seconds = 1
+    #[test]
+    fn test_generate_config_overwrites_a_file_only_with_force() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml").display().to_string();
+        std::fs::write(&path, "mine").unwrap();
 
-[[upstreams.providers]]
-name = "alchemy"
-chain_id = 1
-https_url = "https://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY"
-wss_url = "wss://eth-mainnet.g.alchemy.com/v2/YOUR_API_KEY"
-weight = 1
-timeout_seconds = 30
-circuit_breaker_threshold = 2
-circuit_breaker_timeout_seconds = 1
+        assert!(generate_config(&path, false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "mine");
 
-[cache]
-enabled = true
-retain_blocks = 1000
+        generate_config(&path, true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE_CONFIG);
+    }
 
-[cache.manager_config]
-retain_blocks = 1000
-vector_pool_max_size = 100
+    #[test]
+    fn test_docker_build_has_the_example_config() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let dockerfile = std::fs::read_to_string(root.join("Dockerfile")).unwrap();
+        let copy = dockerfile.find("COPY config/example.toml ./config/example.toml");
+        assert!(copy.is_some() && copy < dockerfile.find("RUN cargo build"));
 
-[cache.manager_config.log_cache]
-chunk_size = 1000
-max_exact_results = 10000
-max_bitmap_entries = 100000
-safety_depth = 12
-
-[cache.manager_config.block_cache]
-hot_window_size = 200
-max_headers = 10000
-max_bodies = 10000
-safety_depth = 12
-
-[cache.manager_config.transaction_cache]
-max_transactions = 50000
-max_receipts = 50000
-safety_depth = 12
-
-[cache.manager_config.reorg_manager]
-safety_depth = 64
-max_reorg_depth = 256
-
-[health_check]
-interval_seconds = 60
-
-[auth]
-enabled = false
-database_url = "sqlite://db/auth.db"
-
-[metrics]
-enabled = true
-
-[logging]
-level = "info"
-format = "pretty"
-"#;
-
-        // Verify key sections are present
-        assert!(sample_config.contains("[server]"));
-        assert!(sample_config.contains("[cache]"));
-        assert!(sample_config.contains("[auth]"));
-        assert!(sample_config.contains("[metrics]"));
-        assert!(sample_config.contains("[logging]"));
-        assert!(sample_config.contains("[[upstreams.providers]]"));
-
-        // Verify sensible defaults
-        assert!(sample_config.contains("bind_address = \"127.0.0.1\""));
-        assert!(sample_config.contains("bind_port = 3030"));
-        assert!(sample_config.contains("enabled = true"));
-        assert!(sample_config.contains("YOUR_API_KEY"));
+        let ignored = std::fs::read_to_string(root.join(".dockerignore")).unwrap();
+        assert!(!ignored.lines().any(|line| line.starts_with("config/example")));
     }
 
     #[test]
     fn test_config_commands_enum_variants() {
         // Test that we can construct all config command variants
-        let validate = ConfigCommands::Validate { file: "config.toml".to_string() };
+        let validate = ConfigCommands::Validate { file: "config.toml".to_string(), strict: false };
         match validate {
-            ConfigCommands::Validate { file } => assert_eq!(file, "config.toml"),
+            ConfigCommands::Validate { file, strict } => {
+                assert_eq!(file, "config.toml");
+                assert!(!strict);
+            }
             _ => panic!("Wrong variant"),
         }
 

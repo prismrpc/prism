@@ -8,6 +8,9 @@ bind_port = 3030
 max_concurrent_requests = 100
 request_timeout_seconds = 90
 
+# Keep API keys out of this file with environment variables, for example
+# https_url = "https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"
+# This works in every text value. Prism does not start if the variable is missing or empty.
 [upstreams]
 # Largest answer that is read from a provider, after unpacking. Clients get an error for larger ones.
 # Processing an answer takes several times its size, so set less if the server has little memory.

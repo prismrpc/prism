@@ -9,9 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 * `max_response_size_mb` in `[upstreams]` limits the size of the answers that Prism reads from providers, 512 MB by default. Compressed answers count with their unpacked size. Before, Prism read answers of any size. The client gets an error with code -32602 instead of a larger answer, and the provider stays in use. Processing an answer takes several times its size, so set a lower limit on servers with little memory. `config/docker.toml` sets 128 MB, which fits the memory limit of 2 GB in `docker/docker-compose.prod.yml`
+* Prism warns at the start about settings in the configuration file that it does not know, with their full path, for example `upstreams.providers[0].wieght`. A misspelled setting or section was ignored before. `prism-cli config validate` shows the same warnings, and fails with the new option `--strict`. Environment variables are not checked, because Kubernetes sets some that start with `PRISM_`
+* Text values in the configuration file can contain environment variables, for example `https_url = "https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"`. API keys do not have to be in the file anymore. A missing or empty variable is an error. Logs, the admin API and `prism-cli config show` contain URLs with the name of the variable instead of the value. Other settings such as names are shown with the value, so do not put secrets into them. If a value in your file already contains `${`, write `$${` instead
 
 ### Changed
 * Prism asks its providers for answers compressed with gzip, and unpacks them. Blocks, receipts and logs arrive much smaller, and nothing has to be configured. Providers that do not compress work as before
+
+### Fixed
+* `prism-cli config generate` writes `config/example.toml`, which works without changes. The old file had two settings that do not exist anymore, and two providers that do not work without an API key. The command also creates the directory of the file
 
 ## [Released]
 

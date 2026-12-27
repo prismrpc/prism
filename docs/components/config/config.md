@@ -606,7 +606,23 @@ The method uses `Environment::with_prefix("PRISM").separator("__")` which means:
 Returns `ConfigError` if:
 - File parsing fails (invalid TOML syntax)
 - Type conversion fails (e.g., string where number expected)
-- Deserialization fails (unknown fields with strict mode)
+- A required setting is missing, for example the `name` of a provider
+- An environment variable in the file is missing or empty, see below
+
+**Variables in the File:**
+`${NAME}` in a text value of the file is replaced with the environment variable `NAME`, also in lists and nested sections. A name consists of ASCII letters, digits and `_`, and does not start with a digit. This happens after the file is parsed and before the other sources are added, so it applies neither to `PRISM_` variables nor to `dynamic_upstreams.json`, and a value cannot change the structure of the file. A number or a boolean can be written as text, for example `bind_port = "${PORT}"`.
+
+- `$${` is a literal `${`
+- Values are not searched for further variables
+- The error for a missing or empty variable names the setting and the variable, for example `upstreams.providers[0].https_url: the environment variable ALCHEMY_KEY is not set`. If a setting has the wrong type, the error has `${NAME}` instead of the value
+- `mask_url` returns a URL from the file with `${NAME}` instead of the value, so logs, the admin API and `prism-cli config show` do not contain it. An export with `includeSecrets=true` contains the value, and `$${` for every `${` in a value
+
+**Unknown Settings:**
+Settings in the file that Prism does not know, for example because of a typing error, do not stop it. Their full paths, such as `upstreams.providers[0].wieght`, are in `AppConfig::unknown_settings`, and `validate()` logs a warning for each. This also applies to settings of older versions that were removed. The warning then says what to use instead.
+
+Environment variables are not checked, because names that start with `PRISM_` can come from somewhere else. Kubernetes sets some for a service called `prism`.
+
+`prism-cli config validate` shows the same warnings. With `--strict` it fails if there are unknown settings, for example in a CI job. Settings that Prism knows but does not use, `cache.cache_ttl_seconds` and `metrics.prometheus_port`, only cause a warning.
 
 **TOML File Optional:**
 The configuration file is marked as `required(false)` (line 338), meaning missing files fall back to defaults rather than erroring. This enables pure environment variable or programmatic configuration.
@@ -675,7 +691,7 @@ PRISM__ENVIRONMENT=production
 ```
 
 **Lists:**
-Lists such as `upstreams.providers` and `consensus.methods` can only be set in the file. Prism does not start if a variable names one of them. To keep API keys in provider URLs out of your repository, mount the whole file as a secret and set `PRISM_CONFIG` to its path.
+Lists such as `upstreams.providers` and `consensus.methods` can only be set in the file. Prism does not start if a variable names one of them. To keep API keys in provider URLs out of the file, write `${NAME}` in it, see [from_file()](#from_file).
 
 **Precedence:**
 Environment variables have the highest precedence and override both defaults and TOML file values.
