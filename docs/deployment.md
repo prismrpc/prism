@@ -441,6 +441,8 @@ deploy:
       memory: 512M
 ```
 
+Set `max_response_size_mb` in `[upstreams]` to fit the memory limit. Prism reads answers of up to 512 MB from providers by default, and reading and parsing that many logs takes about 2 GB. `config/docker.toml` sets 128 MB for the 2 GB above. Several large answers at the same time need more. See [UpstreamsConfig](./components/config/config.md#upstreamsconfig).
+
 ### 5. Log Aggregation
 
 Use JSON logging for production:
@@ -508,6 +510,7 @@ prism-cli config test-upstreams
 **High memory usage:**
 - Reduce cache sizes in configuration
 - Lower `retain_blocks` value
+- Lower `max_response_size_mb` in `[upstreams]`, if the memory rises with large answers, for example to `eth_getLogs`
 
 **Authentication database errors:**
 - Ensure `/app/db` volume is mounted

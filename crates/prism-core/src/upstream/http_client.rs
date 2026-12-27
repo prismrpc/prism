@@ -1,4 +1,5 @@
-use reqwest::{Client, ClientBuilder};
+use bytes::{Bytes, BytesMut};
+use reqwest::{Client, ClientBuilder, Response};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -7,6 +8,15 @@ use crate::{
     upstream::{errors::RpcErrorCategory, UpstreamError},
     utils::mask_url,
 };
+
+/// Default for the largest answer of a provider that is read, in MB.
+///
+/// It is far above what providers send, so that no useful answer is lost. Even a block of 200
+/// million gas with nothing but the cheapest logs has less than 200 MB of receipts. 512 MB have
+/// room for about 80 token transfers in each of 10,000 blocks, the longest range that Prism accepts
+/// for logs. Servers with little memory need a lower limit, because a parsed answer takes several
+/// times its size.
+pub(crate) const DEFAULT_MAX_RESPONSE_SIZE_MB: usize = 512;
 
 /// Configuration for HTTP client concurrency and timeout behavior.
 ///
@@ -22,6 +32,8 @@ pub struct HttpClientConfig {
     pub permit_timeout_scarce_ms: u64,
     /// Number of available permits below which they are considered scarce
     pub scarce_permit_threshold: usize,
+    /// Largest answer that is read, in bytes. Compressed answers count with their unpacked size
+    pub max_response_size: usize,
 }
 
 impl Default for HttpClientConfig {
@@ -31,8 +43,38 @@ impl Default for HttpClientConfig {
             permit_timeout_ms: 10_000,
             permit_timeout_scarce_ms: 10_000,
             scarce_permit_threshold: 100,
+            max_response_size: DEFAULT_MAX_RESPONSE_SIZE_MB * 1024 * 1024,
         }
     }
+}
+
+/// Reads the body of an answer, and stops as soon as it is larger than `max_size` bytes.
+///
+/// A compressed answer is unpacked piece by piece while it is read, and its unpacked size counts.
+/// So a small answer cannot become a body of any size.
+///
+/// This only limits the body. Parsing it takes several times as much memory, and even more if it
+/// consists of many tiny values.
+///
+/// # Errors
+///
+/// - [`UpstreamError::ResponseTooLarge`] if the body is larger than `max_size`
+/// - [`UpstreamError::Timeout`] or [`UpstreamError::ConnectionFailed`] if it cannot be read
+pub async fn read_limited(mut response: Response, max_size: usize) -> Result<Bytes, UpstreamError> {
+    // Only known if the answer is not compressed
+    let announced = response.content_length().unwrap_or(0);
+    if usize::try_from(announced).map_or(true, |size| size > max_size) {
+        return Err(UpstreamError::ResponseTooLarge);
+    }
+
+    let mut body = BytesMut::new();
+    while let Some(piece) = response.chunk().await.map_err(|e| HttpClient::connection_error(&e))? {
+        if piece.len() > max_size - body.len() {
+            return Err(UpstreamError::ResponseTooLarge);
+        }
+        body.extend_from_slice(&piece);
+    }
+    Ok(body.freeze())
 }
 
 /// HTTP client with semaphore-based concurrency control.
@@ -156,13 +198,15 @@ impl HttpClient {
     /// - [`UpstreamError::ConcurrencyLimit`] if too many other requests are running
     /// - [`UpstreamError::HttpError`] for non-success HTTP status codes, unless the body is a
     ///   JSON-RPC error about the request, which is returned like a successful answer
+    /// - [`UpstreamError::ResponseTooLarge`] if a successful answer is larger than
+    ///   [`HttpClientConfig::max_response_size`]
     /// - [`UpstreamError::ConnectionFailed`] for network-related failures
     pub async fn send_request(
         &self,
         url: &str,
-        body: bytes::Bytes,
+        body: Bytes,
         timeout: Duration,
-    ) -> Result<bytes::Bytes, UpstreamError> {
+    ) -> Result<Bytes, UpstreamError> {
         let permit = self.wait_for_permit(url).await?;
         self.send_with_permit(permit, url, body, timeout).await
     }
@@ -205,9 +249,9 @@ impl HttpClient {
         &self,
         permit_guard: PermitGuard,
         url: &str,
-        body: bytes::Bytes,
+        body: Bytes,
         timeout: Duration,
-    ) -> Result<bytes::Bytes, UpstreamError> {
+    ) -> Result<Bytes, UpstreamError> {
         tracing::trace!(
             available_permits = permit_guard.available_permits(),
             "http request started"
@@ -229,9 +273,9 @@ impl HttpClient {
     async fn send_with_retries(
         &self,
         url: &str,
-        body: bytes::Bytes,
+        body: Bytes,
         timeout: Duration,
-    ) -> Result<bytes::Bytes, UpstreamError> {
+    ) -> Result<Bytes, UpstreamError> {
         const MAX_RETRIES: u32 = 2;
 
         let mut retries = 0;
@@ -252,15 +296,26 @@ impl HttpClient {
             match result {
                 Ok(response) => {
                     let status = response.status();
+                    let answer = read_limited(response, self.config.max_response_size).await;
+                    let is_too_large = matches!(answer, Err(UpstreamError::ResponseTooLarge));
+                    if is_too_large {
+                        tracing::warn!(
+                            url = %mask_url(url),
+                            status = status.as_u16(),
+                            max_bytes = self.config.max_response_size,
+                            "answer is too large, see max_response_size_mb in [upstreams]"
+                        );
+                    }
                     if status.is_success() {
-                        return response.bytes().await.map_err(|e| Self::connection_error(&e));
+                        return answer;
                     }
 
-                    let answer = response.bytes().await.unwrap_or_default();
+                    // The status tells enough, also without a readable body
+                    let answer = answer.unwrap_or_default();
                     if Self::is_error_about_request(status, &answer) {
                         return Ok(answer);
                     }
-                    if !status.is_server_error() || retries >= MAX_RETRIES {
+                    if !status.is_server_error() || is_too_large || retries >= MAX_RETRIES {
                         let text = Self::shorten(&answer);
                         return Err(UpstreamError::HttpError(status.as_u16(), text));
                     }
@@ -357,6 +412,7 @@ mod tests {
             permit_timeout_ms: 1000,
             permit_timeout_scarce_ms: 100,
             scarce_permit_threshold: 10,
+            ..Default::default()
         };
         let client = HttpClient::with_config(config);
         assert!(client.is_ok(), "HttpClient::with_config() should succeed");
@@ -435,6 +491,7 @@ mod tests {
             permit_timeout_ms: 50, // Short timeout for testing
             permit_timeout_scarce_ms: 25,
             scarce_permit_threshold: 1,
+            ..Default::default()
         };
 
         let client = HttpClient::with_config(config).unwrap();
@@ -443,7 +500,7 @@ mod tests {
         let _guard = PermitGuard::new(permit, client.concurrent_limit.clone());
 
         let result = client
-            .send_request("http://localhost:1", bytes::Bytes::from("test"), Duration::from_secs(5))
+            .send_request("http://localhost:1", Bytes::from("test"), Duration::from_secs(5))
             .await;
 
         assert!(result.is_err());
@@ -460,6 +517,7 @@ mod tests {
             permit_timeout_ms: 1000,
             permit_timeout_scarce_ms: 500,
             scarce_permit_threshold: 2,
+            ..Default::default()
         };
 
         let client = Arc::new(HttpClient::with_config(config).unwrap());
@@ -515,6 +573,7 @@ mod tests {
             permit_timeout_ms: 1000,
             permit_timeout_scarce_ms: 500,
             scarce_permit_threshold: 5,
+            ..Default::default()
         };
 
         let client = Arc::new(HttpClient::with_config(config).unwrap());
@@ -555,6 +614,7 @@ mod tests {
             permit_timeout_ms: 1000,
             permit_timeout_scarce_ms: 500,
             scarce_permit_threshold: 2,
+            ..Default::default()
         };
 
         let client = Arc::new(HttpClient::with_config(config).unwrap());
@@ -568,7 +628,7 @@ mod tests {
                 let result = client_clone
                     .send_request(
                         "http://localhost:1",
-                        bytes::Bytes::from(r#"{"method":"test"}"#),
+                        Bytes::from(r#"{"method":"test"}"#),
                         Duration::from_millis(100),
                     )
                     .await;
@@ -597,6 +657,7 @@ mod tests {
             permit_timeout_ms: 2000,
             permit_timeout_scarce_ms: 1000,
             scarce_permit_threshold: 1,
+            ..Default::default()
         };
 
         let client = Arc::new(HttpClient::with_config(config).unwrap());
@@ -610,7 +671,7 @@ mod tests {
                 let result = client_clone
                     .send_request(
                         "http://127.0.0.1:1",
-                        bytes::Bytes::from(r#"{"jsonrpc":"2.0","method":"test","id":1}"#),
+                        Bytes::from(r#"{"jsonrpc":"2.0","method":"test","id":1}"#),
                         Duration::from_millis(200),
                     )
                     .await;
@@ -639,6 +700,7 @@ mod tests {
             permit_timeout_ms: 1000,
             permit_timeout_scarce_ms: 500,
             scarce_permit_threshold: 3,
+            ..Default::default()
         };
 
         let client = Arc::new(HttpClient::with_config(config).unwrap());
@@ -659,7 +721,7 @@ mod tests {
                     let _ = client_clone
                         .send_request(
                             "http://localhost:1",
-                            bytes::Bytes::from("test"),
+                            Bytes::from("test"),
                             Duration::from_millis(50),
                         )
                         .await;
@@ -688,12 +750,134 @@ mod tests {
 
         let client = HttpClient::new().expect("valid test client");
         let result = client
-            .send_request(&server.url(), bytes::Bytes::from("{}"), Duration::from_secs(5))
+            .send_request(&server.url(), Bytes::from("{}"), Duration::from_secs(5))
             .await;
 
         let Err(UpstreamError::HttpError(400, text)) = result else {
             panic!("expected an HTTP 400 error, got {result:?}");
         };
         assert_eq!(text, format!("{}... (truncated)", "a".repeat(255)));
+    }
+
+    const PLAIN: &[u8] = br#"{"jsonrpc":"2.0","id":1,"result":"0x1"}"#;
+
+    /// [`PLAIN`] after gzip.
+    const COMPRESSED: &[u8] = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xabV\xca*\xce\xcf+*HV\xb2R\
+        2\xd23P\xd2Q\xcaLQ\xb22\xd4Q*J-.\xcd)\x01\x8a\x1aT\x18*\xd5\x02\x00\xc0#\xc3\xed'\x00\x00\x00";
+
+    /// Sends a request to a provider that answers with this body. It has to ask for gzip.
+    async fn answer_to_request(
+        client: &HttpClient,
+        encoding: Option<&str>,
+        body: &[u8],
+    ) -> Result<Bytes, UpstreamError> {
+        let mut server = mockito::Server::new_async().await;
+        let mut mock = server
+            .mock("POST", "/")
+            .match_header("accept-encoding", "gzip")
+            .with_body(body)
+            .expect(1);
+        if let Some(encoding) = encoding {
+            mock = mock.with_header("content-encoding", encoding);
+        }
+        let mock = mock.create_async().await;
+
+        let result = client
+            .send_request(&server.url(), Bytes::from("{}"), Duration::from_secs(5))
+            .await;
+        mock.assert_async().await;
+        result
+    }
+
+    #[tokio::test]
+    async fn test_answers_can_be_compressed() {
+        let client = HttpClient::new().expect("valid test client");
+        for (encoding, body) in [(Some("gzip"), COMPRESSED), (None, PLAIN)] {
+            let answer = answer_to_request(&client, encoding, body).await;
+            assert_eq!(answer.expect("readable answer"), PLAIN, "{encoding:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_broken_compressed_answer() {
+        let mut wrong_checksum = COMPRESSED.to_vec();
+        wrong_checksum[COMPRESSED.len() - 8] ^= 1;
+        let truncated = &COMPRESSED[..COMPRESSED.len() / 2];
+
+        let client = HttpClient::new().expect("valid test client");
+        for body in [truncated, &wrong_checksum, PLAIN] {
+            let result = answer_to_request(&client, Some("gzip"), body).await;
+            let Err(error) = result else {
+                panic!("expected an error, got {result:?}");
+            };
+            assert_eq!(error.to_string(), "Connection failed: response decode error");
+            assert!(error.should_try_next_upstream("eth_call"));
+        }
+    }
+
+    fn client_with_max_response_size(max_response_size: usize) -> HttpClient {
+        let config = HttpClientConfig { max_response_size, ..Default::default() };
+        HttpClient::with_config(config).expect("valid test client")
+    }
+
+    #[tokio::test]
+    async fn test_answers_up_to_the_limit_are_read() {
+        let client = client_with_max_response_size(PLAIN.len());
+        for (encoding, body) in [(Some("gzip"), COMPRESSED), (None, PLAIN)] {
+            let answer = answer_to_request(&client, encoding, body).await;
+            assert_eq!(answer.expect("small enough"), PLAIN, "{encoding:?}");
+        }
+
+        let client = client_with_max_response_size(PLAIN.len() - 1);
+        // The compressed answer itself is longer than this one
+        for (encoding, body) in [(Some("gzip"), COMPRESSED), (None, PLAIN)] {
+            let result = answer_to_request(&client, encoding, body).await;
+            assert!(matches!(result, Err(UpstreamError::ResponseTooLarge)), "{result:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_limit_applies_to_the_unpacked_size() {
+        // 100,000 spaces after gzip
+        let mut body = b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xed\xc11\x01\x00\x00\x00\xc2\
+            \xa0*\xeb\x9f\xd2\x1a\x1e@\x01"
+            .to_vec();
+        body.extend([0; 96]);
+        body.extend(b"\xaf\x06-\xf0y\xca\xa0\x86\x01\x00");
+        assert_eq!(body.len(), 133);
+
+        let answer =
+            answer_to_request(&client_with_max_response_size(100_000), Some("gzip"), &body).await;
+        assert_eq!(answer.expect("small enough"), " ".repeat(100_000));
+
+        let result =
+            answer_to_request(&client_with_max_response_size(99_999), Some("gzip"), &body).await;
+        assert!(matches!(result, Err(UpstreamError::ResponseTooLarge)), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn test_answer_that_is_too_large_is_not_requested_again() {
+        for (status, expected) in [
+            (200, "ResponseTooLarge"),
+            // These are errors whatever the size is
+            (400, "HttpError(400, \"\")"),
+            (500, "HttpError(500, \"\")"),
+        ] {
+            let mut server = mockito::Server::new_async().await;
+            // Without a Content-Length
+            let mock = server
+                .mock("POST", "/")
+                .with_status(status)
+                .with_chunked_body(|body| (0..100).try_for_each(|_| body.write_all(&[b' '; 100])))
+                .expect(1)
+                .create_async()
+                .await;
+
+            let result = client_with_max_response_size(5000)
+                .send_request(&server.url(), Bytes::from("{}"), Duration::from_secs(5))
+                .await;
+            assert_eq!(format!("{:?}", result.unwrap_err()), expected);
+            mock.assert_async().await;
+        }
     }
 }

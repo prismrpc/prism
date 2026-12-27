@@ -21,6 +21,7 @@ AppConfig (Root)
 │   ├── max_concurrent_requests
 │   └── request_timeout_seconds
 ├── upstreams: UpstreamsConfig
+│   ├── max_response_size_mb
 │   └── providers: Vec<UpstreamProvider>
 │       ├── name
 │       ├── chain_id
@@ -162,6 +163,7 @@ Each provider represents a distinct RPC endpoint. With `weight = 2`, a provider 
 Container for all upstream provider configurations.
 
 **Fields:**
+- `max_response_size_mb: usize` - Largest answer that is read from a provider, in MB (default: 512)
 - `providers: Vec<UpstreamProvider>` - List of configured RPC providers
 
 **Default Implementation (Lines 231-258 in `crates/prism-core/src/config/mod.rs`):**
@@ -171,6 +173,10 @@ Includes two example providers:
 
 **Functionality:**
 Aggregates multiple upstream providers. The proxy engine uses this list for load balancing and failover. At least one provider must be configured; validation enforces this requirement.
+
+`max_response_size_mb` keeps very large answers out of the memory of the server. Prism stops reading an answer as soon as it is larger, and compressed answers count with their unpacked size. The client then gets an error with code -32602 that tells it to ask for less, for example for a smaller block range. The provider stays in use. The request is not sent to another one, because its answer would be just as large. Only methods whose result is always small, such as `eth_getBalance` or `eth_sendRawTransaction`, go to the next provider. The warning `answer is too large` in the log shows when this happens.
+
+The default is far above what providers send: the receipts of a block of 200 million gas are smaller than 200 MB, even if it contains nothing but the cheapest logs. The logs of 10,000 blocks, the longest range that Prism accepts, fit with about 80 token transfers per block. Set a lower limit on servers with little memory. The limit only counts the answer itself. Parsing it takes several times as much: with logs, the answer and its parsed form together took about 4 times the size in a measurement. An answer that consists of nothing but tiny values takes far more, up to about 100 times its size. So the limit is no complete protection from a provider that sends harmful answers on purpose. Several large answers can also arrive at the same time. `config/docker.toml` sets 128 MB for a container with 2 GB of memory.
 
 ### CacheConfig
 
@@ -710,6 +716,7 @@ pub fn validate(&self) -> Result<(), String>
    - All providers have non-empty HTTPS URLs
    - HTTPS URLs start with "http" or "https"
    - WebSocket URLs (if present) start with "ws" or "wss"
+   - `max_response_size_mb` must be greater than 0
 
 2. **Cache Configuration (Lines 452-454):**
    - No checks. A `cache_ttl_seconds` from older configurations only causes a warning
@@ -1274,6 +1281,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 | `server.bind_port` | 3030 | u16 |
 | `server.max_concurrent_requests` | 100 | usize |
 | `server.request_timeout_seconds` | 90 | u64 |
+| `upstreams.max_response_size_mb` | 512 | usize |
 | `upstreams.providers[].weight` | 1 | u32 |
 | `upstreams.providers[].timeout_seconds` | 30 | u64 |
 | `upstreams.providers[].circuit_breaker_threshold` | 2 | u32 |

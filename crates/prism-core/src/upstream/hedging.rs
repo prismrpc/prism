@@ -273,7 +273,7 @@ impl HedgeExecutor {
             tokio::select! {
                 biased;
                 result = running.next() => match result {
-                    Some(Err(e)) if e.should_try_next_upstream() => {
+                    Some(Err(e)) if e.should_try_next_upstream(&request.method) => {
                         last_error = last_error.or_more_useful(e);
                         if start.elapsed() < FAILOVER_WINDOW {
                             running.extend(next.next().map(|next| self.start(next, request)));

@@ -25,6 +25,10 @@ request_timeout_seconds = 90
 # To keep API keys out of this file, write for example ${PROVIDER_KEY} instead of YOUR_API_KEY, and
 # give the container this environment variable.
 [upstreams]
+# Largest answer that is read from a provider, after unpacking. Clients get an error for larger ones.
+# Processing an answer takes several times its size. This fits a container with 2 GB of memory. The
+# default is 512.
+max_response_size_mb = 128
 
 [[upstreams.providers]]
 name = "primary"

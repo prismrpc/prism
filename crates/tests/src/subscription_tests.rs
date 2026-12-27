@@ -122,6 +122,7 @@ fn start_runtime_with(https_url: &str, ws_url: Option<&str>, cache_enabled: bool
                     circuit_breaker_threshold: 2,
                     circuit_breaker_timeout_seconds: 1,
                 }],
+                ..Default::default()
             },
             cache: CacheConfig { enabled: cache_enabled, ..Default::default() },
             ..Default::default()

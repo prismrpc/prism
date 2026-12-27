@@ -159,7 +159,8 @@ pub enum ProxyError {
 | The body did not arrive within 10 seconds | 408 | -32600 |
 | `MethodNotSupported`, or `Validation` because of the method | 400 | -32601 |
 | `InvalidParams`, or `Validation` because of the parameters | 400 | -32602 |
-| `Upstream`, `Internal` | 400 | -32603 |
+| `Upstream`, because the answer is too large | 400 | -32602 |
+| Other `Upstream`, `Internal` | 400 | -32603 |
 | The request took longer than `server.request_timeout_seconds` | 504 | -32002 |
 | Limit of the API key reached | 429 | -32005 |
 | Method not allowed for the API key | 403 | -32001 |
