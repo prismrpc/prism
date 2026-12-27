@@ -59,6 +59,10 @@ rand = { workspace = true }
 sqlx = { workspace = true }
 sha2 = { workspace = true }
 sha3 = { workspace = true }
+alloy-consensus = { workspace = true }
+alloy-eips = { workspace = true }
+alloy-primitives = { workspace = true }
+alloy-trie = { workspace = true }
 argon2 = { workspace = true }
 ring = { workspace = true }
 ahash = { workspace = true }
@@ -96,4 +100,8 @@ harness = false
 
 [[bench]]
 name = "consensus_engine_benchmarks"
+harness = false
+
+[[bench]]
+name = "verification_benchmarks"
 harness = false
