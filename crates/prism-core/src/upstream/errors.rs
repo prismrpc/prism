@@ -91,6 +91,19 @@ const REQUEST_MESSAGES: &[&str] = &[
     "transaction gas limit too high",
 ];
 
+/// Parts of messages about a method that the upstream does not offer, or not for this plan.
+const METHOD_MESSAGES: &[&str] = &[
+    "method not found",
+    "method not supported",
+    "method is not supported",
+    "method not available",
+    "method is not available",
+    "method not whitelisted",
+    "method is not whitelisted",
+    "unsupported method",
+    "is not available on",
+];
+
 /// Parts of messages of upstreams that limit the number of requests.
 const RATE_LIMIT_MESSAGES: &[&str] =
     &["rate limit", "too many requests", "request count exceeded", "compute units per second"];
@@ -175,7 +188,7 @@ impl RpcErrorCategory {
             Some(Self::ExecutionError)
         } else if contains(RATE_LIMIT_MESSAGES) {
             Some(Self::RateLimit)
-        } else if contains(REQUEST_MESSAGES) {
+        } else if contains(REQUEST_MESSAGES) || contains(METHOD_MESSAGES) {
             Some(Self::RequestError)
         } else if matches!(code, -32602 | -32600) {
             Some(Self::ClientError)
@@ -186,6 +199,14 @@ impl RpcErrorCategory {
         } else {
             None
         }
+    }
+
+    /// Checks if an error says that the upstream does not offer the method.
+    pub(super) fn is_method_not_offered(code: i32, message: &str) -> bool {
+        let message = message.to_lowercase();
+        code == -32601 ||
+            (METHOD_MESSAGES.iter().any(|part| message.contains(part)) &&
+                Self::recognize(code, &message) == Some(Self::RequestError))
     }
 
     /// Returns `true` if this error category represents a transient error.
@@ -429,7 +450,8 @@ impl UpstreamError {
     /// Errors that indicate upstream issues (not client issues) should penalize:
     /// - Timeouts (upstream is slow or unresponsive)
     /// - Network/connection errors (upstream unreachable)
-    /// - HTTP errors, also 401, 403 and 404 (wrong API key or URL)
+    /// - HTTP errors, also 401, 403 and 404 (wrong API key or URL). If the body of a 403 or 404
+    ///   says that the method is not offered, the error is a [`Self::RpcError`] instead
     /// - Invalid responses (upstream returning malformed data)
     /// - RPC provider errors and parse errors (upstream issues)
     ///
@@ -579,6 +601,10 @@ mod tests {
             // Depends on the forks and limits that the upstream knows
             (-32603, "transaction type not supported: blob tx (sender 0x12)"),
             (-32603, "transaction gas limit too high (cap: 5, tx: 6)"),
+            // Methods that are not offered, with codes for other errors
+            (-32600, "Unsupported method: eth_simulateV1"),
+            (-32600, "eth_simulateV1 is not available on the Free tier"),
+            (-32603, "method not supported"),
             (-38026, "too many blocks"),
             (-38011, "nonce too high: address 0x12, tx: 5 state: 4"),
         ] {

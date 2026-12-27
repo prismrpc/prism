@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * A block hash with many leading zeros is not taken for a block number when Prism looks for a provider that has the block
 * Consensus does not penalize providers for different answers if the request contains `latest` or another tag in an object with `blockNumber`
 * A call or a transaction that every provider refuses for the same reason, for example because its fee for blobs is too low, is not sent to further providers and does not count as a failure of the provider
+* If a provider does not offer a method, for example because it is not part of the plan, the next one is asked, also if the error has the code of an invalid request (`-32600`). With HTTP 403 or 404, such a refusal does not count as a failure of the provider if the answer is a JSON-RPC error that says so. A wrong API key still counts
 
 ## [Released]
 

@@ -220,7 +220,7 @@ let response_bytes = http_client.send_request(
 - `UpstreamError::HttpError(status, text)`: Non-success HTTP status
 - `UpstreamError::ConnectionFailed`: Network or protocol error
 
-If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one.
+If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one. With HTTP 403 and 404, this only applies to errors that say that the method is not offered. Others can mean a wrong API key or URL.
 
 **Retry Logic** (lines 133, 175-227):
 - **Max retries**: 2

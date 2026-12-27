@@ -65,6 +65,7 @@ With scoring and with response-time selection, a request that an upstream cannot
 |-------|---------------|--------------------------------------------------|
 | Connection error, invalid response | Yes | Yes |
 | HTTP errors, also 401, 403 and 404 | Yes | Yes |
+| HTTP 403 or 404 with a JSON-RPC error that says that the method is not offered, such as `-32601` or "method is not available" | Yes | No |
 | JSON-RPC `-32603` and messages such as "internal server error" | Yes | Yes |
 | Timeout of a cheap method, such as `eth_blockNumber` or `eth_getBlockByNumber` | Yes | Yes |
 | Timeout of other methods, such as `eth_call` or `eth_getLogs` | Yes | Score only. The upstream is avoided for 5 seconds, and a health check finds out if it still works |

@@ -279,10 +279,11 @@ impl HttpClient {
     /// Checks if a non-success answer contains a JSON-RPC error that the request caused.
     ///
     /// Some providers answer invalid requests, reverted calls or ranges that are too large with
-    /// HTTP 400 or 500. The client needs the JSON-RPC error, and the provider works.
+    /// HTTP 400 or 500. The client needs the JSON-RPC error, and the provider works. Some also
+    /// refuse single methods with HTTP 403 or 404.
     fn is_error_about_request(status: reqwest::StatusCode, body: &[u8]) -> bool {
         // These are about the access to the provider, whatever the body says
-        if matches!(status.as_u16(), 401 | 403 | 404 | 429) {
+        if matches!(status.as_u16(), 401 | 429) {
             return false;
         }
         let Some(error) = serde_json::from_slice::<JsonRpcResponse>(body)
@@ -291,6 +292,10 @@ impl HttpClient {
         else {
             return false;
         };
+        // With any other message, these can mean a wrong API key or URL
+        if matches!(status.as_u16(), 403 | 404) {
+            return RpcErrorCategory::is_method_not_offered(error.code, &error.message);
+        }
         match RpcErrorCategory::recognize(error.code, &error.message) {
             Some(
                 RpcErrorCategory::ClientError |
