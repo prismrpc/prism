@@ -312,6 +312,12 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
 /// Length of a block hash as a hex string with `0x`.
 const BLOCK_HASH_LENGTH: usize = 66;
 
+/// Returns the text of a block parameter: a number, a tag or a hash, or the `blockNumber` in an
+/// object as in EIP-1898.
+fn block_param_text(value: &serde_json::Value) -> Option<&str> {
+    value.get("blockNumber").unwrap_or(value).as_str()
+}
+
 /// Parses a block parameter value (hex string or tag, or an object with `blockNumber` as in
 /// EIP-1898) into a block number.
 ///
@@ -320,7 +326,7 @@ const BLOCK_HASH_LENGTH: usize = 66;
 fn parse_block_param(value: &serde_json::Value) -> Option<u64> {
     use crate::utils::BlockParameter;
 
-    let s = value.get("blockNumber").unwrap_or(value).as_str()?;
+    let s = block_param_text(value)?;
     // With many leading zeros, a hash would look like a small number
     if s.len() == BLOCK_HASH_LENGTH {
         return None;
@@ -337,7 +343,7 @@ pub fn asks_for_head(request: &JsonRpcRequest) -> bool {
             .params
             .as_ref()
             .and_then(|params| params.get(0))
-            .and_then(serde_json::Value::as_str)
+            .and_then(block_param_text)
             .is_some_and(|block| matches!(block, "latest" | "pending")),
         _ => false,
     }
@@ -357,7 +363,7 @@ pub fn extract_block_number(request: &JsonRpcRequest, response: &JsonRpcResponse
     use crate::utils::BlockParameter;
 
     let first_param = request.params.as_ref().and_then(|params| params.get(0));
-    if first_param.is_some_and(|block| block == "pending") {
+    if first_param.and_then(block_param_text) == Some("pending") {
         return None;
     }
 
@@ -465,6 +471,26 @@ mod tests {
         assert_eq!(requested(json!({"blockNumber": "0x10"})), Some(16));
         for other in [json!("latest"), json!(HASH), json!({"blockHash": HASH}), json!(null)] {
             assert_eq!(requested(other.clone()), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn test_tags_count_in_an_object_as_well() {
+        let answer = JsonRpcResponse::success(
+            json!([{"blockNumber": "0x65"}]),
+            std::sync::Arc::new(json!(1)),
+        );
+        for (tag, is_head, number) in [
+            ("latest", true, Some(0x65)),
+            ("pending", true, None),
+            ("finalized", false, Some(0x65)),
+            ("0x65", false, Some(0x65)),
+        ] {
+            for block in [json!(tag), json!({"blockNumber": tag})] {
+                let request = block_receipts(&block);
+                assert_eq!(asks_for_head(&request), is_head, "{block}");
+                assert_eq!(extract_block_number(&request, &answer), number, "{block}");
+            }
         }
     }
 
