@@ -12,6 +12,7 @@ use prism_core::{
         },
         errors::UpstreamError,
         http_client::HttpClient,
+        manager::{CreateUpstreamRequest, UpdateUpstreamRequest},
         scoring::{ScoringConfig, ScoringEngine},
         UpstreamEndpoint, UpstreamManagerBuilder,
     },
@@ -847,4 +848,48 @@ async fn empty_answers_that_are_certain_do_not_wait_with_prefer_non_empty() {
         let result = setup.query(receipt()).await.expect("data");
         assert_eq!(result.response.result, Some(json!("0x1")));
     }
+}
+
+#[tokio::test]
+async fn a_changed_upstream_does_not_sit_out_for_the_old_one() {
+    let chain_state = Arc::new(ChainState::new());
+    let _ = chain_state.update_tip_simple(TIP).await;
+    let config = ConsensusConfig {
+        dispute_threshold: Some(1),
+        sit_out_penalty_seconds: 3600,
+        methods: vec!["eth_getBalance".to_string()],
+        ..config()
+    };
+    let manager = UpstreamManagerBuilder::new()
+        .chain_state(chain_state)
+        .consensus_config(config)
+        .build();
+    let manager = manager.unwrap();
+    for name in ["a", "b"] {
+        manager.add_upstream(Provider::start(Answer::Result(json!("0x1"))).await.config(name));
+    }
+    let wrong = Provider::start(Answer::Result(json!("0x2"))).await;
+    let added = manager
+        .add_dynamic_upstream(CreateUpstreamRequest {
+            name: "c".to_string(),
+            url: wrong.config("c").url,
+            ws_url: None,
+            weight: 1,
+            chain_id: 1,
+            timeout_seconds: 1,
+        })
+        .unwrap();
+    // Without a block, so that nothing has to be known about the height of the providers
+    let balance =
+        JsonRpcRequest::new("eth_getBalance", Some(json!(["0x1", {"blockHash": HASH}])), json!(1));
+    for _ in 0..3 {
+        manager.send_request_auto(&balance).await.expect("two upstreams agree");
+    }
+    assert_eq!(wrong.requests(), 1);
+
+    let correct = Provider::start(Answer::Result(json!("0x1"))).await;
+    let update = UpdateUpstreamRequest { url: Some(correct.config("c").url), ..Default::default() };
+    manager.update_dynamic_upstream(&added.id, &update).unwrap();
+    manager.send_request_auto(&balance).await.expect("all agree");
+    assert_eq!(correct.requests(), 1);
 }

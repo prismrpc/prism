@@ -227,6 +227,13 @@ impl ConsensusEngine {
         self.config.read().await.clone()
     }
 
+    /// Forgets the disputes of an upstream that was removed or replaced.
+    pub(crate) fn remove_upstream(&self, name: &str) {
+        if let Some(tracker) = &self.misbehavior_tracker {
+            tracker.remove(name);
+        }
+    }
+
     /// Filters out upstreams currently in sit-out due to misbehavior.
     ///
     /// Returns only upstreams that are available for consensus queries.

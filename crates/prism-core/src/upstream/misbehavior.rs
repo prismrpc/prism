@@ -130,17 +130,18 @@ impl UpstreamMisbehavior {
 
 /// Tracks misbehavior (consensus disputes) per upstream with sit-out penalties.
 ///
-/// Thread-safe: uses `RwLock` for concurrent access.
+/// Thread-safe: uses `RwLock` for concurrent access. The one for the upstreams does not need an
+/// async context, so that [`Self::remove`] can be called anywhere.
 pub struct MisbehaviorTracker {
     config: RwLock<MisbehaviorConfig>,
-    upstreams: RwLock<HashMap<Arc<str>, UpstreamMisbehavior>>,
+    upstreams: parking_lot::RwLock<HashMap<Arc<str>, UpstreamMisbehavior>>,
 }
 
 impl MisbehaviorTracker {
     /// Creates a new tracker with the given configuration.
     #[must_use]
     pub fn new(config: MisbehaviorConfig) -> Self {
-        Self { config: RwLock::new(config), upstreams: RwLock::new(HashMap::new()) }
+        Self { config: RwLock::new(config), upstreams: parking_lot::RwLock::default() }
     }
 
     /// Records a dispute for an upstream.
@@ -159,43 +160,44 @@ impl MisbehaviorTracker {
         let max_log_size = config.max_log_file_size_bytes;
         drop(config);
 
-        let mut upstreams = self.upstreams.write().await;
-        let upstream_key: Arc<str> = upstream.into();
-
-        let misbehavior = upstreams
-            .entry(Arc::clone(&upstream_key))
-            .or_insert_with(UpstreamMisbehavior::new);
-
-        misbehavior.prune_expired(window);
-        misbehavior.disputes.push_back(Instant::now());
-        let dispute_count = misbehavior.dispute_count();
-
-        debug!(
-            upstream = %upstream,
-            dispute_count = dispute_count,
-            threshold = threshold,
-            "recorded dispute"
-        );
-
-        let sit_out_triggered =
-            if dispute_count >= threshold as usize && !misbehavior.is_in_sit_out() {
-                let sit_out_until = Instant::now() + sit_out_duration;
-                misbehavior.sit_out_until = Some(sit_out_until);
-
-                info!(
-                    upstream = %upstream,
-                    dispute_count = dispute_count,
-                    sit_out_seconds = sit_out_duration.as_secs(),
-                    "upstream entered sit-out due to excessive disputes"
-                );
-
-                true
-            } else {
-                false
-            };
-
         // Other queries should not wait for the file
-        drop(upstreams);
+        let (dispute_count, sit_out_triggered) = {
+            let mut upstreams = self.upstreams.write();
+            let upstream_key: Arc<str> = upstream.into();
+
+            let misbehavior = upstreams
+                .entry(Arc::clone(&upstream_key))
+                .or_insert_with(UpstreamMisbehavior::new);
+
+            misbehavior.prune_expired(window);
+            misbehavior.disputes.push_back(Instant::now());
+            let dispute_count = misbehavior.dispute_count();
+
+            debug!(
+                upstream = %upstream,
+                dispute_count = dispute_count,
+                threshold = threshold,
+                "recorded dispute"
+            );
+
+            let sit_out_triggered =
+                if dispute_count >= threshold as usize && !misbehavior.is_in_sit_out() {
+                    let sit_out_until = Instant::now() + sit_out_duration;
+                    misbehavior.sit_out_until = Some(sit_out_until);
+
+                    info!(
+                        upstream = %upstream,
+                        dispute_count = dispute_count,
+                        sit_out_seconds = sit_out_duration.as_secs(),
+                        "upstream entered sit-out due to excessive disputes"
+                    );
+
+                    true
+                } else {
+                    false
+                };
+            (dispute_count, sit_out_triggered)
+        };
 
         if let Some(ref path) = log_path {
             let event = MisbehaviorEvent {
@@ -217,8 +219,9 @@ impl MisbehaviorTracker {
     }
 
     /// Checks if an upstream is currently in sit-out.
+    #[allow(clippy::unused_async)] // Async for consistency with the other methods
     pub async fn is_in_sit_out(&self, upstream: &str) -> bool {
-        let upstreams = self.upstreams.read().await;
+        let upstreams = self.upstreams.read();
         upstreams.get(upstream).is_some_and(UpstreamMisbehavior::is_in_sit_out)
     }
 
@@ -228,7 +231,7 @@ impl MisbehaviorTracker {
         let window = config.dispute_window();
         drop(config);
 
-        let mut upstreams = self.upstreams.write().await;
+        let mut upstreams = self.upstreams.write();
         if let Some(misbehavior) = upstreams.get_mut(upstream) {
             misbehavior.prune_expired(window);
             misbehavior.dispute_count()
@@ -241,8 +244,9 @@ impl MisbehaviorTracker {
     ///
     /// For inline filtering of `Arc<UpstreamEndpoint>`, prefer using
     /// `is_in_sit_out()` directly to avoid intermediate allocations.
+    #[allow(clippy::unused_async)] // Async for consistency with the other methods
     pub async fn filter_available<T: AsRef<str> + Clone>(&self, upstreams: Vec<T>) -> Vec<T> {
-        let state = self.upstreams.read().await;
+        let state = self.upstreams.read();
 
         upstreams
             .into_iter()
@@ -259,8 +263,14 @@ impl MisbehaviorTracker {
         self.config.read().await.clone()
     }
 
+    /// Forgets the disputes of an upstream, which also ends its sit-out.
+    pub fn remove(&self, upstream: &str) {
+        self.upstreams.write().remove(upstream);
+    }
+
+    #[allow(clippy::unused_async)] // Async for consistency with the other methods
     pub async fn clear(&self) {
-        let mut upstreams = self.upstreams.write().await;
+        let mut upstreams = self.upstreams.write();
         upstreams.clear();
     }
 
@@ -270,7 +280,7 @@ impl MisbehaviorTracker {
         let threshold = config.dispute_threshold;
         drop(config);
 
-        let mut upstreams = self.upstreams.write().await;
+        let mut upstreams = self.upstreams.write();
         let misbehavior = upstreams.get_mut(upstream)?;
 
         misbehavior.prune_expired(window);
