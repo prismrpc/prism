@@ -20,7 +20,8 @@
 //! # Validation
 //!
 //! Configuration is validated at load time. Invalid configurations (e.g.,
-//! zero cache sizes, invalid URLs) return errors rather than failing silently.
+//! zero cache sizes, invalid URLs) return errors rather than failing silently. Settings in the file
+//! that Prism does not know are kept in [`AppConfig::unknown_settings`] and cause a warning.
 //!
 //! # Example
 //!
@@ -37,6 +38,8 @@
 //! weight = 100
 //! timeout_seconds = 5
 //! ```
+
+mod unknown;
 
 use crate::{
     cache::CacheManagerConfig,
@@ -403,6 +406,11 @@ pub struct AppConfig {
     /// Consensus and data validation configuration.
     #[serde(default)]
     pub consensus: ConsensusConfig,
+
+    /// Paths of the settings in the file that Prism does not know, for example
+    /// `upstreams.providers[0].wieght`. [`Self::validate`] logs a warning for each.
+    #[serde(skip)]
+    pub unknown_settings: Vec<String>,
 }
 
 fn default_environment() -> String {
@@ -522,6 +530,7 @@ impl Default for AppConfig {
             hedging: HedgeConfig::default(),
             scoring: ScoringConfig::default(),
             consensus: ConsensusConfig::default(),
+            unknown_settings: Vec::new(),
         }
     }
 }
@@ -552,6 +561,11 @@ impl AppConfig {
     }
 
     fn read(config_path: &Path, is_required: bool) -> Result<Self, ConfigError> {
+        let file = Config::builder()
+            .add_source(File::with_name(&config_path.to_string_lossy()).required(is_required))
+            .build()?;
+        let settings_in_file = file.cache.clone();
+
         let config_builder = Config::builder()
             .set_default("environment", "development")?
             .set_default("server.bind_address", "127.0.0.1")?
@@ -564,14 +578,14 @@ impl AppConfig {
             .set_default("metrics.enabled", true)?
             .set_default("logging.level", "info")?
             .set_default("logging.format", "pretty")?
-            .add_source(File::with_name(&config_path.to_string_lossy()).required(is_required))
+            .add_source(file)
             .add_source(single_underscore_variables(std::env::vars_os().filter_map(
                 |(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)),
             )))
             .add_source(Environment::with_prefix("PRISM").separator("__"))
             .build()?;
 
-        config_builder.try_deserialize()
+        unknown::deserialize(config_builder, &settings_in_file)
     }
 
     /// Loads configuration from `config/config.toml` with fallback to defaults.
@@ -658,10 +672,16 @@ impl AppConfig {
     /// - All numeric values are greater than zero where required
     /// - Logging level and format are known
     ///
+    /// Settings that have no effect, for example because of a typing error, only cause a warning.
+    ///
     /// # Errors
     ///
     /// Returns a descriptive error string if validation fails.
     pub fn validate(&self) -> Result<(), String> {
+        for path in &self.unknown_settings {
+            warn!("{}", unknown::describe(path));
+        }
+
         self.validate_providers()?;
 
         if self.cache.cache_ttl_seconds.is_some() {
@@ -1209,6 +1229,7 @@ cache_ttl_seconds = 600
 
         let config = load_toml(example);
         assert!(config.validate().is_ok());
+        assert_eq!(config.unknown_settings, [""; 0]);
         assert_eq!(config.upstreams.providers.len(), 2);
     }
 }

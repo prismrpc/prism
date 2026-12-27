@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* Prism warns at the start about settings in the configuration file that it does not know, with their full path, for example `upstreams.providers[0].wieght`. A misspelled setting or section was ignored before. `prism-cli config validate` shows the same warnings, and fails with the new option `--strict`. Environment variables are not checked, because Kubernetes sets some that start with `PRISM_`
+
 ## [Released]
 
 ## [Version 0.3.0](https://github.com/prismrpc/prism/releases/tag/v0.3.0)

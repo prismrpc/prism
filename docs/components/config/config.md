@@ -600,7 +600,14 @@ The method uses `Environment::with_prefix("PRISM").separator("__")` which means:
 Returns `ConfigError` if:
 - File parsing fails (invalid TOML syntax)
 - Type conversion fails (e.g., string where number expected)
-- Deserialization fails (unknown fields with strict mode)
+- A required setting is missing, for example the `name` of a provider
+
+**Unknown Settings:**
+Settings in the file that Prism does not know, for example because of a typing error, do not stop it. Their full paths, such as `upstreams.providers[0].wieght`, are in `AppConfig::unknown_settings`, and `validate()` logs a warning for each. This also applies to settings of older versions that were removed. The warning then says what to use instead.
+
+Environment variables are not checked, because names that start with `PRISM_` can come from somewhere else. Kubernetes sets some for a service called `prism`.
+
+`prism-cli config validate` shows the same warnings. With `--strict` it fails if there are unknown settings, for example in a CI job. Settings that Prism knows but does not use, `cache.cache_ttl_seconds` and `metrics.prometheus_port`, only cause a warning.
 
 **TOML File Optional:**
 The configuration file is marked as `required(false)` (line 338), meaning missing files fall back to defaults rather than erroring. This enables pure environment variable or programmatic configuration.

@@ -11,6 +11,10 @@ pub enum ConfigCommands {
         /// Path to config file (defaults to config/config.toml)
         #[arg(short, long, default_value = "config/config.toml")]
         file: String,
+
+        /// Fail if the file has settings that Prism does not know, instead of only warning
+        #[arg(long)]
+        strict: bool,
     },
 
     /// Show current configuration
@@ -49,14 +53,14 @@ pub enum ConfigCommands {
 
 pub async fn handle_config_command(command: ConfigCommands) -> CliResult<()> {
     match command {
-        ConfigCommands::Validate { file } => validate_config(&file),
+        ConfigCommands::Validate { file, strict } => validate_config(&file, strict),
         ConfigCommands::Show { file, show_sensitive } => show_config(&file, show_sensitive),
         ConfigCommands::Generate { output, force } => generate_config(&output, force),
         ConfigCommands::TestUpstreams { file, timeout } => test_upstreams(&file, timeout).await,
     }
 }
 
-fn validate_config(file: &str) -> CliResult<()> {
+fn validate_config(file: &str, strict: bool) -> CliResult<()> {
     if !Path::new(file).exists() {
         print_error(&format!("Configuration file not found: {file}"));
         return Err(super::utils::CliError::Config(format!("File not found: {file}")));
@@ -77,6 +81,12 @@ fn validate_config(file: &str) -> CliResult<()> {
         .finish();
     let _ = tracing_subscriber::util::SubscriberInitExt::try_init(subscriber);
     config.validate().map_err(super::utils::CliError::Config)?;
+    if strict && !config.unknown_settings.is_empty() {
+        return Err(super::utils::CliError::Config(format!(
+            "{file} has settings without effect: {}",
+            config.unknown_settings.join(", ")
+        )));
+    }
 
     print_success("Configuration is valid!");
 
@@ -331,6 +341,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_unknown_settings_are_only_an_error_with_strict() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml").display().to_string();
+        let provider =
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\nhttps_url = \"https://a.io\"\n";
+
+        std::fs::write(&path, provider).unwrap();
+        assert!(validate_config(&path, true).is_ok());
+
+        std::fs::write(&path, format!("{provider}wieght = 2\n[consensu]\nenabled = true")).unwrap();
+        assert!(validate_config(&path, false).is_ok());
+        let error = validate_config(&path, true).unwrap_err().to_string();
+        assert!(error.contains("consensu, upstreams.providers[0].wieght"), "{error}");
+    }
+
+    #[test]
     fn test_show_config_prints_api_keys_only_on_request() {
         let mut config = AppConfig::default();
         config.upstreams.providers[0].https_url = "https://a.io/v3/provider-key-123456789".into();
@@ -493,9 +519,12 @@ format = "pretty"
     #[test]
     fn test_config_commands_enum_variants() {
         // Test that we can construct all config command variants
-        let validate = ConfigCommands::Validate { file: "config.toml".to_string() };
+        let validate = ConfigCommands::Validate { file: "config.toml".to_string(), strict: false };
         match validate {
-            ConfigCommands::Validate { file } => assert_eq!(file, "config.toml"),
+            ConfigCommands::Validate { file, strict } => {
+                assert_eq!(file, "config.toml");
+                assert!(!strict);
+            }
             _ => panic!("Wrong variant"),
         }
 

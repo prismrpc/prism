@@ -136,7 +136,7 @@ The header `X-Cache-Status` tells where an answer came from:
 `prism-cli` checks the configuration and manages API keys. In a clone of the repository, use `cargo run --bin cli --` instead of `prism-cli`.
 
 ```bash
-prism-cli config validate         # Check the configuration
+prism-cli config validate         # Check the configuration. --strict makes unknown settings an error
 prism-cli config show             # Print it, with API keys in URLs hidden
 prism-cli config test-upstreams   # Try to connect to all providers
 ```

@@ -274,6 +274,8 @@ docker run --rm --entrypoint prism-cli \
   config validate
 ```
 
+It warns about settings that Prism does not know, for example because of a typing error. Add `--strict` to fail in this case, for example in a CI job.
+
 ---
 
 ## Monitoring
