@@ -452,7 +452,7 @@ The configuration is validated at startup. The server will fail to start if vali
 
 ## Related Documentation
 
-- [Admin API in README](../../README.md#admin-api) - Overview and quick start guide
+- [Admin API in README](../../README.md#admin-ui-and-api) - Overview and quick start guide
 - [Swagger UI](http://localhost:3031/admin/swagger-ui) - Interactive API documentation (when server is running)
 
 ## Troubleshooting
