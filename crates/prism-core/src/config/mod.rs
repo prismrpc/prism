@@ -52,6 +52,7 @@ use crate::{
         http_client::DEFAULT_MAX_RESPONSE_SIZE_MB, ConsensusConfig, HedgeConfig, ScoringConfig,
     },
     utils::MASKED,
+    verification::VerificationConfig,
 };
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
@@ -423,6 +424,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub consensus: ConsensusConfig,
 
+    /// Whether answers are checked against their hashes.
+    #[serde(default)]
+    pub verification: VerificationConfig,
+
     /// Paths of the settings in the file that Prism does not know, for example
     /// `upstreams.providers[0].wieght`. [`Self::validate`] logs a warning for each.
     #[serde(skip)]
@@ -547,6 +552,7 @@ impl Default for AppConfig {
             hedging: HedgeConfig::default(),
             scoring: ScoringConfig::default(),
             consensus: ConsensusConfig::default(),
+            verification: VerificationConfig::default(),
             unknown_settings: Vec::new(),
         }
     }
@@ -1198,6 +1204,22 @@ cache_ttl_seconds = 600
         let limit = "[upstreams]\nmax_response_size_mb = 2\n";
         assert_eq!(size(&format!("{limit}{provider}")), 2 * 1024 * 1024);
         assert_eq!(size(&format!("{provider}{limit}")), 2 * 1024 * 1024);
+    }
+
+    #[test]
+    fn test_answers_are_checked_unless_this_is_turned_off() {
+        for (toml, enabled, strict) in [
+            ("", true, false),
+            ("[verification]", true, false),
+            ("[verification]\nenabled = false", false, false),
+            ("[verification]\nstrict = true", true, true),
+        ] {
+            let config = load_toml(toml);
+            assert_eq!(config.verification, VerificationConfig { enabled, strict }, "{toml}");
+            assert_eq!(config.unknown_settings, Vec::<String>::new());
+        }
+        let config = load_toml("[verification]\nenable = false");
+        assert_eq!(config.unknown_settings, ["verification.enable"]);
     }
 
     #[test]

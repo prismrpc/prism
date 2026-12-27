@@ -11,6 +11,7 @@ const FEATURES: [id: string, name: string][] = [
   ["scoring", "Provider choice by score"],
   ["hedging", "Second provider for slow requests"],
   ["consensus", "Comparing the answers of several providers"],
+  ["verification", "Checking answers against the block hash"],
 ]
 
 const known = (value: string) => (value === "unknown" ? "Not recorded in this build" : value)

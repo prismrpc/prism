@@ -1,3 +1,4 @@
+use super::answers::SetAside;
 use thiserror::Error;
 
 /// Classification of JSON-RPC errors for intelligent handling.
@@ -327,6 +328,11 @@ pub enum UpstreamError {
     /// Consensus failure - upstreams could not agree on a response.
     #[error("Consensus failure: {0}")]
     ConsensusFailure(String),
+
+    /// The content of a block, transaction or receipt does not match its hash, and there is no
+    /// answer that does.
+    #[error("Answer does not match its hash: {0}")]
+    HashMismatch(Box<SetAside>),
 }
 
 impl UpstreamError {
@@ -424,7 +430,7 @@ impl UpstreamError {
         self.should_penalize_upstream() ||
             self.is_rate_limit() ||
             self.is_request_error() ||
-            matches!(self, Self::CircuitBreakerOpen) ||
+            matches!(self, Self::CircuitBreakerOpen | Self::HashMismatch(_)) ||
             (matches!(self, Self::ResponseTooLarge) && has_small_result(method))
     }
 
@@ -491,6 +497,8 @@ impl UpstreamError {
     /// - RPC provider errors and parse errors (upstream issues)
     ///
     /// Errors that should NOT penalize:
+    /// - Answers that do not match their hash, because the chain can have other rules. See
+    ///   [`crate::verification`]
     /// - Client errors (bad request from client, also HTTP 400, 413 and 422)
     /// - Execution errors (transaction issues from client)
     /// - Request errors (block, state or range that the upstream cannot serve)

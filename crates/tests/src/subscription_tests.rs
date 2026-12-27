@@ -11,6 +11,7 @@ use prism_core::{
     runtime::{PrismRuntime, PrismRuntimeBuilder},
     types::{CacheStatus, JsonRpcRequest},
     upstream::{manager::CreateUpstreamRequest, ConsensusConfig},
+    verification::VerificationConfig,
 };
 use serde_json::{json, Value};
 use std::{
@@ -144,6 +145,8 @@ fn start(
             },
             cache: CacheConfig { enabled: cache_enabled, ..Default::default() },
             consensus,
+            // The hashes of these blocks are made up
+            verification: VerificationConfig { enabled: false, ..Default::default() },
             ..Default::default()
         })
         .enable_websocket_subscriptions()

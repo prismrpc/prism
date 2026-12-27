@@ -70,16 +70,19 @@ AppConfig (Root)
 │       ├── throttle_rate
 │       ├── block_head_lag
 │       └── total_requests
-└── consensus: ConsensusConfig
+├── consensus: ConsensusConfig
+│   ├── enabled
+│   ├── max_count
+│   ├── min_count
+│   ├── dispute_behavior
+│   ├── failure_behavior
+│   ├── low_participants_behavior
+│   ├── methods: Vec<String>
+│   ├── disagreement_penalty
+│   └── timeout_seconds
+└── verification: VerificationConfig
     ├── enabled
-    ├── max_count
-    ├── min_count
-    ├── dispute_behavior
-    ├── failure_behavior
-    ├── low_participants_behavior
-    ├── methods: Vec<String>
-    ├── disagreement_penalty
-    └── timeout_seconds
+    └── strict
 ```
 
 ## Configuration Structs
@@ -102,6 +105,7 @@ The root configuration container that holds all application settings.
 - `hedging: HedgeConfig` - Request hedging configuration for tail latency improvement
 - `scoring: ScoringConfig` - Multi-factor scoring configuration for upstream selection
 - `consensus: ConsensusConfig` - Consensus and data validation configuration
+- `verification: VerificationConfig` - Check of answers against the block hash
 
 **Default Implementation (Lines 299-312 in `crates/prism-core/src/config/mod.rs`):**
 Creates a fully functional default configuration suitable for development environments with two example upstream providers (Infura and Alchemy).
@@ -582,6 +586,22 @@ PRISM__CONSENSUS__TIMEOUT_SECONDS=10
 - [Consensus Engine](../consensus/architecture.md) - Detailed consensus implementation
 - [Consensus Configuration Guide](../consensus/configuration.md) - Comprehensive configuration reference with presets
 - [Upstream Router](../upstream/upstream_router.md) - Router integration with consensus
+
+### VerificationConfig
+
+(`crates/prism-core/src/verification/mod.rs`)
+
+**Fields:**
+- `enabled: bool` - Check blocks, transactions and the receipts of a block against the block hash (default: true)
+- `strict: bool` - Return an error if no provider has an answer that matches. Only for chains that calculate their hashes like Ethereum (default: false)
+
+If an answer does not match, up to two other providers are asked. If none of them has one that matches, the client gets one that does not, which is not cached. The exception is content that is certainly wrong, because another provider had content that matches the same hash: this is an error. With `strict`, the client gets an error instead of any answer that does not match, also if there is only one provider. Answers that Prism cannot check are still used. See [Verification](../verification/README.md) for what is covered and what is not.
+
+```toml
+[verification]
+enabled = true
+strict = false
+```
 
 ## Loading Configuration
 

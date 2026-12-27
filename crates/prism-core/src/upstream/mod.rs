@@ -51,6 +51,7 @@
 //!
 //! See [`SmartRouter`] implementation for details.
 
+pub mod answers;
 pub mod builder;
 pub mod calls;
 pub mod circuit_breaker;
@@ -70,6 +71,7 @@ pub mod scoring;
 pub mod subscriptions;
 pub mod websocket;
 
+pub use answers::{AnswerChecks, SetAside};
 pub use builder::{BuilderError, UpstreamManagerBuilder};
 pub use calls::{Call, CallCounter, CallReason, CallTotals};
 pub use circuit_breaker::{CircuitBreaker, CircuitBreakerState};

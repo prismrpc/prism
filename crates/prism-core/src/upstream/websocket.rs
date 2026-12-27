@@ -23,11 +23,13 @@ use crate::{
     },
     types::UpstreamConfig,
     upstream::{
+        answers::AnswerCheck,
         calls::Call,
         consensus::{CachedData, ConsensusEngine},
         http_client::HttpClient,
     },
     utils::hex_buffer::with_hex_u64,
+    verification::{Requested, RequestedBlock},
 };
 
 use super::errors::UpstreamError;
@@ -201,6 +203,8 @@ pub struct WebSocketHandler {
     subscribed: AtomicBool,
     /// Highest block that the upstream has announced, shared with its endpoint
     height: Arc<AtomicU64>,
+    /// Checks new blocks before they are cached, if this belongs to an endpoint
+    answer_check: Option<AnswerCheck>,
 }
 
 impl WebSocketHandler {
@@ -214,7 +218,14 @@ impl WebSocketHandler {
             timeouts: Timeouts::default(),
             subscribed: AtomicBool::new(false),
             height: Arc::default(),
+            answer_check: None,
         }
+    }
+
+    /// Checks new blocks against their hash.
+    pub(super) fn with_answer_check(mut self, check: AnswerCheck) -> Self {
+        self.answer_check = Some(check);
+        self
     }
 
     /// Raises this height when the upstream announces a new head.
@@ -616,6 +627,7 @@ impl WebSocketHandler {
         let upstream_name = Arc::clone(&self.config.name);
         let url = self.config.url.clone();
         let http_client = Arc::clone(&self.http_client);
+        let answer_check = self.answer_check.clone();
         tokio::spawn(async move {
             let Some(_guard) = cache_manager
                 .begin_fetch_with_timeout(head.number, Duration::from_secs(30))
@@ -632,6 +644,7 @@ impl WebSocketHandler {
                 &upstream_name,
                 &url,
                 &http_client,
+                answer_check.as_ref(),
                 head,
                 &cache_manager,
                 &reorg_manager,
@@ -679,10 +692,14 @@ impl WebSocketHandler {
     /// only cached if they belong to the announced block, and if it was not replaced meanwhile.
     ///
     /// They come from one provider, so nothing is stored that is used for a method with consensus.
+    /// If the block or its receipts do not match the announced hash, they are not stored. The first
+    /// request for them asks the providers again.
+    #[allow(clippy::too_many_arguments)]
     async fn do_fetch_and_cache_block(
         upstream_name: &str,
         url: &str,
         http_client: &Arc<HttpClient>,
+        answer_check: Option<&AnswerCheck>,
         head: Head,
         cache_manager: &Arc<CacheManager>,
         reorg_manager: &Arc<ReorgManager>,
@@ -692,7 +709,7 @@ impl WebSocketHandler {
         let may_cache = |data: CachedData| consensus_engine.may_cache(None, data);
         let block_params =
             serde_json::json!([with_hex_u64(head.number, std::string::ToString::to_string), true]);
-        let block_response = Self::send_json_request(
+        let mut block_response = Self::send_json_request(
             http_client,
             url,
             "eth_getBlockByNumber",
@@ -704,12 +721,14 @@ impl WebSocketHandler {
         .await
         .ok_or_else(|| "no block response".to_string())?;
 
-        let Some(block_data) = block_response.get("result") else {
+        let Some(block_data) = block_response.get_mut("result").map(serde_json::Value::take) else {
             return Err("no result in block response".to_string());
         };
-        if Head::from_json(block_data).map(|block| block.hash) != Some(head.hash) {
+        if Head::from_json(&block_data).map(|block| block.hash) != Some(head.hash) {
             return Err("the provider returned another block than it announced".to_string());
         }
+        let requested = Requested::Block(RequestedBlock::Hash(head.hash.into()));
+        let block_data = Self::check_answer(answer_check, requested, block_data).await?;
         if !is_current() {
             return Err("the block was replaced".to_string());
         }
@@ -721,7 +740,7 @@ impl WebSocketHandler {
             head.number,
             upstream_name,
             cache_manager,
-            block_data,
+            &block_data,
             with_transactions,
         )
         .await;
@@ -732,13 +751,23 @@ impl WebSocketHandler {
         } else {
             None
         };
-        if let Some((receipts, snapshot)) = receipts.filter(|_| is_current()) {
-            let with_logs = may_cache(CachedData::Logs).await;
-            if may_cache(CachedData::Receipts).await {
-                cache_manager
-                    .insert_block_receipts(head.number, &head.hash, &receipts, snapshot, with_logs)
-                    .await;
+        let mut wrong_receipts = None;
+        if let Some((receipts, snapshot)) = receipts {
+            let requested = Requested::Receipts(RequestedBlock::Hash(head.hash.into()));
+            let receipts = serde_json::Value::Array(receipts);
+            let checked = Self::check_answer(answer_check, requested, receipts);
+            let checked = checked.await;
+            let receipts = checked.as_ref().ok().and_then(serde_json::Value::as_array);
+            if let Some(receipts) = receipts.filter(|_| is_current()) {
+                let with_logs = may_cache(CachedData::Logs).await;
+                if may_cache(CachedData::Receipts).await {
+                    let (number, hash) = (head.number, &head.hash);
+                    cache_manager
+                        .insert_block_receipts(number, hash, receipts, snapshot, with_logs)
+                        .await;
+                }
             }
+            wrong_receipts = checked.err();
         }
 
         // The block can also be replaced while it is stored
@@ -746,12 +775,30 @@ impl WebSocketHandler {
             cache_manager.invalidate_block(head.number).await;
             return Err("the block was replaced".to_string());
         }
+        if let Some(error) = wrong_receipts {
+            return Err(error);
+        }
         tracing::debug!(
             block_number = head.number,
             upstream = upstream_name,
             "fully cached block via websocket"
         );
         Ok(())
+    }
+
+    /// Returns the answer again, or an error if it does not match its hash.
+    async fn check_answer(
+        check: Option<&AnswerCheck>,
+        requested: Requested,
+        answer: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let Some(check) = check else {
+            return Ok(answer);
+        };
+        match check.examine(requested, answer).await {
+            (answer, Ok(_)) => Ok(answer),
+            (_, Err(mismatch)) => Err(format!("the {} does not match", mismatch.what)),
+        }
     }
 
     /// Sends a JSON-RPC request and returns the parsed response.

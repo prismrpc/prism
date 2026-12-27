@@ -15,6 +15,7 @@ use crate::{
     metrics::record_consensus_query,
     types::{Agreement, JsonRpcRequest, JsonRpcResponse},
     upstream::{
+        answers::{is_unmatched, AnswerChecks, CheckedResponse, Relation, SetAside},
         endpoint::UpstreamEndpoint,
         errors::UpstreamError,
         router::{asks_for_head, extract_block_number, extract_requested_block},
@@ -47,6 +48,67 @@ const PARTS_OF_TIMEOUT: u32 = 4;
 /// How many times `max_count` upstreams are asked for one request, including the reserves. Clients
 /// can cause requests that every upstream refuses.
 const MAX_ROUNDS: usize = 2;
+
+/// Returns `true` if the upstream has what was requested.
+fn has_data(result: &Result<JsonRpcResponse, UpstreamError>) -> bool {
+    let result = result.as_ref().ok().and_then(|response| response.result.as_ref());
+    result.is_some_and(|result| !result.is_null())
+}
+
+/// What each upstream that was asked returned, or `None` if it did not answer in time.
+type QueryResults<T = JsonRpcResponse> = Vec<Option<(Arc<str>, Result<T, UpstreamError>)>>;
+
+/// The votes while upstreams still answer.
+struct Tally<'a> {
+    votes: quorum::Votes<'a>,
+    /// With answers that do not match their hash. They only count here if there are no others
+    all_votes: quorum::Votes<'a>,
+    has_match: bool,
+}
+
+impl<'a> Tally<'a> {
+    fn new(config: &'a ConsensusConfig, method: &str) -> Self {
+        let votes = || quorum::Votes::new(config, method);
+        Self { votes: votes(), all_votes: votes(), has_match: false }
+    }
+
+    fn votes(&self) -> &quorum::Votes<'a> {
+        if self.has_match {
+            &self.votes
+        } else {
+            &self.all_votes
+        }
+    }
+
+    /// Returns `true` if another upstream should be asked in place of this one.
+    fn add(
+        &mut self,
+        result: &Result<CheckedResponse, UpstreamError>,
+        request: &JsonRpcRequest,
+        checks: &AnswerChecks,
+    ) -> bool {
+        match result {
+            Ok(answer) => {
+                self.votes.add(&answer.response);
+                self.all_votes.add(&answer.response);
+                let data = answer.response.result.as_ref();
+                self.has_match |= data.is_some_and(|data| !data.is_null());
+                false
+            }
+            Err(UpstreamError::HashMismatch(answer)) if checks.may_be_used(answer) => {
+                self.all_votes.add(answer.response());
+                false
+            }
+            Err(e) => {
+                if let Some(answer) = quorum::answer_of_error(e, &request.id) {
+                    self.votes.add(&answer);
+                    self.all_votes.add(&answer);
+                }
+                e.should_try_next_upstream(&request.method)
+            }
+        }
+    }
+}
 
 pub struct ConsensusEngine {
     config: Arc<RwLock<ConsensusConfig>>,
@@ -476,11 +538,20 @@ impl ConsensusEngine {
         &self,
         request: &JsonRpcRequest,
         upstreams: &[Arc<UpstreamEndpoint>],
-        results: Vec<Option<(Arc<str>, Result<JsonRpcResponse, UpstreamError>)>>,
+        results: QueryResults<CheckedResponse>,
         mut config: ConsensusConfig,
         only_leader: bool,
         scoring_engine: &ScoringEngine,
     ) -> Result<ConsensusResult, UpstreamError> {
+        let (results, wrong) = Self::use_unmatched(request, results, upstreams, &config);
+        if let Some(wrong) = wrong {
+            let answers = results.iter().flatten().filter(|(_, result)| has_data(result)).count();
+            let is_strict = matches!(config.failure_behavior, FailureBehavior::ReturnError);
+            if answers == 0 || (is_strict && answers < config.min_count) {
+                Self::record_outcome(request, &[], false, scoring_engine);
+                return Err(UpstreamError::HashMismatch(wrong));
+            }
+        }
         let any_failed = results.iter().any(|result| !matches!(result, Some((_, Ok(_)))));
         let errors: Vec<_> = results
             .iter()
@@ -554,13 +625,76 @@ impl ConsensusEngine {
             if !is_accepted {
                 return Err(quorum::no_agreement(groups, &config));
             }
-            self.penalize(&result, request, scoring_engine, &config).await;
+            // If the content does not match its hash, a majority does not show who is right
+            if !is_unmatched(&result.response) {
+                self.penalize(&result, request, scoring_engine, &config).await;
+            }
             result
         };
         if let Some(error) = result.response.error {
             return Err(UpstreamError::RpcError(error.code, error.message, error.data));
         }
         Ok(result)
+    }
+
+    /// Turns answers that do not match their hash into normal ones, which are not cached. So one
+    /// answer that matches, but is about another block, does not win against a majority.
+    ///
+    /// Answers that are certainly wrong, or may not be used because of the configuration, are left
+    /// out. The second value is the first of them.
+    ///
+    /// If an answer only has another form than one in `results` that matches the same hash, the one
+    /// that matches is preferred. But if every failure or disagreement is an error, and the others
+    /// are not enough, it is still a vote.
+    fn use_unmatched(
+        request: &JsonRpcRequest,
+        results: QueryResults<CheckedResponse>,
+        upstreams: &[Arc<UpstreamEndpoint>],
+        config: &ConsensusConfig,
+    ) -> (QueryResults, Option<Box<SetAside>>) {
+        let Some(checks) = upstreams.first().map(|upstream| upstream.answer_checks()) else {
+            return (Vec::new(), None);
+        };
+        let answers: Vec<_> = results
+            .iter()
+            .flatten()
+            .filter_map(|(_, result)| result.as_ref().ok())
+            .collect();
+        let needs_all = matches!(config.failure_behavior, FailureBehavior::ReturnError) ||
+            matches!(config.dispute_behavior, DisputeBehavior::ReturnError);
+        let is_replaced = |answer: &SetAside| {
+            let is_better = |other: &&CheckedResponse| {
+                checks.compare(answer, request, other) == Relation::Replacement
+            };
+            let count = answers.iter().copied().filter(|other| is_better(other)).count();
+            count >= if needs_all { config.min_count } else { 1 }
+        };
+        let is_left_out: Vec<bool> = results
+            .iter()
+            .map(|result| match result {
+                Some((_, Err(UpstreamError::HashMismatch(answer)))) => {
+                    !checks.may_be_used(answer) || is_replaced(answer)
+                }
+                _ => false,
+            })
+            .collect();
+
+        let mut wrong = None;
+        let results = results.into_iter().zip(is_left_out).filter_map(|(result, is_left_out)| {
+            let Some((name, result)) = result else {
+                return Some(None);
+            };
+            let result = match result {
+                Err(UpstreamError::HashMismatch(answer)) if is_left_out => {
+                    wrong.get_or_insert(answer);
+                    return None;
+                }
+                Err(UpstreamError::HashMismatch(answer)) => answer.into_answer(),
+                result => result.map(|answer| answer.response),
+            };
+            Some(Some((name, result)))
+        });
+        (results.collect(), wrong)
     }
 
     /// Records the outcome of a query without a result, or with a failure that is an error.
@@ -626,7 +760,7 @@ impl ConsensusEngine {
         checked: usize,
         scoring_engine: &Arc<ScoringEngine>,
         config: &ConsensusConfig,
-    ) -> Vec<Option<(Arc<str>, Result<JsonRpcResponse, UpstreamError>)>> {
+    ) -> QueryResults<CheckedResponse> {
         let timeout = Duration::from_secs(config.timeout_seconds);
         let mut deadline = tokio::time::Instant::now() + timeout;
         // An interval of zero is not allowed
@@ -663,7 +797,7 @@ impl ConsensusEngine {
         };
         ask(config.max_count.min(checked), &without_block, &mut queries, &mut results);
 
-        let mut votes = quorum::Votes::new(config, &request.method);
+        let mut tally = Tally::new(config, &request.method);
         // With `ReturnError`, every missing answer can still turn the result into an error
         let accepts_failures = !matches!(config.failure_behavior, FailureBehavior::ReturnError);
 
@@ -676,7 +810,7 @@ impl ConsensusEngine {
                 },
                 () = tokio::time::sleep_until(deadline) => break,
                 _ = replace_silent.tick() => {
-                    if accepts_failures && !votes.is_decided(queries.len()) {
+                    if accepts_failures && !tally.votes().is_decided(queries.len()) {
                         ask(queries.len(), &without_block, &mut queries, &mut results);
                     }
                     continue;
@@ -688,21 +822,14 @@ impl ConsensusEngine {
                 without_block.push(index);
                 has_failed = true;
             } else if let Ok((index, Some(result))) = finished {
-                match &result {
-                    Ok(response) => votes.add(response),
-                    Err(e) => {
-                        if let Some(answer) = quorum::answer_of_error(e, &request.id) {
-                            votes.add(&answer);
-                        }
-                        has_failed = e.should_try_next_upstream(&request.method);
-                    }
-                }
+                has_failed = tally.add(&result, request, upstreams[index].answer_checks());
                 results[index] = Some((Arc::clone(&upstreams[index].config().name), result));
             }
 
             if !accepts_failures {
                 continue;
             }
+            let votes = tally.votes();
             if votes.is_decided(queries.len()) {
                 deadline = deadline.min(tokio::time::Instant::now() + STRAGGLER_WAIT);
                 continue;
@@ -735,15 +862,15 @@ impl ConsensusEngine {
         upstream: &Arc<UpstreamEndpoint>,
         request: &JsonRpcRequest,
         scoring_engine: &ScoringEngine,
-    ) -> Result<JsonRpcResponse, UpstreamError> {
+    ) -> Result<CheckedResponse, UpstreamError> {
         let name = &upstream.config().name;
         let start = Instant::now();
-        let result = upstream.send_request(request).await;
-        scoring_engine.record_result(name, start.elapsed(), &result);
+        let result = upstream.send_checked(request).await;
+        scoring_engine.record_outcome(name, start.elapsed(), result.as_ref().err());
 
         match &result {
             // The chain tip is only updated for the selected answer
-            Ok(response) => {
+            Ok(CheckedResponse { response, .. }) => {
                 if let Some(block) = extract_block_number(request, response) {
                     scoring_engine.observe_block(name, block, asks_for_head(request));
                 }

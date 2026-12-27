@@ -20,6 +20,7 @@ use prism_core::{
     },
     upstream::{ConsensusConfig, DynamicUpstreamConfig, HedgeConfig, ScoringConfig},
     utils::{mask_url, mask_variables, MASKED},
+    verification::VerificationConfig,
 };
 
 /// Query parameters for config export.
@@ -84,6 +85,9 @@ pub struct ConfigExport {
 
     /// Consensus and data validation configuration.
     pub consensus: ConsensusConfig,
+
+    /// Whether answers are checked against their hashes.
+    pub verification: VerificationConfig,
 }
 
 impl ConfigExport {
@@ -156,6 +160,7 @@ impl ConfigExport {
             hedging: app_config.hedging.clone(),
             scoring: app_config.scoring.clone(),
             consensus: app_config.consensus.clone(),
+            verification: app_config.verification.clone(),
         }
     }
 
@@ -384,6 +389,15 @@ mod tests {
         for body in [r#"{"path": "config.toml"}"#, "no JSON"] {
             assert!(check(Some("application/json"), body).await.is_err(), "{body}");
         }
+    }
+
+    #[test]
+    fn test_export_contains_the_check_of_answers() {
+        let mut config = AppConfig::default();
+        config.verification.strict = true;
+        let export = ConfigExport::from_app_config(&config, Vec::new(), false, false);
+        let export = toml::to_string_pretty(&export).expect("TOML");
+        assert!(export.contains("[verification]\nenabled = true\nstrict = true\n"), "{export}");
     }
 
     #[test]

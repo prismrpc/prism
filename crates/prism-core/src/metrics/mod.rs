@@ -123,6 +123,7 @@ impl MetricsState for UpstreamError {
             Self::InvalidRequest(_) => "invalid_request",
             Self::ConcurrencyLimit(_) => "concurrency_limit",
             Self::ConsensusFailure(_) => "consensus_failure",
+            Self::HashMismatch(_) => "hash_mismatch",
         }
     }
 
@@ -149,7 +150,8 @@ impl MetricsState for UpstreamError {
             Self::NoHealthyUpstreams |
             Self::CircuitBreakerOpen |
             Self::InvalidRequest(_) |
-            Self::ConsensusFailure(_) => 1.0,
+            Self::ConsensusFailure(_) |
+            Self::HashMismatch(_) => 1.0,
         }
     }
 }
@@ -309,6 +311,17 @@ pub(crate) fn record_consensus_query(method: &str, outcome: &'static str) {
     counter!(
         "rpc_consensus_queries_total",
         "method" => counted_method(method),
+        "outcome" => outcome
+    )
+    .increment(1);
+}
+
+/// Counts an answer that was checked against its hash, and the result.
+pub(crate) fn record_answer_check(upstream: &str, check: &'static str, outcome: &'static str) {
+    counter!(
+        "rpc_answer_checks_total",
+        "upstream" => upstream_to_static(upstream),
+        "check" => check,
         "outcome" => outcome
     )
     .increment(1);

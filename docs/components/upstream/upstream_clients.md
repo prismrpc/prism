@@ -293,7 +293,7 @@ If a non-success answer contains a JSON-RPC error that the request caused, such 
 The `WebSocketHandler` manages persistent WebSocket connections to upstream RPC providers for real-time `eth_subscribe` notifications. Key features:
 
 - **Real-time Block Subscriptions**: Subscribes to `newHeads` events for immediate cache updates
-- **Automatic Block Caching**: Fetches full block data (header, body, transactions, receipts, logs) on new blocks, as far as [consensus](../consensus/configuration.md#consensus-and-the-cache) allows it. If blocks need consensus, nothing is fetched
+- **Automatic Block Caching**: Fetches full block data (header, body, transactions, receipts, logs) on new blocks, as far as [consensus](../consensus/configuration.md#consensus-and-the-cache) allows it. If blocks need consensus, nothing is fetched. A block or receipts that do not match the announced hash are not stored, see [verification](../verification/README.md)
 - **Broken Connections**: Notices connections that are open but no longer deliver blocks
 - **Failure Tracking**: Smart retry logic prevents endless reconnection attempts to broken upstreams
 - **Chain Tip Updates**: Updates cache manager and reorg manager with latest block information

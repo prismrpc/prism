@@ -109,6 +109,15 @@ methods = [
 # other methods use the same data
 # ignore_fields = { eth_getTransactionReceipt = ["l1Fee"] }
 
+# Checks blocks, transactions and the receipts of a block against the block hash. If an answer does
+# not match, up to two other providers are asked. This does not show that the block is part of the
+# chain, and it does not cover eth_getLogs, eth_call, balances or single receipts.
+[verification]
+enabled = true
+# With true, clients get an error if no answer matches. Otherwise they get one that does not, unless
+# it is certainly wrong, and it is not cached. Only for chains that calculate hashes like Ethereum
+strict = false
+
 # Selects providers by latency, errors, rate limits and how far they are behind the chain tip,
 # instead of only by response time. `weight` of a provider applies in both cases.
 [scoring]
