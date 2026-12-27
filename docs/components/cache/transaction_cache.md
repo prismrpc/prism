@@ -7,6 +7,7 @@ The `TransactionCache` provides high-performance caching for Ethereum transactio
 The cache enables fast responses to RPC methods like:
 - `eth_getTransactionByHash`
 - `eth_getTransactionReceipt`
+- `eth_getBlockReceipts`
 - `eth_getBlockByNumber` (transaction data)
 
 **Location**: `crates/prism-core/src/cache/transaction_cache.rs`
@@ -321,23 +322,13 @@ println!("Block 12345 has {} cached transactions", block_txs.len());
 
 **Lines**: 207-223 in `crates/prism-core/src/cache/transaction_cache.rs`
 
-#### Get Block Receipts
+#### Get the Receipts of a Block Body
 
 ```rust
-pub fn get_block_receipts(&self, block_number: u64) -> Vec<ReceiptRecord>
+pub fn get_receipts_of(&self, body: &BlockBody) -> Option<Vec<Arc<ReceiptRecord>>>
 ```
 
-Retrieves all cached receipts for a specific block. Returns empty vector if no receipts are cached for the block.
-
-**Performance**: O(N) where N is the number of transactions in the block.
-
-**Usage Example**:
-```rust
-let block_receipts = cache.get_block_receipts(12345);
-println!("Block 12345 has {} cached receipts", block_receipts.len());
-```
-
-**Lines**: 225-241 in `crates/prism-core/src/cache/transaction_cache.rs`
+Returns the receipts of a block in the order of its transactions. Returns `None` unless every one of them is cached with the hash of this block and the right position. Used for `eth_getBlockReceipts`.
 
 ### Invalidation Methods
 
@@ -734,11 +725,11 @@ for (i, tx) in transactions.iter().enumerate() {
         i, tx.from, tx.to, tx.value);
 }
 
-// Get all receipts in a block
-let receipts = cache.get_block_receipts(block_number);
-
-let total_gas_used: u64 = receipts.iter().map(|r| r.gas_used).sum();
-println!("Block {} total gas used: {}", block_number, total_gas_used);
+// Get all receipts of a block, if none of them is missing
+if let Some(receipts) = cache.get_receipts_of(&block_body) {
+    let total_gas_used: u64 = receipts.iter().map(|r| r.gas_used).sum();
+    println!("Block {} total gas used: {}", block_number, total_gas_used);
+}
 ```
 
 **Reference**: Lines 207-241 in `crates/prism-core/src/cache/transaction_cache.rs`
@@ -889,8 +880,7 @@ async fn handle_get_transaction_by_hash(&self, params: Params) -> Result<Value> 
 - `eth_getTransactionReceipt`
 - `eth_getBlockByNumber` (uses transaction data)
 - `eth_getBlockByHash` (uses transaction data)
-
-`eth_getBlockReceipts` is not answered from the cache.
+- `eth_getBlockReceipts` (all receipts of a block, or none)
 
 ## Testing
 
@@ -919,7 +909,8 @@ async fn test_transaction_cache_basic_operations() {
     let block_txs = cache.get_block_transactions(1000);
     assert_eq!(block_txs.len(), 1);
 
-    let block_receipts = cache.get_block_receipts(1000);
+    let body = BlockBody { hash: [2u8; 32], transactions: vec![[1u8; 32]] };
+    let block_receipts = cache.get_receipts_of(&body).expect("receipts of the block");
     assert_eq!(block_receipts.len(), 1);
 }
 ```

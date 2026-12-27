@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 * `eth_getBlockReceipts`, which returns all receipts of a block with one request. The block can be a number, a tag or a hash. If a provider answers `null`, another one is asked, as for single receipts
+* `eth_getBlockReceipts` is answered from the cache if Prism has the block and the receipts of all its transactions. With a WebSocket connection to a provider, this is the case for new blocks. Otherwise the receipts are cached when a client requests them, provided that the block itself is in the cache. They then also serve `eth_getTransactionReceipt` and `eth_getLogs`. For `latest`, the receipts are those of the newest block that a healthy provider has, as for `eth_getBlockByNumber`
 * `eth_getProof`, `eth_createAccessList`, `eth_simulateV1` and `eth_blobBaseFee`. Except for `eth_blobBaseFee`, they are sent to a provider that has the requested block. Failed calls in a simulation reach the client as the provider reports them
 * API keys without a list of allowed methods can use the new methods as well. Each request counts as one, although `eth_simulateV1`, `eth_getProof` and `eth_getBlockReceipts` can be expensive for a provider. Keys with a list do not get the new methods by themselves
 

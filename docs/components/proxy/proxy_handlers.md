@@ -123,6 +123,24 @@ Handles `eth_getBlockByHash` JSON-RPC requests with caching based on block hash.
 
 ---
 
+### BlocksHandler::handle_block_receipts_request
+**Location**: `blocks.rs` (`handle_block_receipts_request`)
+
+Handles `eth_getBlockReceipts` requests with cache lookup.
+
+**Parameter**: a number, a hash, or an object with `blockNumber` or `blockHash`. Tags such as `latest` and everything else are sent to a provider, and the answer is not cached.
+
+**Cache hit**: The transactions in the cached block tell which receipts are needed, and in which order. Each of them has to be cached with the hash of this block. If one is missing, a provider is asked for the whole list. An empty block has an empty list.
+
+**Cache miss**: The answer of the provider is cached under these conditions:
+- The block is in the cache as part of the chain. Without it, Prism cannot tell if the list is complete. A block that was only requested by its hash can be an abandoned one
+- There is one receipt for each transaction, in the same order, with the right hashes, block number and position. The same applies to the logs
+- The block was not replaced in the meantime (`CacheManager::store_if_current()`)
+
+The client gets the answer of the provider in any case. Receipts without `status`, from before the Byzantium fork, cannot be cached, so their blocks always come from a provider.
+
+---
+
 ### BlocksHandler::cache_block_from_response (private)
 **Location**: `blocks.rs:157-168` (`cache_block_from_response`)
 
@@ -558,6 +576,7 @@ Standard upstream forwarding with cache status.
 - `cache_manager.get_transaction(&[u8; 32])` → `Option<TransactionRecord>`
 - `cache_manager.get_receipt(&[u8; 32])` → `Option<Arc<ReceiptRecord>>`, including its logs
 - `cache_manager.transaction_cache.get_transactions_of(&BlockBody)` → `Option<Vec<Arc<TransactionRecord>>>`, only if all are cached
+- `cache_manager.transaction_cache.get_receipts_of(&BlockBody)` → `Option<Vec<Arc<ReceiptRecord>>>`, only if all are cached
 
 **Range-Based Lookup** (logs only):
 - `cache_manager.get_logs_with_ids(&LogFilter, current_tip)` → `(Vec<(LogId, LogRecord)>, Vec<(u64, u64)>)`
@@ -624,6 +643,7 @@ All handlers use the `?` operator to propagate errors up to the `ProxyEngine`, w
 | `eth_getLogs` | LogsHandler | `handle_advanced_logs_request` | Range-based with partial fulfillment |
 | `eth_getBlockByNumber` | BlocksHandler | `handle_block_by_number_request` | Block number index (except special tags) |
 | `eth_getBlockByHash` | BlocksHandler | `handle_block_by_hash_request` | Block hash index |
+| `eth_getBlockReceipts` | BlocksHandler | `handle_block_receipts_request` | Transactions of the block + receipt hash index (except special tags) |
 | `eth_getTransactionByHash` | TransactionsHandler | `handle_transaction_by_hash_request` | Transaction hash index |
 | `eth_getTransactionReceipt` | TransactionsHandler | `handle_transaction_receipt_request` | Receipt hash index + embedded logs |
 | `eth_blockNumber` | ProxyEngine | `forward_to_upstream` | No caching (always fresh) |
@@ -638,7 +658,6 @@ All handlers use the `?` operator to propagate errors up to the `ProxyEngine`, w
 | `eth_feeHistory` | ProxyEngine | `forward_to_upstream` | No caching (volatile) |
 | `eth_maxPriorityFeePerGas` | ProxyEngine | `forward_to_upstream` | No caching (volatile) |
 | `eth_blobBaseFee` | ProxyEngine | `forward_to_upstream` | No caching (volatile) |
-| `eth_getBlockReceipts` | ProxyEngine | `forward_to_upstream` | No caching yet |
 | `eth_getProof` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
 | `eth_createAccessList` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
 | `eth_simulateV1` | ProxyEngine | `forward_to_upstream` | No caching (state query) |
