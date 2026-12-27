@@ -270,6 +270,29 @@ async fn calls_are_shown_next_to_the_requests() {
 }
 
 #[tokio::test]
+async fn the_total_of_requests_is_complete_under_load() {
+    let servers = start("http://127.0.0.1:1").await;
+    let metrics = servers.engine.get_metrics_collector();
+    metrics.record_request("eth_chainId", "alchemy", true, 5).await;
+    let blocked = metrics.block_summary().await;
+    metrics.record_request("eth_chainId", "alchemy", true, 5).await;
+    drop(blocked);
+    assert_eq!(metrics.get_metrics_summary().await.total_requests, 1);
+
+    let (_, kpis) = servers.admin(Method::GET, "/admin/metrics/kpis", AUTH, None).await;
+    let total = kpis
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|kpi| kpi["id"] == "total-requests");
+    assert_eq!(total.expect("exists")["value"], 2);
+
+    let path = "/admin/metrics/request-volume";
+    let (_, volume) = servers.admin(Method::GET, path, AUTH, None).await;
+    assert_eq!(volume["data"][0]["value"], 2.0);
+}
+
+#[tokio::test]
 async fn added_upstreams_are_restored_after_a_restart() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let file = directory.path().join("dynamic_upstreams.json");

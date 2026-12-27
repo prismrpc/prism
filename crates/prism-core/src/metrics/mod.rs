@@ -1042,6 +1042,16 @@ impl MetricsCollector {
         tracing::info!("Metrics reset");
     }
 
+    /// Keeps new requests out of the summary until the guard is dropped, like other requests do
+    /// under load.
+    ///
+    /// # Note
+    /// This is an internal API used for testing. Not intended for external use.
+    #[doc(hidden)]
+    pub async fn block_summary(&self) -> tokio::sync::RwLockReadGuard<'_, impl Sized> {
+        self.metrics.read().await
+    }
+
     /// Get metrics summary
     #[allow(clippy::cast_precision_loss)]
     pub async fn get_metrics_summary(&self) -> MetricsSummary {
