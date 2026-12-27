@@ -11,6 +11,7 @@ use super::{
     validation,
 };
 use crate::{
+    metrics::record_consensus_query,
     types::{JsonRpcRequest, JsonRpcResponse},
     upstream::{
         endpoint::UpstreamEndpoint,
@@ -94,6 +95,30 @@ fn is_estimate(method: &str) -> bool {
             "eth_createAccessList" |
             "eth_simulateV1"
     )
+}
+
+/// How the answers to a consensus query compare, for the metrics.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// At least `min_count` upstreams have the same answer
+    Agreed,
+    /// The answers contradict each other
+    Conflict,
+    /// There are different answers, but all of them can be from correct upstreams
+    Timing,
+    /// There are not enough answers to compare
+    TooFew,
+}
+
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Agreed => "agreed",
+            Self::Conflict => "conflict",
+            Self::Timing => "timing",
+            Self::TooFew => "too_few",
+        }
+    }
 }
 
 /// Returns the block that the block, transaction or receipts in this answer belong to.
@@ -285,6 +310,7 @@ impl ConsensusEngine {
         if upstreams.len() < config.min_count {
             match config.low_participants_behavior {
                 LowParticipantsBehavior::ReturnError => {
+                    record_consensus_query(&request.method, Outcome::TooFew.as_str());
                     return Err(UpstreamError::ConsensusFailure(format!(
                         "Insufficient upstreams: {} available, {} required",
                         upstreams.len(),
@@ -319,15 +345,30 @@ impl ConsensusEngine {
                 Some((Arc::clone(name), quorum::answer_of_error(error, &request.id)?))
             })
             .collect();
-        let (mut answers, _) = validation::process_query_results(results, &config)?;
+        let mut answers = match validation::process_query_results(results, &config) {
+            Ok((answers, _)) => answers,
+            Err(e) => {
+                let groups = quorum::group_responses(errors, None);
+                let is_agreed = groups.iter().any(|group| group.count >= config.min_count);
+                Self::record_outcome(&request, &groups, is_agreed, scoring_engine);
+                return Err(e);
+            }
+        };
         answers.extend(errors);
 
-        if any_failed &&
-            matches!(config.failure_behavior, FailureBehavior::UseHighestScore) &&
-            !matches!(config.dispute_behavior, DisputeBehavior::ReturnError)
-        {
-            config.dispute_behavior = DisputeBehavior::PreferHighestScore;
-        }
+        // An answer is chosen even if it is not used, to find out how the answers compare
+        let dispute_behavior = config.dispute_behavior;
+        config.dispute_behavior = match dispute_behavior {
+            _ if any_failed &&
+                matches!(config.failure_behavior, FailureBehavior::UseHighestScore) =>
+            {
+                DisputeBehavior::PreferHighestScore
+            }
+            DisputeBehavior::RejectConflicts | DisputeBehavior::ReturnError => {
+                DisputeBehavior::PreferBlockHeadLeader
+            }
+            chosen => chosen,
+        };
 
         let mut result = if only_leader {
             // There is nothing to compare, so this is not a dispute
@@ -336,11 +377,26 @@ impl ConsensusEngine {
                 prefer_non_empty: false,
                 ..config
             };
-            quorum::find_consensus(answers, &accept, &request.method, |_| 0.0)?
+            let result = quorum::find_consensus(answers, &accept, &request.method, |_| 0.0)?;
+            let groups = &result.metadata.response_groups;
+            Self::record_outcome(&request, groups, false, scoring_engine);
+            result
         } else {
             let result = quorum::find_consensus(answers, &config, &request.method, |name| {
                 Self::rank(name, config.dispute_behavior, scoring_engine)
             })?;
+            let groups = &result.metadata.response_groups;
+            let is_agreed = matches!(result.metadata.selection_method, SelectionMethod::Consensus);
+            let outcome = Self::record_outcome(&request, groups, is_agreed, scoring_engine);
+            let is_accepted = result.consensus_achieved ||
+                match dispute_behavior {
+                    DisputeBehavior::ReturnError => false,
+                    DisputeBehavior::RejectConflicts => outcome != Outcome::Conflict,
+                    _ => true,
+                };
+            if !is_accepted {
+                return Err(quorum::no_agreement(groups, &config));
+            }
             self.penalize(&result, &request, scoring_engine, &config).await;
             result
         };
@@ -484,6 +540,39 @@ impl ConsensusEngine {
         result
     }
 
+    /// Finds out how the answers compare, and counts it. A conflict is also logged, without the
+    /// parameters of the request.
+    fn record_outcome(
+        request: &JsonRpcRequest,
+        groups: &[ResponseGroup],
+        is_agreed: bool,
+        scoring_engine: &ScoringEngine,
+    ) -> Outcome {
+        let tip = scoring_engine.chain_tip();
+        let can_all_be_correct = || {
+            is_estimate(&request.method) ||
+                asks_for_moving_block(request) ||
+                groups.iter().enumerate().all(|(index, first)| {
+                    groups[index + 1..].iter().all(|second| {
+                        may_be_timing(request, &first.response, &second.response, tip)
+                    })
+                })
+        };
+        let outcome = if is_agreed {
+            Outcome::Agreed
+        } else if groups.len() < 2 {
+            Outcome::TooFew
+        } else if can_all_be_correct() {
+            Outcome::Timing
+        } else {
+            let answers: Vec<_> = groups.iter().map(|group| &group.upstreams).collect();
+            warn!(method = %request.method, ?answers, "upstreams contradict each other");
+            Outcome::Conflict
+        };
+        record_consensus_query(&request.method, outcome.as_str());
+        outcome
+    }
+
     /// Returns how much an upstream is trusted if there is no consensus.
     #[allow(clippy::cast_precision_loss)]
     fn rank(name: &str, dispute_behavior: DisputeBehavior, scoring_engine: &ScoringEngine) -> f64 {
@@ -494,7 +583,9 @@ impl ConsensusEngine {
             DisputeBehavior::PreferHighestScore => {
                 scoring_engine.get_score(name).map_or(0.0, |score| score.composite_score)
             }
-            DisputeBehavior::ReturnError | DisputeBehavior::AcceptAnyValid => 0.0,
+            DisputeBehavior::RejectConflicts |
+            DisputeBehavior::ReturnError |
+            DisputeBehavior::AcceptAnyValid => 0.0,
         }
     }
 

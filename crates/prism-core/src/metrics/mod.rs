@@ -304,6 +304,16 @@ pub(crate) fn record_upstream_call(upstream: &str, method: &'static str, reason:
     .increment(1);
 }
 
+/// Counts a request for which several upstreams were asked, and whether they agreed.
+pub(crate) fn record_consensus_query(method: &str, outcome: &'static str) {
+    counter!(
+        "rpc_consensus_queries_total",
+        "method" => counted_method(method),
+        "outcome" => outcome
+    )
+    .increment(1);
+}
+
 /// Counts a reorg after which the blocks from `first` to `last` can have been replaced.
 pub(crate) fn record_reorg(first: u64, last: u64) {
     let depth = last.saturating_sub(first).saturating_add(1);

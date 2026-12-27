@@ -254,10 +254,16 @@ impl ConsensusConfig {
 /// Dispute resolution strategy when responses don't match.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub enum DisputeBehavior {
-    /// Prefer the answer of the upstream with the highest block
+    /// Return an error if the answers contradict each other
+    ///
+    /// Correct upstreams can have different answers if one does not have the newest data yet, and
+    /// they calculate estimates in their own way. Then this is like `PreferBlockHeadLeader`. If
+    /// there is only one answer, because other upstreams failed or do not exist, it is accepted.
     #[default]
+    RejectConflicts,
+    /// Prefer the answer of the upstream with the highest block
     PreferBlockHeadLeader,
-    /// Return consensus failure error
+    /// Return an error whenever there is no consensus, whatever the reason
     ReturnError,
     /// Prefer the most common answer
     AcceptAnyValid,

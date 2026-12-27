@@ -728,7 +728,7 @@ fn test_default_values_comprehensive() {
     assert!(config.methods.iter().any(|i: &String| i == "eth_getTransactionByHash"));
     assert!(config.methods.iter().any(|i: &String| i == "eth_getTransactionReceipt"));
     assert!(config.methods.iter().any(|i: &String| i == "eth_getLogs"));
-    assert!(matches!(config.dispute_behavior, DisputeBehavior::PreferBlockHeadLeader));
+    assert!(matches!(config.dispute_behavior, DisputeBehavior::RejectConflicts));
     assert!(matches!(config.failure_behavior, FailureBehavior::AcceptAnyValid));
     assert!(matches!(config.low_participants_behavior, LowParticipantsBehavior::AcceptAvailable));
 }
@@ -775,6 +775,7 @@ async fn test_runtime_config_update_comprehensive() {
 fn test_behavior_enums_serialization() {
     // Test DisputeBehavior
     let dispute_behaviors = vec![
+        (DisputeBehavior::RejectConflicts, "\"RejectConflicts\""),
         (DisputeBehavior::PreferBlockHeadLeader, "\"PreferBlockHeadLeader\""),
         (DisputeBehavior::PreferHighestScore, "\"PreferHighestScore\""),
         (DisputeBehavior::AcceptAnyValid, "\"AcceptAnyValid\""),
@@ -787,7 +788,8 @@ fn test_behavior_enums_serialization() {
         let deserialized: DisputeBehavior = serde_json::from_str(&serialized).unwrap();
         assert!(matches!(
             (behavior, deserialized),
-            (DisputeBehavior::PreferBlockHeadLeader, DisputeBehavior::PreferBlockHeadLeader) |
+            (DisputeBehavior::RejectConflicts, DisputeBehavior::RejectConflicts) |
+                (DisputeBehavior::PreferBlockHeadLeader, DisputeBehavior::PreferBlockHeadLeader) |
                 (DisputeBehavior::PreferHighestScore, DisputeBehavior::PreferHighestScore) |
                 (DisputeBehavior::AcceptAnyValid, DisputeBehavior::AcceptAnyValid) |
                 (DisputeBehavior::ReturnError, DisputeBehavior::ReturnError)
@@ -938,8 +940,13 @@ async fn test_consensus_with_minimum_upstreams() {
 #[tokio::test]
 #[allow(clippy::similar_names)]
 async fn test_metadata_includes_all_response_groups() {
-    let config =
-        ConsensusConfig { enabled: true, max_count: 4, min_count: 2, ..ConsensusConfig::default() };
+    let config = ConsensusConfig {
+        enabled: true,
+        max_count: 4,
+        min_count: 2,
+        dispute_behavior: DisputeBehavior::PreferBlockHeadLeader,
+        ..ConsensusConfig::default()
+    };
     let engine = ConsensusEngine::new(config);
 
     let response1 = JsonRpcResponse {

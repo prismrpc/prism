@@ -156,7 +156,7 @@ async fn test_consensus_default_configuration() {
     assert_eq!(config.methods.len(), 5);
     assert!((config.disagreement_penalty - 10.0).abs() < f64::EPSILON);
     assert_eq!(config.timeout_seconds, 10);
-    assert!(matches!(config.dispute_behavior, DisputeBehavior::PreferBlockHeadLeader));
+    assert!(matches!(config.dispute_behavior, DisputeBehavior::RejectConflicts));
     assert!(matches!(config.failure_behavior, FailureBehavior::AcceptAnyValid));
     assert!(matches!(config.low_participants_behavior, LowParticipantsBehavior::AcceptAvailable));
 }
@@ -1388,6 +1388,7 @@ async fn test_consensus_quorum_requirements_for_partial_responses() {
 async fn test_consensus_dispute_behavior_variant_construction() {
     // Smoke test: verify all dispute behavior variants can be constructed
     let behaviors = vec![
+        DisputeBehavior::RejectConflicts,
         DisputeBehavior::PreferBlockHeadLeader,
         DisputeBehavior::ReturnError,
         DisputeBehavior::AcceptAnyValid,

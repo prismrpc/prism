@@ -42,7 +42,7 @@ use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 /// # Errors
 /// Returns `UpstreamError::NoHealthyUpstreams` if responses is empty,
 /// or `UpstreamError::ConsensusFailure` if consensus cannot be reached
-/// and `dispute_behavior` is `ReturnError`.
+/// and `dispute_behavior` is `ReturnError`, or `RejectConflicts` and there are different answers.
 pub fn find_consensus(
     responses: Vec<(Arc<str>, JsonRpcResponse)>,
     config: &ConsensusConfig,
@@ -52,10 +52,9 @@ pub fn find_consensus(
     let mut groups = group_responses(responses, Some(&ignored_fields(config, method)));
     apply_preferences(&mut groups, config);
 
-    let Some(first) = groups.first() else {
+    if groups.is_empty() {
         return Err(UpstreamError::NoHealthyUpstreams);
-    };
-    let first_count = first.count;
+    }
 
     let (winner, selection_method) = if let Some(winner) = find_winner(&groups, config) {
         let selection_method = if groups[winner].count >= config.min_count {
@@ -66,16 +65,14 @@ pub fn find_consensus(
         (winner, selection_method)
     } else {
         let selection_method = match config.dispute_behavior {
-            DisputeBehavior::ReturnError => {
-                return Err(UpstreamError::ConsensusFailure(format!(
-                    "Consensus not reached: best group has {first_count} responses, {} required, \
-                     {} different responses",
-                    config.min_count,
-                    groups.len()
-                )))
+            DisputeBehavior::ReturnError => return Err(no_agreement(&groups, config)),
+            DisputeBehavior::RejectConflicts if groups.len() > 1 => {
+                return Err(no_agreement(&groups, config));
             }
             DisputeBehavior::AcceptAnyValid => SelectionMethod::FirstValid,
-            DisputeBehavior::PreferBlockHeadLeader => SelectionMethod::BlockHeadLeader,
+            DisputeBehavior::RejectConflicts | DisputeBehavior::PreferBlockHeadLeader => {
+                SelectionMethod::BlockHeadLeader
+            }
             DisputeBehavior::PreferHighestScore => SelectionMethod::HighestScore,
         };
 
@@ -119,6 +116,17 @@ pub fn find_consensus(
         response_type: selected.response_type,
         metadata: ConsensusMetadata { selection_method, response_groups: groups, duration_ms: 0 },
     })
+}
+
+/// Returns the error for answers without a consensus.
+pub(super) fn no_agreement(groups: &[ResponseGroup], config: &ConsensusConfig) -> UpstreamError {
+    let most = groups.iter().map(|group| group.count).max().unwrap_or(0);
+    UpstreamError::ConsensusFailure(format!(
+        "Consensus not reached: best group has {most} responses, {} required, {} different \
+         responses",
+        config.min_count,
+        groups.len()
+    ))
 }
 
 /// Returns the index of the group that wins without a dispute.

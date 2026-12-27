@@ -3,6 +3,7 @@
 use crate::failover_tests::{Answer, Provider};
 use prism_core::{
     chain::ChainState,
+    metrics::MetricsCollector,
     types::JsonRpcRequest,
     upstream::{
         consensus::{
@@ -16,7 +17,8 @@ use prism_core::{
 };
 use serde_json::{json, Value};
 use std::{
-    sync::Arc,
+    io::Write,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -92,6 +94,11 @@ fn config() -> ConsensusConfig {
         timeout_seconds: 5,
         ..ConsensusConfig::default()
     }
+}
+
+/// Chooses the answer of the upstream with the highest block without a consensus.
+fn prefer_leader() -> ConsensusConfig {
+    ConsensusConfig { dispute_behavior: DisputeBehavior::PreferBlockHeadLeader, ..config() }
 }
 
 fn receipt() -> JsonRpcRequest {
@@ -190,7 +197,7 @@ async fn the_upstream_with_the_highest_score_wins_a_dispute() {
 async fn two_equal_groups_are_no_consensus() {
     let split = answers(&[json!("0x1"), json!("0x2"), json!("0x1"), json!("0x2")]);
 
-    let setup = Setup::new(&split, config()).await;
+    let setup = Setup::new(&split, prefer_leader()).await;
     setup.scoring.record_block_number("d", 100).await;
     let result = setup.query(receipt()).await.expect("answer of the leader");
     assert!(!result.consensus_achieved);
@@ -204,7 +211,7 @@ async fn two_equal_groups_are_no_consensus() {
 
 #[tokio::test]
 async fn nobody_is_penalized_without_a_quorum() {
-    let config = ConsensusConfig { dispute_threshold: Some(2), ..config() };
+    let config = ConsensusConfig { dispute_threshold: Some(2), ..prefer_leader() };
     let setup = Setup::new(&answers(&[json!("0x1"), json!("0x2")]), config).await;
     for _ in 0..5 {
         let result = setup.query(receipt()).await.expect("any answer");
@@ -371,7 +378,7 @@ async fn failure_behavior_decides_if_failures_matter() {
         Answer::Status(401),
     ];
     let query = |failure_behavior| {
-        let config = ConsensusConfig { failure_behavior, ..config() };
+        let config = ConsensusConfig { failure_behavior, ..prefer_leader() };
         let answers = answers.clone();
         async move {
             let setup = Setup::new(&answers, config).await;
@@ -647,4 +654,147 @@ async fn upstreams_are_asked_in_the_order_of_their_score() {
         setup.query(receipt()).await.expect("all agree");
         assert_eq!(setup.requests(), asked, "scoring: {enabled}");
     }
+}
+
+#[tokio::test]
+async fn contradicting_answers_are_rejected() {
+    let receipt_in = |number: u64| json!({"blockNumber": format!("{number:#x}")});
+    let request = |method: &str, params: Value| JsonRpcRequest::new(method, Some(params), json!(1));
+    let recent = receipt_in(TIP);
+    for (request, results, is_rejected) in [
+        (receipt(), vec![json!({"status": "0x1"}), json!({"status": "0x0"})], true),
+        (receipt(), vec![receipt_in(100), Value::Null], true),
+        (logs(), vec![json!([{"data": "0x1"}]), json!([])], true),
+        (block(100), vec![json!({"hash": "0x1"}), Value::Null], true),
+        (block(TIP), vec![json!({"hash": "0x1"}), json!({"hash": "0x2"})], true),
+        (request("eth_getBalance", json!(["0x1", "0x10"])), vec![json!("0x1"), json!("0x2")], true),
+        // The other two receipts contradict each other, whether the third one is missing or not
+        (receipt(), vec![recent.clone(), Value::Null, json!({"status": "0x0"})], true),
+        // One of the upstreams may just not have the newest data yet
+        (receipt(), vec![recent, Value::Null], false),
+        (block(TIP), vec![json!({"hash": "0x1"}), Value::Null], false),
+        (block(TIP + 1), vec![json!({"hash": "0x1"}), json!({"hash": "0x2"})], false),
+        (
+            request("eth_getBalance", json!(["0x1", "latest"])),
+            vec![json!("0x1"), json!("0x2")],
+            false,
+        ),
+        // Each upstream calculates these in its own way
+        (request("eth_estimateGas", json!([{}, "0x10"])), vec![json!("0x1"), json!("0x2")], false),
+        // There is nothing that contradicts a single answer
+        (receipt(), vec![json!({"status": "0x1"})], false),
+    ] {
+        let setup = Setup::at_tip(&answers(&results), config()).await;
+        let result = setup.query(request.clone()).await;
+        let what = format!("{} {results:?}: {result:?}", request.method);
+        if is_rejected {
+            assert!(matches!(result, Err(UpstreamError::ConsensusFailure(_))), "{what}");
+        } else {
+            assert!(!result.expect(&what).consensus_achieved);
+        }
+        for name in ["a", "b", "c"] {
+            assert!(setup.error_rate(name).abs() < f64::EPSILON, "{name} is penalized: {what}");
+        }
+    }
+}
+
+/// A failed upstream does not make a conflict between the others harmless.
+#[tokio::test]
+async fn contradicting_answers_are_rejected_whatever_applies_to_failures() {
+    let answers = [Answer::Result(json!("0x1")), Answer::Result(json!("0x2")), Answer::Status(401)];
+    let config = ConsensusConfig { failure_behavior: FailureBehavior::UseHighestScore, ..config() };
+    let setup = Setup::at_tip(&answers, config).await;
+    assert!(matches!(setup.query(receipt()).await, Err(UpstreamError::ConsensusFailure(_))));
+}
+
+#[tokio::test]
+async fn all_attempts_share_one_deadline() {
+    let answers = [
+        Answer::Result(json!("0x1")),
+        Answer::Result(json!("0x2")),
+        Answer::Hang,
+        Answer::Result(json!("0x1")),
+    ];
+    let config = ConsensusConfig { timeout_seconds: 1, ..two_at_first() };
+    let setup = Setup::at_tip(&answers, config).await;
+    let start = Instant::now();
+    assert!(matches!(setup.query(receipt()).await, Err(UpstreamError::ConsensusFailure(_))));
+    assert!(start.elapsed() < Duration::from_millis(1500), "took {:?}", start.elapsed());
+    assert_eq!(setup.requests(), [1, 1, 1, 0]);
+}
+
+#[tokio::test]
+async fn different_errors_are_no_agreement() {
+    let result = || Answer::Result(json!("0x01"));
+    let with_data = |data: &str| {
+        Answer::Error(json!({"code": 3, "message": "execution reverted", "data": data}))
+    };
+    let out_of_gas = || Answer::RpcError(200, -32000, "out of gas");
+    for answers in [
+        vec![result(), revert()],
+        vec![result(), result(), revert(), revert()],
+        vec![result(), revert(), out_of_gas()],
+        vec![result(), with_data("0x01"), with_data("0x02")],
+    ] {
+        let setup = Setup::at_tip(&answers, config()).await;
+        let outcome = setup.query(call_at_fixed_block()).await;
+        assert!(matches!(outcome, Err(UpstreamError::ConsensusFailure(_))), "{outcome:?}");
+
+        // The other strategies choose one of the results
+        let dispute_behavior = DisputeBehavior::AcceptAnyValid;
+        let setup = Setup::at_tip(&answers, ConsensusConfig { dispute_behavior, ..config() });
+        let outcome = setup.await.query(call_at_fixed_block()).await.expect("a result");
+        assert_eq!(outcome.response.result, Some(json!("0x01")));
+        assert!(!outcome.consensus_achieved);
+    }
+}
+
+/// Keeps what is logged.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
+
+impl Write for Log {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().write(text)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn conflicts_are_logged_and_counted() {
+    let metrics = MetricsCollector::new().unwrap();
+    let log = Log::default();
+    let writer = log.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::WARN)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (one, two) = (json!({"hash": "0x1"}), json!({"hash": "0x2"}));
+    for (request, results, outcome) in [
+        (block(100), vec![one.clone(), one.clone(), two.clone()], "agreed"),
+        (block(TIP), vec![one.clone(), Value::Null], "timing"),
+        (block(100), vec![one.clone()], "too_few"),
+        (block(100), vec![one, two.clone(), Value::Null], "conflict"),
+    ] {
+        assert!(log.0.lock().unwrap().is_empty(), "only conflicts are logged");
+        let setup = Setup::at_tip(&answers(&results), config()).await;
+        let _ = setup.query(request).await;
+        let line = format!(
+            r#"rpc_consensus_queries_total{{method="eth_getBlockByNumber",outcome="{outcome}"}} 1"#
+        );
+        let metrics = metrics.get_prometheus_metrics();
+        assert!(metrics.contains(&line), "{line} is missing in:\n{metrics}");
+    }
+
+    let log = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+    assert!(log.contains("eth_getBlockByNumber"), "{log}");
+    assert!(log.contains(r#"[["a"], ["b"], ["c"]]"#), "{log}");
+    assert!(!log.contains("0x64") && !log.contains("127.0.0.1"), "{log}");
+    assert_eq!(log.lines().count(), 1, "{log}");
 }
