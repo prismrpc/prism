@@ -46,7 +46,7 @@ Before you begin, ensure you have the following installed:
 2. Clone your fork:
    ```bash
    git clone https://github.com/yourfork/prism.git
-   cd rpc-aggregator
+   cd prism
    ```
 3. Add the upstream repository:
    ```bash
