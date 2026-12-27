@@ -824,3 +824,27 @@ async fn the_newest_known_height_decides_a_dispute() {
     let result = setup.query(receipt()).await.expect("answer of the leader");
     assert_eq!(result.response.result, Some(mined));
 }
+
+#[tokio::test]
+async fn empty_answers_that_are_certain_do_not_wait_with_prefer_non_empty() {
+    let missing = || Answer::Result(Value::Null);
+    let config = ConsensusConfig { prefer_non_empty: true, max_count: 3, ..config() };
+    let setup = Setup::new(&[missing(), missing(), Answer::Hang], config.clone()).await;
+    let start = Instant::now();
+    let result = setup.query(receipt()).await.expect("two upstreams agree");
+    assert_eq!((result.agreement_count, result.response.result), (2, None));
+    assert!(start.elapsed() < Duration::from_secs(1), "took {:?}", start.elapsed());
+
+    // One more vote can still decide for the data, or data from one upstream is enough
+    let always = ConsensusConfig { prefer_non_empty_always: true, ..config.clone() };
+    let config = ConsensusConfig { max_count: 4, ..config };
+    let data = || Answer::Result(json!("0x1"));
+    for (config, answers) in [
+        (config, vec![missing(), missing(), data(), Answer::Slow(700)]),
+        (always, vec![missing(), missing(), Answer::Slow(700)]),
+    ] {
+        let setup = Setup::new(&answers, config).await;
+        let result = setup.query(receipt()).await.expect("data");
+        assert_eq!(result.response.result, Some(json!("0x1")));
+    }
+}

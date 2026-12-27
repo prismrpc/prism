@@ -173,18 +173,38 @@ impl<'a> Votes<'a> {
 
     /// Returns `true` if a group has won, whatever the upstreams answer that are still missing.
     pub(super) fn is_decided(&self, missing: usize) -> bool {
+        // With `prefer_non_empty`, a group only competes with those of the same type, and loses
+        // against one of a better type
+        let rank = |response_type: ResponseType| {
+            if self.config.prefer_non_empty {
+                response_type.priority_order()
+            } else {
+                0
+            }
+        };
+        let needed_by_better = if self.config.prefer_non_empty_always {
+            1
+        } else {
+            self.config.min_count
+        };
+
         self.groups.iter().any(|(hash, (count, response_type))| {
-            let most_of_another = self
-                .groups
-                .iter()
-                .filter(|(other, _)| *other != hash)
-                .map(|(_, (count, _))| *count)
-                .max()
-                .unwrap_or(0);
+            let own_rank = rank(*response_type);
+            let most_of_another = |is_relevant: &dyn Fn(u8) -> bool| {
+                self.groups
+                    .iter()
+                    .filter(|(other, (_, other_type))| {
+                        *other != hash && is_relevant(rank(*other_type))
+                    })
+                    .map(|(_, (count, _))| *count)
+                    .max()
+                    .unwrap_or(0)
+            };
 
             *count >= self.config.min_count &&
-                *count > most_of_another + missing &&
-                (!self.config.prefer_non_empty || *response_type == ResponseType::NonEmpty)
+                *count > most_of_another(&|rank| rank == own_rank) + missing &&
+                (own_rank == 0 ||
+                    most_of_another(&|rank| rank < own_rank) + missing < needed_by_better)
         })
     }
 }
