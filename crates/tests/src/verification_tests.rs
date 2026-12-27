@@ -4,23 +4,26 @@
 //! answers, and some of these chains calculate their hashes in another way than Ethereum.
 
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use prism_core::{
     alerts::AlertManager,
     cache::{
         reorg_manager::{ReorgManager, ReorgManagerConfig},
+        types::LogFilter,
         CacheManager, CacheManagerConfig,
     },
     chain::ChainState,
+    config::{AppConfig, UpstreamProvider, UpstreamsConfig},
     metrics::MetricsCollector,
     proxy::ProxyEngine,
+    runtime::PrismRuntimeBuilder,
     types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
     upstream::{
         health::HealthChecker, CircuitBreakerState, ConsensusConfig, DisputeBehavior,
         FailureBehavior, HedgeConfig, ScoringConfig, UpstreamEndpoint, UpstreamManager,
         UpstreamManagerBuilder,
     },
-    utils::hex_buffer::format_hash32,
+    utils::hex_buffer::{format_hash32, parse_hex_array},
     verification::{block_hash, Outcome, Requested, VerificationConfig, Verifier},
 };
 use serde_json::{json, Value};
@@ -28,6 +31,7 @@ use std::{
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
 };
+use tokio_tungstenite::tungstenite::Message;
 
 const MISS: Option<&CacheStatus> = Some(&CacheStatus::Miss);
 const FULL: Option<&CacheStatus> = Some(&CacheStatus::Full);
@@ -1656,4 +1660,87 @@ async fn test_random_combinations_of_providers() {
     println!("{counts:?}");
     let Counts { answers, errors, cached, blame } = counts;
     assert!(answers > 300 && errors > 3 && cached > 100 && blame > 100, "{counts:?}");
+}
+
+/// Announces this block to everybody who connects.
+async fn announce(block: Value) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("ws://{}/", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let request = socket.next().await.unwrap().unwrap();
+        let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+        let confirmation = json!({"jsonrpc": "2.0", "id": request["id"], "result": "0x1"});
+        let mut head = block;
+        head.as_object_mut().unwrap().remove("transactions");
+        let head = json!({"jsonrpc": "2.0", "method": "eth_subscription", "params": {
+            "subscription": "0x1", "result": head
+        }});
+        for message in [confirmation, head] {
+            socket.send(Message::Text(message.to_string().into())).await.unwrap();
+        }
+        while let Some(Ok(_)) = socket.next().await {}
+    });
+    url
+}
+
+#[tokio::test]
+async fn test_a_new_block_is_only_stored_if_it_matches_the_announced_hash() {
+    static WRONG: Behavior = Changes(wrong);
+    for (behavior, expected) in [
+        (Honest, [true; 4]),
+        (Changes(wrong), [false; 4]),
+        // The block itself is right
+        (OnlyReceipts(&WRONG), [true, true, false, false]),
+    ] {
+        let block = Chain::Ethereum.block(TIP);
+        let provider = Provider::start(Chain::Ethereum, behavior).await;
+        let config = AppConfig {
+            upstreams: UpstreamsConfig {
+                providers: vec![UpstreamProvider {
+                    name: "provider".to_string(),
+                    chain_id: 1,
+                    https_url: provider.url.clone(),
+                    wss_url: Some(announce(block.clone()).await),
+                    weight: 1,
+                    timeout_seconds: 5,
+                    circuit_breaker_threshold: 2,
+                    circuit_breaker_timeout_seconds: 1,
+                }],
+                ..UpstreamsConfig::default()
+            },
+            ..AppConfig::default()
+        };
+        let runtime = PrismRuntimeBuilder::new()
+            .with_config(config)
+            .enable_websocket_subscriptions()
+            .build()
+            .unwrap();
+        let has_finished = || {
+            let requests = provider.requests.lock().unwrap();
+            requests.iter().any(|method| method == RECEIPTS) ||
+                (!expected[0] && !requests.is_empty())
+        };
+        let loaded = tokio::time::timeout(Duration::from_secs(5), async {
+            while !has_finished() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        assert!(loaded.await.is_ok(), "the block was not requested");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let cache = runtime.cache_manager();
+        let transaction = block["transactions"][3]["hash"].as_str().unwrap();
+        let transaction = parse_hex_array(transaction).unwrap();
+        let filter = LogFilter::new(TIP, TIP);
+        let stored = [
+            cache.get_block_by_number(TIP).is_some(),
+            cache.get_transaction(&transaction).is_some(),
+            cache.get_receipt(&transaction).is_some(),
+            cache.log_cache.query_logs(&filter, TIP + 100).await.1.is_empty(),
+        ];
+        assert_eq!(stored, expected);
+        runtime.shutdown().await;
+    }
 }

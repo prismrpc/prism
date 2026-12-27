@@ -152,7 +152,8 @@ impl UpstreamEndpoint {
             Consequences::new(Arc::clone(&avoid_until), Arc::clone(&failed_requests));
         let answer_check = AnswerCheck::new(Arc::default(), &config, consequences);
         let websocket_handler = WebSocketHandler::new(config.clone(), http_client.clone())
-            .with_height(Arc::clone(&height));
+            .with_height(Arc::clone(&height))
+            .with_answer_check(answer_check.clone());
 
         Self {
             weight: AtomicU32::new(config.weight),
@@ -182,6 +183,8 @@ impl UpstreamEndpoint {
         let (avoid_until, failed_requests) = (&self.avoid_until, &self.failed_requests);
         let consequences = Consequences::new(Arc::clone(avoid_until), Arc::clone(failed_requests));
         self.answer_check = AnswerCheck::new(checks, &self.config, consequences);
+        self.websocket_handler =
+            self.websocket_handler.with_answer_check(self.answer_check.clone());
         self
     }
 
