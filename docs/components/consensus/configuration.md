@@ -170,9 +170,10 @@ dispute_behavior = "RejectConflicts"
 
 | Answers | Result |
 |---------|--------|
-| Different data for the same old block, transaction, receipt or range of logs | Error |
+| Different data for the same block, transaction, receipt or range of logs, however new it is | Error |
+| Different blocks at the same height near the tip, because of a reorg | Error. The client can repeat the request, and nobody is penalized |
 | Data from one upstream, and `null` from another, for something that is more than 64 blocks old | Error |
-| The same, but at most 64 blocks old, or still pending | As with `PreferBlockHeadLeader` |
+| Data from one upstream, and `null` or a pending transaction from another, for something that is at most 64 blocks old | As with `PreferBlockHeadLeader` |
 | The request is for `latest`, `pending`, `safe` or `finalized`, or for a block above the known chain tip | As with `PreferBlockHeadLeader` |
 | Estimates and simulations, for example `eth_estimateGas` and `eth_gasPrice` | As with `PreferBlockHeadLeader` |
 | Only one answer, because the others failed or do not exist | This answer. See `failure_behavior` and `low_participants_behavior` |
@@ -678,6 +679,7 @@ Upstreams are only penalized if at least `min_count` others agreed on a differen
 
 - The request depends on the latest, pending, safe or finalized block, or on a block above the known chain tip.
 - One side does not have a block, transaction or receipt, or only has it as pending, and it is at most 64 blocks old.
+- The answers have different block hashes, and the block is at most 12 below the known chain tip. During a reorg, two correct upstreams can be on different forks. This does not apply if the request names the block by its hash.
 
 There is also no penalty for an error such as a revert, and none for a result if the others agree on an error that is no revert, for example "out of gas". Each provider has its own limits.
 

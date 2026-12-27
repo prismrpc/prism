@@ -293,7 +293,7 @@ async fn nobody_is_penalized_for_not_having_new_data_yet() {
     }
 
     // Different data is not a matter of time
-    let (request, data) = block(TIP - 1);
+    let (request, data) = block(TIP - 13);
     let other = json!({"number": data["number"], "hash": "0x2"});
     assert!(Setup::is_penalized(&request, &data, &other).await);
 }
@@ -998,5 +998,96 @@ async fn an_agreed_revert_wins_against_other_errors() {
             other => panic!("expected an error, got {other:?}"),
         };
         assert_eq!(message, expected);
+    }
+}
+
+/// Two correct upstreams can have different blocks for a moment.
+#[tokio::test]
+async fn nobody_is_penalized_for_another_fork_at_the_tip() {
+    let request = |method: &str, params: Value| JsonRpcRequest::new(method, Some(params), json!(1));
+    let block = |number: u64, hash: &str| json!({"number": format!("{number:#x}"), "hash": hash});
+    let mined = |number: u64, hash: &str| json!({"hash": "0x12", "blockNumber": format!("{number:#x}"), "blockHash": hash});
+    let range = json!([{"fromBlock": "0x1", "toBlock": format!("{TIP:#x}")}]);
+    for (number, penalized) in [(TIP, false), (TIP - 12, false), (TIP - 13, true)] {
+        let by_number = json!([format!("{number:#x}"), false]);
+        for (request, one, other) in [
+            (
+                request("eth_getBlockByNumber", by_number.clone()),
+                block(number, "0xa"),
+                block(number, "0xb"),
+            ),
+            (
+                request("eth_getTransactionByHash", json!(["0x12"])),
+                mined(number, "0xa"),
+                mined(number, "0xb"),
+            ),
+            (receipt(), mined(number, "0xa"), mined(number - 1, "0xb")),
+            (
+                request("eth_getBlockReceipts", by_number),
+                json!([mined(number, "0xa"), mined(number, "0xa")]),
+                json!([mined(number, "0xb")]),
+            ),
+            (
+                request("eth_getLogs", range.clone()),
+                json!([mined(1, "0x1"), mined(number, "0xa")]),
+                json!([mined(1, "0x1"), mined(number, "0xb")]),
+            ),
+        ] {
+            let penalized =
+                penalized || (number == TIP - 12 && request.method == "eth_getTransactionReceipt");
+            assert_eq!(
+                Setup::is_penalized(&request, &one, &other).await,
+                penalized,
+                "{} {number}",
+                request.method
+            );
+        }
+    }
+
+    // These are no forks
+    let by_hash = json!([HASH, false]);
+    for (request, one, other) in [
+        (
+            request("eth_getBlockByNumber", json!([format!("{TIP:#x}"), false])),
+            json!({"number": format!("{TIP:#x}"), "hash": "0xa", "size": "0x1"}),
+            json!({"number": format!("{TIP:#x}"), "hash": "0xA", "size": "0x2"}),
+        ),
+        (request("eth_getBlockByHash", by_hash.clone()), block(TIP, "0xa"), block(TIP, "0xb")),
+        (
+            request("eth_getBlockReceipts", json!([HASH])),
+            json!([mined(TIP, "0xa")]),
+            json!([mined(TIP, "0xb")]),
+        ),
+        (
+            request("eth_getLogs", json!([{"blockHash": HASH}])),
+            json!([mined(TIP, "0xa")]),
+            json!([mined(TIP, "0xb")]),
+        ),
+        // A log of an old block is missing
+        (
+            request("eth_getLogs", range),
+            json!([mined(1, "0x1"), mined(TIP, "0xa")]),
+            json!([mined(TIP, "0xa")]),
+        ),
+    ] {
+        assert!(Setup::is_penalized(&request, &one, &other).await, "{} {one}", request.method);
+    }
+}
+
+#[tokio::test]
+async fn another_fork_at_the_tip_is_still_a_conflict() {
+    let metrics = MetricsCollector::new().unwrap();
+    let block_with = |hash: &str| json!({"number": format!("{TIP:#x}"), "hash": hash});
+    let config = ConsensusConfig { dispute_threshold: Some(1), ..config() };
+    let one = block_with("0xa");
+    let setup = Setup::at_tip(&answers(&[one.clone(), block_with("0xb")]), config.clone()).await;
+    let result = setup.query(block(TIP)).await;
+    assert!(matches!(result, Err(UpstreamError::ConsensusFailure(_))), "{result:?}");
+    assert_outcome(&metrics, "conflict", 1);
+
+    let setup = Setup::at_tip(&answers(&[one.clone(), one, block_with("0xb")]), config).await;
+    for _ in 0..2 {
+        // It would not be asked anymore if this was a dispute
+        assert_eq!(setup.query(block(TIP)).await.expect("two agree").total_queried, 3);
     }
 }

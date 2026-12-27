@@ -59,6 +59,10 @@ pub struct ConsensusEngine {
 /// yet.
 const RECENT_BLOCKS: u64 = 64;
 
+/// Down to this far below the chain tip, correct upstreams can have different blocks for a moment
+/// because of a reorg.
+const FORK_DEPTH: u64 = 12;
+
 /// Returns `true` if the answer depends on a block that moves on, like the latest or the finalized
 /// one. Without a block, upstreams use the latest one.
 fn asks_for_moving_block(request: &JsonRpcRequest) -> bool {
@@ -169,6 +173,68 @@ fn may_be_timing(
         .or_else(|| block_of_data(first))
         .or_else(|| block_of_data(second))
         .is_none_or(|block| block.saturating_add(RECENT_BLOCKS) >= tip)
+}
+
+/// Returns `true` if only the block with this hash can be the answer.
+fn names_block_by_hash(request: &JsonRpcRequest) -> bool {
+    let param = request.params.as_ref().and_then(|params| params.get(0));
+    match request.method.as_str() {
+        "eth_getBlockByHash" => true,
+        "eth_getBlockReceipts" => param.is_some_and(|block| {
+            // Tags and numbers are shorter
+            block
+                .get("blockHash")
+                .unwrap_or(block)
+                .as_str()
+                .is_some_and(|text| text.len() == 66)
+        }),
+        "eth_getLogs" => param
+            .and_then(|filter| filter.get("blockHash"))
+            .is_some_and(|hash| !hash.is_null()),
+        _ => false,
+    }
+}
+
+/// Returns the number and the hash of the block that a block, transaction, receipt or log is about.
+fn block_id(data: &serde_json::Value) -> Option<(u64, &str)> {
+    // The hash of a transaction is not the one of its block
+    let (number, hash) = match data.get("blockNumber") {
+        Some(number) => (number, data.get("blockHash")?),
+        None => (data.get("number")?, data.get("hash")?),
+    };
+    Some((BlockParameter::from_json_value(number)?, hash.as_str()?))
+}
+
+/// Returns the elements of a list, or the only result.
+fn elements(response: &JsonRpcResponse) -> &[serde_json::Value] {
+    match &response.result {
+        Some(serde_json::Value::Array(list)) => list,
+        Some(single) => std::slice::from_ref(single),
+        None => &[],
+    }
+}
+
+/// Returns `true` if the answers are about different blocks near the chain tip. Two correct
+/// upstreams can have them during a reorg.
+///
+/// In lists, the first difference decides, because the newest blocks come last.
+fn may_be_fork(
+    request: &JsonRpcRequest,
+    first: &JsonRpcResponse,
+    second: &JsonRpcResponse,
+    tip: u64,
+) -> bool {
+    if names_block_by_hash(request) {
+        return false;
+    }
+    elements(first)
+        .iter()
+        .zip(elements(second))
+        .filter_map(|(first, second)| Some((block_id(first)?, block_id(second)?)))
+        .find(|((_, first), (_, second))| !first.eq_ignore_ascii_case(second))
+        .is_some_and(|((first, _), (second, _))| {
+            first.min(second).saturating_add(FORK_DEPTH) >= tip
+        })
 }
 
 impl ConsensusEngine {
@@ -721,6 +787,8 @@ impl ConsensusEngine {
     /// not have a block, transaction or receipt that is new. Estimates and simulations are no
     /// reason either, see [`is_estimate`].
     ///
+    /// The same applies to answers about different blocks near the tip, see [`may_be_fork`].
+    ///
     /// Each provider has its own limits, for example for the gas of a call. So there is no penalty
     /// for an error, and none for a result that others did not get because of their limits.
     async fn penalize(
@@ -747,7 +815,9 @@ impl ConsensusEngine {
         }
         let tip = scoring_engine.chain_tip();
         let is_wrong = |group: &&ResponseGroup| {
-            !group.is_error() && !may_be_timing(request, &selected.response, &group.response, tip)
+            !group.is_error() &&
+                !may_be_timing(request, &selected.response, &group.response, tip) &&
+                !may_be_fork(request, &selected.response, &group.response, tip)
         };
         let wrong: Vec<Arc<str>> = others
             .iter()
