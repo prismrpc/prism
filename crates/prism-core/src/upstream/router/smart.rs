@@ -33,7 +33,7 @@ const SECOND_OPINION_TIMEOUT: Duration = Duration::from_secs(5);
 /// answer to `eth_blockNumber` is raised if another upstream has a newer block.
 ///
 /// Transactions and the number of pending transactions are special, see
-/// [`Self::send_transaction`] and [`Self::highest_transaction_count`].
+/// `send_transaction` and `highest_transaction_count`.
 pub struct SmartRouter;
 
 /// Why none of the upstreams answered a request.

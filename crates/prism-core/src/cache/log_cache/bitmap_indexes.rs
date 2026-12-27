@@ -1,7 +1,7 @@
 //! Bitmap index operations for `LogCache`.
 //!
 //! Handles insert operations, index updates, and overflow tracking.
-//! Uses the Arc<RoaringBitmap> copy-on-write pattern for efficient
+//! Uses the `Arc<RoaringBitmap>` copy-on-write pattern for efficient
 //! concurrent access.
 
 use super::LogCache;

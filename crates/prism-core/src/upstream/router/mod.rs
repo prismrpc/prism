@@ -107,7 +107,7 @@ impl RoutingContext {
     ///
     /// The exception are logs of a block that exists: an empty list would look like a block without
     /// logs. The upstreams get a moment to catch up, and if none of them does, the result is empty.
-    /// [`Self::unavailable_error`] is the error for this case.
+    /// `unavailable_error` is the error for this case.
     ///
     /// Upstreams that should be avoided at the moment come last.
     pub async fn get_capable_upstreams(

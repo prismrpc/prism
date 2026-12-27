@@ -167,7 +167,7 @@ impl AlertManager {
 
     /// Creates a new alert.
     ///
-    /// Enforces a maximum capacity of [`MAX_ALERTS`] to prevent unbounded memory growth.
+    /// Enforces a maximum capacity of `MAX_ALERTS` to prevent unbounded memory growth.
     /// When approaching capacity:
     /// 1. At 90% capacity, removes all resolved alerts
     /// 2. If still at max capacity, removes oldest alerts (FIFO)
