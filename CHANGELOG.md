@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Released]
+
+## [Version 0.4.0](https://github.com/prismrpc/prism/releases/tag/v0.4.0)
+
 ### Added
 * `max_response_size_mb` in `[upstreams]` limits the size of the answers that Prism reads from providers, 512 MB by default. Compressed answers count with their unpacked size. Before, Prism read answers of any size. The client gets an error with code -32602 instead of a larger answer, and the provider stays in use. Processing an answer takes several times its size, so set a lower limit on servers with little memory. `config/docker.toml` sets 128 MB, which fits the memory limit of 2 GB in `docker/docker-compose.prod.yml`
 * Prism warns at the start about settings in the configuration file that it does not know, with their full path, for example `upstreams.providers[0].wieght`. A misspelled setting or section was ignored before. `prism-cli config validate` shows the same warnings, and fails with the new option `--strict`. Environment variables are not checked, because Kubernetes sets some that start with `PRISM_`
@@ -49,8 +53,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * With consensus, a request for a new block does not wait for the height of other providers if enough of them have the block
 * With `prefer_non_empty`, consensus does not wait until the timeout for a provider that cannot change an empty result anymore
 * A provider that was excluded from consensus because of `dispute_threshold` can take part again as soon as its URL is changed, or after it was removed and added again
-
-## [Released]
 
 ## [Version 0.3.0](https://github.com/prismrpc/prism/releases/tag/v0.3.0)
 

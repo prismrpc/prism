@@ -16,7 +16,7 @@ services:
   # Prism RPC Aggregator Server
   # ---------------------------------------------------------------------------
   prism:
-    image: ghcr.io/prismrpc/prism:${PRISM_VERSION:-0.3.0}
+    image: ghcr.io/prismrpc/prism:${PRISM_VERSION:-0.4.0}
     build:
       context: ..
       dockerfile: Dockerfile
