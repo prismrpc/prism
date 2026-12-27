@@ -2,6 +2,7 @@ import { Link } from "react-router"
 import { TableScroll } from "@/components/page"
 import { ProviderStatus } from "@/components/status"
 import { count, milliseconds, percent } from "@/lib/format"
+import { describeCalls } from "@/lib/providers"
 import type { Provider } from "@/lib/types"
 
 const NONE = <span className="text-muted">–</span>
@@ -21,6 +22,7 @@ export function ProviderTable({ providers }: { providers: Provider[] }) {
               <th>
                 <span className="sr-only">Share of requests</span>
               </th>
+              <th className="number">Calls sent</th>
               <th className="number">90% answer within</th>
               <th className="number">Errors</th>
               <th className="number">Rate-limited</th>
@@ -52,6 +54,9 @@ export function ProviderTable({ providers }: { providers: Provider[] }) {
                       <span className="w-10 text-right text-muted">{percent(share)}</span>
                     </span>
                   </td>
+                  <td className="number" title={describeCalls(provider.calls)}>
+                    {count(provider.calls.client + provider.calls.internal)}
+                  </td>
                   <td className="number">{provider.latencyP90 ? milliseconds(provider.latencyP90) : NONE}</td>
                   <td className="number">{isAsked ? percent(provider.errorRate * 100) : NONE}</td>
                   <td className="number">{isAsked ? percent(provider.throttleRate * 100) : NONE}</td>
@@ -64,8 +69,8 @@ export function ProviderTable({ providers }: { providers: Provider[] }) {
         </table>
       </TableScroll>
       <p className="mt-3 max-w-[70ch] text-sm text-muted">
-        These counts start over every 30 minutes, unless <span className="code">window_seconds</span> under <span className="code">[scoring]</span> says
-        otherwise.
+        Calls sent are counted since Prism started, with every retry, health check and new block that Prism loads for its cache. The other counts start
+        over every 30 minutes, unless <span className="code">window_seconds</span> under <span className="code">[scoring]</span> says otherwise.
       </p>
     </>
   )

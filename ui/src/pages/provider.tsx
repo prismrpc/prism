@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import { Link, useParams } from "react-router"
 import { Bars, LineChart, methodBars } from "@/components/charts"
-import { Facts, Loaded, PageHeader, Section, TableScroll } from "@/components/page"
+import { Facts, Figures, Loaded, PageHeader, Section, TableScroll } from "@/components/page"
 import { DeleteProvider, EditProvider } from "@/components/provider-dialogs"
 import { RangePicker } from "@/components/range-picker"
 import { ProviderStatus } from "@/components/status"
@@ -186,6 +186,15 @@ export function ProviderPage() {
               <Loaded query={metrics}>{(data) => <Breaker breaker={data.circuitBreaker} />}</Loaded>
             </Section>
           </div>
+
+          <Section title="Calls sent since Prism started" intro="Every attempt counts, also if the provider did not answer or Prism did not need the answer anymore.">
+            <Figures
+              items={[
+                { label: "For clients", value: count(provider.calls.client), note: "With retries, hedging and consensus" },
+                { label: "For Prism itself", value: count(provider.calls.internal), note: "Health checks and new blocks" },
+              ]}
+            />
+          </Section>
 
           <Section title="Time to answer" actions={<RangePicker value={range} onChange={setRange} />}>
             <Loaded query={latency}>

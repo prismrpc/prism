@@ -1,5 +1,5 @@
 import { expect, test } from "vitest"
-import { isFromConfigFile, summarize } from "@/lib/providers"
+import { describeCalls, isFromConfigFile, summarize } from "@/lib/providers"
 import type { Provider } from "@/lib/types"
 
 const provider = (name: string, changes: Partial<Provider> = {}) => ({ id: name, name, enabled: true, status: "healthy", ...changes }) as Provider
@@ -18,6 +18,10 @@ test("the overview says in one sentence how the providers are", () => {
 
 test("providers that are turned off do not count", () => {
   expect(summarize([provider("a"), provider("b"), provider("c", { enabled: false, status: "unhealthy" })])).toBe("All 2 providers are healthy.")
+})
+
+test("calls are split into those for clients and those of Prism", () => {
+  expect(describeCalls({ client: 1200, internal: 0 })).toBe("1,200 for clients, 0 for Prism itself")
 })
 
 test("only providers from the config file use their name as ID", () => {

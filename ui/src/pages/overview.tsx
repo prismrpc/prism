@@ -7,7 +7,7 @@ import { RangePicker } from "@/components/range-picker"
 import { SeverityStatus } from "@/components/status"
 import { api } from "@/lib/api"
 import { ago, count, milliseconds, RANGE_NAMES, uptime } from "@/lib/format"
-import { summarize } from "@/lib/providers"
+import { describeCalls, summarize } from "@/lib/providers"
 import { useAlerts, useHistory, useKpis, useProviders, useStatus, useTimeRange } from "@/lib/queries"
 import type { Kpi } from "@/lib/types"
 
@@ -59,7 +59,12 @@ export function Overview() {
           {(data) => (
             <Figures
               items={[
-                { label: "Requests", value: count(figure(data, "total-requests")) },
+                { label: "Requests received", value: count(figure(data, "total-requests")) },
+                {
+                  label: "Calls sent to providers",
+                  value: count(figure(data, "upstream-calls")),
+                  note: describeCalls({ client: figure(data, "upstream-calls-client"), internal: figure(data, "upstream-calls-internal") }),
+                },
                 { label: "Average time to answer", value: milliseconds(figure(data, "avg-latency")) },
                 { label: "Failed calls to providers", value: count(figure(data, "error-rate")) },
                 { label: "Entries in the cache", value: count(figure(data, "cache-entries")) },
