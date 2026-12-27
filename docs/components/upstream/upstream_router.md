@@ -87,6 +87,19 @@ An upstream that lags behind or lacks old data answers `null` for blocks, transa
 
 Tags and blocks above the known chain tip are not looked up twice. With consensus, the setting for empty answers applies instead.
 
+### Newest Block
+
+**Location**: `with_newest_block()` in `router/smart.rs`
+
+An upstream that lags behind answers `eth_blockNumber` and `eth_getBlockByNumber` with `latest` with an old block. Clients would see new blocks late, and the chain would go back and forth between upstreams of different height. So the answer is compared to the newest block that a healthy upstream is known to have, from health checks, WebSocket notifications and earlier answers. If the answer is older:
+
+- `eth_blockNumber` returns the number of the newest block. No additional request is sent
+- For `latest`, the newest block is requested by its number from an upstream that has it. The first answer is kept if that fails, takes longer than 5 seconds or finds nothing
+
+The newest block is never above the chain tip, so it goes down with a reorg as soon as Prism has noticed the reorg. A block that only an unhealthy upstream has does not count. With consensus for the method, its result is not changed.
+
+Other methods with `latest`, for example `eth_call` and `eth_getBalance`, still use the newest block of the upstream that answers. Their answers do not show which block that was.
+
 ### Transactions
 
 **Location**: `router/transactions.rs`

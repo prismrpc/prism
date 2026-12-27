@@ -1,194 +1,163 @@
 <div align="center">
 
-<img src="./icon.svg" alt="Prism Logo" width="180" height="180">
+<img src="./icon.svg" alt="Prism logo" width="160" height="160">
 
 # Prism
 
+### A caching proxy for Ethereum RPC, written in Rust
 
-### High performance Ethereum RPC aggregator and proxy in Rust
+[![Release](https://img.shields.io/github/v/release/prismrpc/prism?color=3a35c9)](https://github.com/prismrpc/prism/releases/latest)
+[![License](https://img.shields.io/badge/license-MIT%20or%20Apache--2.0-1fa3b8)](#license)
+[![Rust](https://img.shields.io/badge/rust-nightly-d8352a?logo=rust)](rust-toolchain.toml)
 
-[![Rust](https://img.shields.io/badge/rust-%23000000.svg?style=for-the-badge&logo=rust&logoColor=white)](https://www.rust-lang.org/)
-[![Ethereum](https://img.shields.io/badge/Ethereum-3C3C3D?style=for-the-badge&logo=Ethereum&logoColor=white)](https://ethereum.org/)
-
-[**Homepage**](https://prismrpc.dev) · [**Docs**](https://docs.prismrpc.dev) · [**Architecture**](docs/architecture.md) · [**Roadmap**](ROADMAP.md)
+[**Homepage**](https://prismrpc.dev) · [**Docs**](https://docs.prismrpc.dev) · [**Architecture**](docs/architecture.md) · [**Changelog**](CHANGELOG.md) · [**Roadmap**](ROADMAP.md)
 </div>
 
 ## What is Prism
 
-**Prism** is an *Ethereum JSON RPC aggregator and proxy* written in *Rust*.
-
-It sits between your services and one or many upstream RPC providers. Your apps speak standard JSON RPC to **Prism**. **Prism** speaks JSON RPC to your providers and takes care of the rest:
+Prism sits between your services and one or more Ethereum RPC providers. Your apps send standard JSON-RPC to Prism. Prism answers from its cache if it can, and otherwise picks a provider that works and has the requested block.
 
 | Feature | Description |
 |---------|-------------|
-| **Caching** | Shared caching for blocks, transactions, receipts and logs |
-| **Routing** | Intelligent routing and failover across multiple providers |
-| **Consensus** | Consensus checks for critical methods across several upstreams |
-| **Performance** | Tail latency reduction through hedged requests |
-| **Chain View** | Unified view of chain tip and finalized blocks |
-| **Auth** | Optional authentication and rate limiting |
-| **Metrics** | Prometheus metrics for observability |
-| **Admin API** | Optional management API for monitoring, upstream control, and alerts |
+| **Caching** | Blocks, transactions, receipts and logs are shared between all clients. If a part of an `eth_getLogs` range is cached, only the rest is requested |
+| **Routing and failover** | Requests go to the fastest working provider, and to another one if it fails. Optionally, providers are scored by latency, errors, rate limits and how far they are behind |
+| **Reorgs** | Prism follows the chain tip and removes replaced blocks from the cache |
+| **Consensus** | Optionally asks several providers and compares their answers |
+| **Hedging** | Optionally asks a second provider if the first one takes longer than usual |
+| **API keys** | Optional, with allowed methods, rate limits and daily limits |
+| **Metrics** | For Prometheus |
+| **Admin UI and API** | Optional. Shows how the providers and the cache are doing, and manages providers, alert rules and API keys |
 
-The goal is to move all the messy RPC logic into one place and keep your application code simple. Instead of each service building its own cache and retry logic, you point everything at **Prism** and let it handle caching, routing and failure modes.
-
+So you have the RPC logic in one place, and your services don't need their own cache and retries.
 
 ## Getting Started
 
-### Requirements
-
-* [rustup](https://rustup.rs), which installs the nightly version of Rust that `rust-toolchain.toml` sets
-* `cargo make`
-* Optional:
-  * `cargo nextest` for tests
-  * Docker and Docker Compose for the local devnet
-
-### Build
-
----
-
-#### Development build
+### Docker
 
 ```bash
-cargo make build
+docker run -d --name prism -p 3030:3030 -v prism-db:/app/db ghcr.io/prismrpc/prism:latest
+
+# The image only accepts requests with an API key. The key is shown only once
+docker exec prism prism-cli auth create --name my-app
+
+curl -X POST http://localhost:3030/ \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: YOUR_API_KEY" \
+  -d '{"jsonrpc":"2.0","method":"eth_blockNumber","params":[],"id":1}'
 ```
 
-#### Optimized build for production workloads
+This uses free public providers, which is enough to try it out. To use your own, start from [config/docker.toml](config/docker.toml) and mount your file as `/app/config/config.toml`. See the [deployment guide](docs/deployment.md) for this, for Docker Compose with Prometheus and Grafana, and for systemd.
+
+### Binaries
+
+There are binaries for Linux and macOS, each for x86_64 and ARM64, on the [releases page](https://github.com/prismrpc/prism/releases/latest). For example, for Linux on x86_64:
 
 ```bash
-cargo make build-release
+curl -LO https://github.com/prismrpc/prism/releases/latest/download/prism-linux-x86_64.tar.gz
+tar xzf prism-linux-x86_64.tar.gz
+
+mkdir -p config && cp config.example.toml config/config.toml
+./prism-server
 ```
 
-### Minimal Configuration
+The example configuration uses free public providers, needs no API key and only accepts connections from the same machine.
 
-Prism reads configuration from a TOML file. You can set the path with the `PRISM_CONFIG` environment variable. If not set, Prism will look for `config/config.toml`. If that does not exist, Prism starts with two example providers that do not work without an API key, and logs an error.
+### From source
 
-#### Example minimal config
+You need [rustup](https://rustup.rs), which installs the nightly version of Rust that `rust-toolchain.toml` sets, and `cargo install cargo-make`.
+
+```bash
+git clone https://github.com/prismrpc/prism.git
+cd prism
+cargo make build-release    # target/release/server and target/release/cli
+
+cargo make run-server-dev   # Or build and start it with config/development.toml
+```
+
+The admin UI is only included if you build it first, see [ui/README.md](ui/README.md).
+
+## Configuration
+
+Prism reads `config/config.toml`, or the file in the environment variable `PRISM_CONFIG`. A minimal one:
 
 ```toml
 [server]
 bind_address = "127.0.0.1"
 bind_port = 3030
-max_concurrent_requests = 1000
 
 [[upstreams.providers]]
 name = "primary"
 chain_id = 1
 https_url = "https://eth-mainnet.your-provider.com"
+wss_url = "wss://eth-mainnet.your-provider.com"  # Optional. New blocks arrive faster
 weight = 2
-timeout_seconds = 30
 
 [[upstreams.providers]]
 name = "fallback"
 chain_id = 1
 https_url = "https://eth-mainnet.backup-provider.com"
 weight = 1
-timeout_seconds = 30
-
-[cache]
-enabled = true
-
-[cache.manager_config]
-retain_blocks = 1000
-enable_auto_cleanup = true
-
-[auth]
-enabled = false
-
-[metrics]
-enabled = true
 ```
 
-For a complete configuration with consensus, hedging and scoring options, see `config/example.toml`.
+Environment variables override the file, with two underscores between section and setting, for example `PRISM_SERVER__BIND_PORT=8545`.
 
-### Run the Server
+[config/example.toml](config/example.toml) contains the settings for consensus, hedging, scoring and the rest, and the [configuration reference](https://docs.prismrpc.dev/configuration-reference) explains them all.
 
-Use `cargo make` tasks for a smooth workflow.
-
-```bash
-# Development (pretty logs, admin disabled)
-cargo make run-server-dev
-
-# Production (JSON logs, admin disabled)
-cargo make run-server
-
-# Release mode
-cargo make run-server-release
-
-# With Admin API enabled (port 3031)
-cargo make run-server-admin
-
-# Custom config file
-PRISM_CONFIG=config/myconfig.toml cargo make run-server
-```
-
-The server exposes the following HTTP endpoints
+## Endpoints
 
 | Path | Description |
 |---------|-------------|
-| `POST /` | JSON RPC request, or several as a batch (JSON array) |
-| `GET /health` | Simple health and status information |
-| `GET /metrics` | Prometheus metrics endpoint |
+| `POST /` | JSON-RPC request, or several as a batch (JSON array) |
+| `GET /health` | Status of the server, the providers and the cache |
+| `GET /metrics` | Metrics for Prometheus |
 
-#### Example request using curl
+### Supported methods
 
-```bash
-curl -X POST http://localhost:3030/ \
-  -H "Content-Type: application/json" \
-  -d '{
-    "jsonrpc": "2.0",
-    "method": "eth_blockNumber",
-    "params": [],
-    "id": 1
-  }'
-```
+| | Methods |
+|---|---|
+| **Cached** | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getLogs` |
+| **Sent to a provider** | `eth_blockNumber`, `eth_call`, `eth_chainId`, `eth_estimateGas`, `eth_feeHistory`, `eth_gasPrice`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount`, `eth_maxPriorityFeePerGas`, `eth_sendRawTransaction`, `net_version`, `web3_clientVersion` |
 
-### Cache Status Header
+Other methods get the JSON-RPC error `-32601`. `eth_getLogs` can cover up to 10,000 blocks per request.
 
-Every JSON RPC response includes a cache status header:
+### Cache status header
 
-| Header Value | Description |
+The header `X-Cache-Status` tells where an answer came from:
+
+| Value | Description |
 |--------------|-------------|
-| `X-Cache-Status: FULL` | Complete cache hit |
-| `X-Cache-Status: PARTIAL` | Partial cache hit (e.g. range aware log queries) |
-| `X-Cache-Status: EMPTY` | Cached known empty result |
-| `X-Cache-Status: MISS` | Request served entirely from upstream |
+| `FULL` | Completely from the cache |
+| `PARTIAL` | Partly from the cache, for example a range of logs, or some requests of a batch |
+| `EMPTY` | From the cache, which knows that there are no logs |
+| `MISS` | From a provider |
 
-This helps you understand how Prism behaves for your workload and whether you get the hit rate you expect.
+## Command Line
 
-
-## CLI Tool
-
-Prism includes a separate CLI binary for configuration checks, upstream diagnostics and authentication management.
-
-The CLI lives in the `cli` crate and is usually run through `cargo` or through `cargo make` tasks.
-
-### Common commands
+`prism-cli` checks the configuration and manages API keys. In a clone of the repository, use `cargo run --bin cli --` instead of `prism-cli`.
 
 ```bash
-# validate configuration file
-cargo make cli-config-validate
-
-# print resolved configuration
-cargo make cli-config-show
-
-# test connectivity to all configured upstreams
-cargo make cli-test-upstreams
+prism-cli config validate         # Check the configuration
+prism-cli config show             # Print it, with API keys in URLs hidden
+prism-cli config test-upstreams   # Try to connect to all providers
 ```
 
-When authentication is enabled you can manage API keys through the CLI. The key database is created the first time you start the server or use one of these commands.
+### API keys
 
-### Create a new key
+If `enabled = true` is set under `[auth]`, every request needs an API key in the header `X-API-Key`.
 
 ```bash
-cargo run --bin cli -- auth create \
+prism-cli auth create \
   --name "production-api" \
-  --description "Production service" \
   --rate-limit 100 \
   --refill-rate 10 \
   --daily-limit 100000 \
   --expires-in-days 365 \
   --methods "eth_getLogs,eth_getBlockByNumber"
+
+prism-cli auth list
+prism-cli auth stats --name "production-api" --days 30
+prism-cli auth update-limits --name "production-api" --daily-limit unlimited
+prism-cli auth revoke --name "production-api"
 ```
 
 | Option | Meaning | Default |
@@ -201,81 +170,47 @@ cargo run --bin cli -- auth create \
 
 Clients send the key in the `X-API-Key` header. A request over a limit gets HTTP 429 with the JSON-RPC error `-32005`, a method the key may not use gets HTTP 403 with `-32001`. In a batch, every request counts, and only the requests over the limit fail.
 
-###  List keys
-
-```bash
-cargo run --bin cli -- auth list
-```
-
-### Show the usage of keys
-
-```bash
-cargo run --bin cli -- auth stats --name "production-api" --days 30
-```
-
-### Change limits
-
-```bash
-cargo run --bin cli -- auth update-limits --name "production-api" --daily-limit unlimited
-```
-
-### Revoke a key
-
-```bash
-cargo run --bin cli -- auth revoke --name "production-api"
-```
-
 A running server notices changes made with the CLI after up to a minute.
 
-The name can be used again for a new key. The revoked one is then renamed to `production-api (revoked #12)`, where 12 is its id, and keeps its usage statistics.
+The name of a revoked key can be used again. The revoked one is then renamed to `production-api (revoked #12)`, where 12 is its id, and keeps its usage statistics.
 
->  By default the CLI uses `sqlite://db/auth.db`. You can change this with the `--database` flag or with the `DATABASE_URL` environment variable.
+The keys are stored in `sqlite://db/auth.db`. Use `--database` or the environment variable `DATABASE_URL` for another place.
 
+## Admin UI and API
 
-## Admin API
-
-Prism includes an optional Admin API for monitoring and management. It runs on a **separate HTTP server** (default port: 3031) and is **disabled by default**.
-
-### Enabling the Admin API
-
-The Admin API is disabled by default. To enable it, set `enabled = true` in your configuration:
+Both run on a separate port and are off by default. To turn them on:
 
 ```toml
 [admin]
 enabled = true
-bind_address = "127.0.0.1"  # Localhost only for security
-port = 3031
+admin_token = "your-secure-token"  # At least 16 characters
 ```
 
-Or use the development config with admin enabled:
+Then open `http://localhost:3031/ui/` in a browser and sign in with the `admin_token`, or with an API key with the scope `admin` or `full`. The UI shows how the providers and the cache are doing, and manages providers, alert rules and API keys.
+
+The released binaries and the Docker image contain it. For your own builds, see [ui/README.md](ui/README.md). To leave the API on without the UI, set `ui_enabled = false`.
+
+By default, only the same machine can connect. If Prism runs on another one, use an SSH tunnel instead of opening the port: `ssh -L 3031:localhost:3031 user@your-server`
+
+In Docker, the admin server has to listen on all addresses of the container. Publish its port only on the same machine:
 
 ```bash
-# Start with admin API enabled
-cargo make run-server-admin
-
-# Or use the devnet config (also has admin enabled)
-cargo make run-server-devnet
+docker run -d --name prism -p 3030:3030 -p 127.0.0.1:3031:3031 -v prism-db:/app/db \
+  -e PRISM_ADMIN__ENABLED=true \
+  -e PRISM_ADMIN__BIND_ADDRESS=0.0.0.0 \
+  -e PRISM_ADMIN__ADMIN_TOKEN=your-secure-token \
+  ghcr.io/prismrpc/prism:latest
 ```
 
-### Configuration Options
+> **Warning**: Without an `admin_token` and without API keys, the admin API accepts every request.
 
-```toml
-[admin]
-enabled = false                    # Enable/disable admin API (default: false)
-bind_address = "127.0.0.1"         # Bind address (default: localhost only)
-port = 3031                        # Admin API port (default: 3031)
-instance_name = "prism-node-1"     # Instance identifier for multi-node setups
-admin_token = "your-secure-token"  # Authentication token (required in production)
-prometheus_url = "http://localhost:9090"  # Prometheus server for historical metrics
-rate_limit_max_tokens = 100        # Rate limit bucket size
-rate_limit_refill_rate = 10        # Tokens per second refill rate
-dynamic_upstreams_file = "db/dynamic_upstreams.json"  # Upstreams added via the API are stored here
-alert_rules_file = "db/alert_rules.json"  # Alert rules are stored here
+### API
+
+Send the token in the header `X-Admin-Token`, or an API key in `X-API-Key`:
+
+```bash
+curl -H "X-Admin-Token: your-secure-token" http://localhost:3031/admin/system/status
 ```
-
-### API Endpoints
-
-The Admin API provides the following endpoint groups:
 
 | Group | Endpoints | Description |
 |-------|-----------|-------------|
@@ -288,137 +223,39 @@ The Admin API provides the following endpoint groups:
 | **Logs** | `/admin/logs/*` | Log querying and export |
 | **Config** | `/admin/config/*` | Configuration export and persistence |
 
-### Quick Start
-
-```bash
-# Start server with admin API
-cargo make run-server-admin
-
-# Open Swagger UI for interactive API docs
-open http://localhost:3031/admin/swagger-ui
-
-# Check system health
-curl http://localhost:3031/admin/system/health
-
-# Get system status
-curl http://localhost:3031/admin/system/status
-
-# List all upstreams
-curl http://localhost:3031/admin/upstreams
-
-# Get cache statistics
-curl http://localhost:3031/admin/cache/stats
-```
+The Swagger UI at `http://localhost:3031/admin/swagger-ui` lists all endpoints, and [docs/admin-api/configuration.md](docs/admin-api/configuration.md) all settings.
 
 ### Prometheus Integration
 
-The Admin API can query a Prometheus server for historical metrics. Configure the Prometheus URL:
+Charts over time need a Prometheus server that scrapes `/metrics` of Prism (port 3030). Without it, you see totals since Prism started.
 
 ```toml
 [admin]
-enabled = true
 prometheus_url = "http://localhost:9090"
+prometheus_labels = { instance = "prism-1:3030" }  # Only if it scrapes several Prism servers
 ```
 
-This enables endpoints like:
-- `/admin/metrics/kpis` - Key performance indicators with historical data
-- `/admin/metrics/latency` - Latency percentiles over time
-- `/admin/metrics/request-volume` - Request volume trends
+Without `prometheus_labels`, the numbers of all Prism servers in the same Prometheus are added up.
 
-Prism exposes Prometheus-compatible metrics at `GET /metrics` on the main server (same port as the RPC endpoint, default 3030):
+## Development
 
 ```bash
-# Scrape metrics from Prism
-curl http://localhost:3030/metrics
+cargo make test               # All tests except end-to-end. Needs cargo-nextest
+cargo make pre-commit         # Formatting, lints and tests
+
+cargo make run-server-admin   # Admin API on, with config/development.admin.toml
 ```
 
-Configure Prometheus to scrape this endpoint, then point the Admin API to your Prometheus server to enable historical metric queries.
-
-### Authentication
-
-> **Security Warning**: Always set an `admin_token` in production environments.
-
-For production, configure an admin token:
-
-```toml
-[admin]
-enabled = true
-admin_token = "your-secure-token-here"  # Minimum 16 characters recommended
-```
-
-Or via environment variable:
+The end-to-end tests use a local network of Geth nodes in Docker. They cover failover, reorgs, consensus, the cache and batches:
 
 ```bash
-export PRISM_ADMIN__ADMIN_TOKEN="your-secure-token-here"
-```
-
-Include the token in requests:
-
-```bash
-curl -H "X-Admin-Token: your-secure-token-here" \
-  http://localhost:3031/admin/system/status
-```
-
-If API key authentication is enabled, an API key created with `--scope admin` or `--scope full` works as well, in the `X-API-Key` header. Without a token and without API keys, the admin API accepts every request.
-
-### Makefile Tasks
-
-```bash
-# Start server with admin API (debug build)
-cargo make run-server-admin
-
-# Start server with admin API (release build)
-cargo make run-server-admin-release
-
-# Test admin API endpoints
-cargo make admin-health      # Check health
-cargo make admin-status      # Get system status
-cargo make admin-upstreams   # List upstreams
-cargo make admin-cache-stats # Get cache stats
-cargo make admin-test-all    # Test all major endpoints
-
-# Open Swagger UI
-cargo make admin-swagger
-
-# Run admin API unit tests
-cargo make test-admin
-```
-
-See the [Swagger UI](http://localhost:3031/admin/swagger-ui) for complete API documentation when the server is running.
-
-
-## E2E Testing with Devnet
-
-Prism ships with an end to end test environment built on a local Geth network.
-
-The devnet contains several nodes in a private network and is used to test:
-
-- Upstream routing and failover
-- Cache behavior for blocks and logs
-- Consensus validation across multiple providers
-- Batch request handling
-
-The devnet is controlled through `cargo make` tasks:
-
-```bash
-# Start devnet
 cargo make devnet-start
-
-# Start server
-cargo make run-server-devnet
-
-# Rust based end to end suites
+cargo make run-server-devnet  # In a second terminal
 cargo make e2e-rust
-cargo make e2e-rust-cache
-cargo make e2e-rust-failover
-cargo make e2e-rust-batch
-
-# Stop devnet
 cargo make devnet-stop
 ```
 
-This setup gives you a realistic environment to test failure modes and caching without touching mainnet infrastructure.
-
+[CONTRIBUTING.md](CONTRIBUTING.md) explains the rest, and [docs/](docs/README.md) how Prism works inside.
 
 ## License
 

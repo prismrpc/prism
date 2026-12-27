@@ -14,7 +14,12 @@ use chrono::{DateTime, Utc};
 use lru::LruCache;
 use parking_lot::Mutex;
 use serde::Deserialize;
-use std::{collections::HashMap, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, HashMap},
+    num::NonZeroUsize,
+    sync::Arc,
+    time::Duration,
+};
 use thiserror::Error;
 
 use crate::admin::types::{
@@ -33,6 +38,11 @@ const MAX_TIME_RANGE_SECS: u64 = 365 * 86400;
 /// Escapes a string for use as a label value in double quotes in a `PromQL` query.
 fn escape_label_value(s: &str) -> String {
     s.replace('\\', r"\\").replace('"', "\\\"").replace('\n', r"\n")
+}
+
+/// Returns the condition for a label, for example `instance="prism-1:3030"`.
+fn matcher(label: &str, value: &str) -> String {
+    format!(r#"{label}="{}""#, escape_label_value(value))
 }
 
 /// Errors that can occur when querying Prometheus.
@@ -116,6 +126,9 @@ pub struct PrometheusClient {
 
     /// Cache TTL in seconds.
     cache_ttl: Duration,
+
+    /// Conditions that every query contains, see [`Self::with_labels`].
+    matchers: Vec<String>,
 }
 
 impl PrometheusClient {
@@ -145,7 +158,28 @@ impl PrometheusClient {
             range_cache: new_cache(),
             instant_cache: new_cache(),
             cache_ttl: Duration::from_secs(PROMETHEUS_CACHE_TTL_SECS),
+            matchers: Vec::new(),
         })
+    }
+
+    /// Only uses time series with these labels. Without them, the numbers of all Prism servers in
+    /// this Prometheus are added up.
+    #[must_use]
+    pub fn with_labels(mut self, labels: &BTreeMap<String, String>) -> Self {
+        self.matchers = labels.iter().map(|(label, value)| matcher(label, value)).collect();
+        self
+    }
+
+    /// Returns the selector for the time series of a metric that belong to this server and meet
+    /// this condition.
+    fn series(&self, metric: &str, condition: Option<&str>) -> String {
+        let conditions: Vec<_> =
+            condition.into_iter().chain(self.matchers.iter().map(String::as_str)).collect();
+        if conditions.is_empty() {
+            metric.to_string()
+        } else {
+            format!("{metric}{{{}}}", conditions.join(","))
+        }
     }
 
     /// Queries Prometheus for a range of time-series data.
@@ -318,15 +352,16 @@ impl PrometheusClient {
         Ok(distribution)
     }
 
-    /// Returns how many requests each method had, for the time series with this selector.
+    /// Returns how many requests each method had, for the time series that meet this condition.
     async fn query_requests_by_method(
         &self,
-        selector: &str,
+        condition: Option<&str>,
         time_range: Duration,
     ) -> Result<Vec<RequestMethodData>, PrometheusError> {
         // Note: metric name is "rpc_requests_total" (exported by MetricsCollector)
         let query = format!(
-            "sum by (method) (increase(rpc_requests_total{selector}[{}s]))",
+            "sum by (method) (increase({}[{}s]))",
+            self.series("rpc_requests_total", condition),
             time_range.as_secs()
         );
         let distribution = self.query_distribution(&query, "method", "unknown").await?;
@@ -354,10 +389,10 @@ impl PrometheusClient {
 
         // Query the rate of RPC requests per second
         // Note: metric name is "rpc_requests_total" (exported by MetricsCollector)
-        let query = "sum(rate(rpc_requests_total[5m]))";
+        let query = format!("sum(rate({}[5m]))", self.series("rpc_requests_total", None));
         let step = Self::calculate_step(time_range);
 
-        self.query_range(query, start, end, &step).await
+        self.query_range(&query, start, end, &step).await
     }
 
     /// Gets latency percentiles over the specified time range.
@@ -379,26 +414,26 @@ impl PrometheusClient {
 
         // Query histogram quantiles for p50, p95, p99
         // Note: metric name is "rpc_request_duration_seconds" (exported by MetricsCollector)
-        self.query_latency_percentiles("", start, end, &step).await
+        self.query_latency_percentiles(None, start, end, &step).await
     }
 
     /// Queries the 50th, 95th and 99th percentile of the latency.
     ///
-    /// `selector` limits the time series, for example `{upstream="name"}`. Buckets of all methods
+    /// `condition` limits the time series, for example `upstream="name"`. Buckets of all methods
     /// and upstreams are added up first, because percentiles cannot be combined afterwards.
     async fn query_latency_percentiles(
         &self,
-        selector: &str,
+        condition: Option<&str>,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
         step: &str,
     ) -> Result<Vec<LatencyDataPoint>, PrometheusError> {
         let mut merged: HashMap<String, LatencyDataPoint> = HashMap::new();
+        let buckets = self.series("rpc_request_duration_seconds_bucket", condition);
 
         for quantile in ["0.50", "0.95", "0.99"] {
-            let query = format!(
-                "histogram_quantile({quantile}, sum by (le) (rate(rpc_request_duration_seconds_bucket{selector}[5m])))"
-            );
+            let query =
+                format!("histogram_quantile({quantile}, sum by (le) (rate({buckets}[5m])))");
             for point in self.query_range(&query, start, end, step).await? {
                 let entry = merged.entry(point.timestamp.clone()).or_insert_with(|| {
                     LatencyDataPoint { timestamp: point.timestamp, p50: 0.0, p95: 0.0, p99: 0.0 }
@@ -441,9 +476,8 @@ impl PrometheusClient {
 
         // Query histogram quantiles for p50, p95, p99 filtered by upstream label
         // Note: metric name is "rpc_request_duration_seconds" (exported by MetricsCollector)
-        let escaped_upstream = escape_label_value(upstream);
-        let selector = format!(r#"{{upstream="{escaped_upstream}"}}"#);
-        self.query_latency_percentiles(&selector, start, end, &step).await
+        let condition = matcher("upstream", upstream);
+        self.query_latency_percentiles(Some(&condition), start, end, &step).await
     }
 
     /// Gets cache hit rate over the specified time range.
@@ -466,7 +500,8 @@ impl PrometheusClient {
         // Query cache hit/miss rates
         // Note: metric names are "rpc_cache_hits_total" and "rpc_cache_misses_total" (exported by
         // MetricsCollector) We calculate: hits / (hits + misses) * 100
-        let rate = |metric: &str| format!("(sum(rate({metric}[5m])) or vector(0))");
+        let rate =
+            |metric: &str| format!("(sum(rate({}[5m])) or vector(0))", self.series(metric, None));
         let hits = rate("rpc_cache_hits_total");
         let partial = rate("rpc_partial_cache_fulfillments_total");
         let misses = rate("rpc_cache_misses_total");
@@ -525,7 +560,8 @@ impl PrometheusClient {
         // Query error counts by type
         // Note: metric name is "rpc_upstream_errors_by_type_total" (exported by MetricsCollector)
         let query = format!(
-            r"sum by (error_type) (increase(rpc_upstream_errors_by_type_total[{}s]))",
+            "sum by (error_type) (increase({}[{}s]))",
+            self.series("rpc_upstream_errors_by_type_total", None),
             time_range.as_secs()
         );
         let distribution = self.query_distribution(&query, "error_type", "Unknown").await?;
@@ -552,7 +588,7 @@ impl PrometheusClient {
         &self,
         time_range: Duration,
     ) -> Result<Vec<RequestMethodData>, PrometheusError> {
-        self.query_requests_by_method("", time_range).await
+        self.query_requests_by_method(None, time_range).await
     }
 
     /// Gets request distribution by method for a specific upstream over the specified time range.
@@ -570,8 +606,8 @@ impl PrometheusClient {
         upstream: &str,
         time_range: Duration,
     ) -> Result<Vec<RequestMethodData>, PrometheusError> {
-        let selector = format!(r#"{{upstream="{}"}}"#, escape_label_value(upstream));
-        self.query_requests_by_method(&selector, time_range).await
+        let condition = matcher("upstream", upstream);
+        self.query_requests_by_method(Some(&condition), time_range).await
     }
 
     /// Gets hedging statistics over the specified time range.
@@ -589,19 +625,16 @@ impl PrometheusClient {
     ) -> Result<HedgingStats, PrometheusError> {
         let time_secs = time_range.as_secs();
 
-        // Query total hedged requests
-        let hedged_query = format!("sum(increase(rpc_hedged_requests_total[{time_secs}s]))");
+        let total = |metric: &str, condition: Option<&str>| {
+            format!("sum(increase({}[{time_secs}s]))", self.series(metric, condition))
+        };
+        let wins = |kind: &str| total("rpc_hedge_wins_total", Some(&matcher("type", kind)));
 
-        // Query primary wins
-        let primary_wins_query =
-            format!("sum(increase(rpc_hedge_wins_total{{type=\"primary\"}}[{time_secs}s]))");
-
-        // Query hedged wins
-        let hedged_wins_query =
-            format!("sum(increase(rpc_hedge_wins_total{{type=\"hedged\"}}[{time_secs}s]))");
-
-        // Query hedge skipped (triggers that didn't result in hedge)
-        let skipped_query = format!("sum(increase(rpc_hedge_skipped_total[{time_secs}s]))");
+        let hedged_query = total("rpc_hedged_requests_total", None);
+        let primary_wins_query = wins("primary");
+        let hedged_wins_query = wins("hedged");
+        // Triggers that did not result in a hedge
+        let skipped_query = total("rpc_hedge_skipped_total", None);
 
         // Execute queries
         let hedged_requests = self.query_instant(&hedged_query).await?;
@@ -780,6 +813,48 @@ mod tests {
             "((sum(rate(rpc_cache_hits_total[5m])) or vector(0)) - {partial}) / "
         )));
         assert!(queries[5].starts_with(&format!("{partial} / ")));
+    }
+
+    #[tokio::test]
+    async fn test_queries_contain_the_labels_of_this_server() {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+        let answer = move |axum::extract::Query(params): axum::extract::Query<
+            HashMap<String, String>,
+        >| async move {
+            recorded.lock().push(params["query"].clone());
+            axum::Json(serde_json::json!({"status": "success", "data": {"result": []}}))
+        };
+        let app = axum::Router::new()
+            .route("/api/v1/query", axum::routing::get(answer.clone()))
+            .route("/api/v1/query_range", axum::routing::get(answer));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let labels = [("job", "prism"), ("instance", "a\"b:3030")];
+        let labels = labels.map(|(label, value)| (label.to_string(), value.to_string())).into();
+        let client = PrometheusClient::new(url).unwrap().with_labels(&labels);
+        let hour = Duration::from_secs(3600);
+        client.get_request_rate(hour).await.unwrap();
+        client.get_latency_percentiles(hour).await.unwrap();
+        client.get_upstream_latency_percentiles("node", hour).await.unwrap();
+        client.get_cache_hit_rate(hour).await.unwrap();
+        client.get_error_distribution(hour).await.unwrap();
+        client.get_request_by_method(hour).await.unwrap();
+        client.get_upstream_request_by_method("node", hour).await.unwrap();
+        client.get_hedging_stats(hour).await.unwrap();
+
+        let queries = queries.lock();
+        let own = r#"instance="a\"b:3030",job="prism"}["#;
+        assert_eq!(queries[0], format!("sum(rate(rpc_requests_total{{{own}5m]))"));
+        assert!(queries.contains(&format!(
+            r#"sum by (method) (increase(rpc_requests_total{{upstream="node",{own}3600s]))"#
+        )));
+        assert_eq!(queries.len(), 17);
+        for query in queries.iter() {
+            assert_eq!(query.matches('[').count(), query.matches(own).count(), "{query}");
+        }
     }
 
     #[tokio::test]

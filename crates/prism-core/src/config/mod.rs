@@ -46,7 +46,7 @@ use crate::{
 };
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tracing::{error, warn};
 
 /// HTTP server configuration settings.
@@ -226,6 +226,16 @@ pub struct AdminConfig {
     #[serde(default)]
     pub prometheus_url: Option<String>,
 
+    /// Labels that this server has in Prometheus, for example `instance = "prism-1:3030"`.
+    /// Necessary if Prometheus has the metrics of several Prism servers. Otherwise the admin API
+    /// adds up their numbers.
+    #[serde(default)]
+    pub prometheus_labels: BTreeMap<String, String>,
+
+    /// Whether the admin server also has the admin UI, at `/ui/`. Defaults to `true`.
+    #[serde(default = "default_ui_enabled")]
+    pub ui_enabled: bool,
+
     /// Optional admin authentication token.
     /// If `Some(token)`, admin API requests must include the `X-Admin-Token` header with a
     /// matching value, or an API key with admin scope if API keys are enabled.
@@ -276,6 +286,10 @@ fn default_admin_bind_address() -> String {
 
 fn default_admin_port() -> u16 {
     3031
+}
+
+fn default_ui_enabled() -> bool {
+    true
 }
 
 fn default_instance_name() -> String {
@@ -472,6 +486,8 @@ impl Default for AdminConfig {
             port: default_admin_port(),
             instance_name: default_instance_name(),
             prometheus_url: None,
+            prometheus_labels: BTreeMap::new(),
+            ui_enabled: default_ui_enabled(),
             admin_token: None,
             rate_limit_max_tokens: default_rate_limit_max_tokens(),
             rate_limit_refill_rate: default_rate_limit_refill_rate(),
@@ -721,6 +737,14 @@ impl AppConfig {
             );
         }
 
+        for label in self.admin.prometheus_labels.keys() {
+            let is_valid = !label.starts_with(|c: char| c.is_ascii_digit()) &&
+                label.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            if label.is_empty() || !is_valid {
+                return Err(format!("'{label}' in admin.prometheus_labels is not a label name"));
+            }
+        }
+
         // Validate admin token is not empty if set
         if let Some(ref token) = self.admin.admin_token {
             if token.trim().is_empty() {
@@ -911,6 +935,34 @@ mod tests {
 
         config.admin.admin_token = Some(" ".to_string());
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn test_admin_ui_settings() {
+        let read = |toml: &str| {
+            let toml = format!(
+                "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\n\
+                 https_url = \"https://example.com\"\n[admin]\n{toml}"
+            );
+            let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+            std::io::Write::write_all(&mut file, toml.as_bytes()).unwrap();
+            AppConfig::from_file(file.path()).unwrap()
+        };
+        let config = read("");
+        assert!(config.admin.ui_enabled);
+        assert!(config.admin.prometheus_labels.is_empty());
+
+        let config =
+            read("ui_enabled = false\nprometheus_labels = { instance = \"prism-1:3030\" }");
+        assert!(!config.admin.ui_enabled);
+        assert_eq!(config.admin.prometheus_labels["instance"], "prism-1:3030");
+        assert_eq!(config.validate(), Ok(()));
+
+        for label in ["a-b", "1a", "a\"} or x{b", ""] {
+            let mut config = config.clone();
+            config.admin.prometheus_labels.insert(label.to_string(), "x".to_string());
+            assert!(config.validate().is_err(), "{label}");
+        }
     }
 
     #[test]

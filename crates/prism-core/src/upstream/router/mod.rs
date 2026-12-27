@@ -106,7 +106,7 @@ impl RoutingContext {
     ///
     /// The exception are logs of a block that exists: an empty list would look like a block without
     /// logs. The upstreams get a moment to catch up, and if none of them does, the result is empty.
-    /// [`Self::unavailable_error`] is the error for this case.
+    /// `unavailable_error` is the error for this case.
     ///
     /// Upstreams that should be avoided at the moment come last.
     pub async fn get_capable_upstreams(
@@ -217,6 +217,41 @@ impl RoutingContext {
             .zip(have_block)
             .filter_map(|(u, has)| has.then_some(u))
             .collect()
+    }
+
+    /// Returns the newest block that a healthy upstream is known to have.
+    ///
+    /// It is never above the chain tip: a reorg lowers the tip at once, but the known heights only
+    /// with the next health check.
+    async fn newest_available_block(&self) -> u64 {
+        let upstreams = self.load_balancer.get_healthy_upstreams().await;
+        let heights = join_all(upstreams.iter().map(|upstream| upstream.known_height())).await;
+        heights.into_iter().max().unwrap_or(0).min(self.chain_state.current_tip())
+    }
+
+    /// Returns the newest block that a healthy upstream has, if this response is about the newest
+    /// block and contains an older one because the upstream that answered lags behind.
+    pub(super) async fn newer_block(
+        &self,
+        request: &JsonRpcRequest,
+        response: &JsonRpcResponse,
+    ) -> Option<u64> {
+        if !asks_for_head(request) {
+            return None;
+        }
+        let answer = extract_block_number(request, response)?;
+        let newest = self.newest_available_block().await;
+        if newest <= answer {
+            return None;
+        }
+        tracing::debug!(
+            upstream = response.serving_upstream.as_deref().unwrap_or("unknown"),
+            method = %request.method,
+            answer,
+            newest,
+            "upstream lags behind, another one has a newer block"
+        );
+        Some(newest)
     }
 
     /// Checks if any healthy upstreams are available.

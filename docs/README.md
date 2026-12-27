@@ -207,7 +207,7 @@ See [config.md](components/config/config.md) for complete configuration referenc
 
 ### Cached Methods (with specialized handlers)
 - `eth_getBlockByHash` - Block cache
-- `eth_getBlockByNumber` - Block cache with hot window
+- `eth_getBlockByNumber` - Block cache with hot window. `latest` is the newest block that any healthy provider is known to have. See [Newest Block](components/upstream/upstream_router.md#newest-block)
 - `eth_getLogs` - Log cache with partial-range support
 - `eth_getTransactionByHash` - Transaction cache
 - `eth_getTransactionReceipt` - Transaction cache with resolved logs
@@ -215,7 +215,7 @@ See [config.md](components/config/config.md) for complete configuration referenc
 ### Forwarded Methods (no caching)
 - `net_version`
 - `web3_clientVersion`
-- `eth_blockNumber`
+- `eth_blockNumber` - Raised to the newest block that any healthy provider is known to have. See [Newest Block](components/upstream/upstream_router.md#newest-block)
 - `eth_chainId`
 - `eth_gasPrice`
 - `eth_getBalance`

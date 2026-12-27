@@ -112,11 +112,42 @@ jobs:
             Each binary archive has a corresponding `.sha256` file for verification.
 
   # ---------------------------------------------------------------------------
+  # Build Admin UI (once, all binaries contain the same files)
+  # ---------------------------------------------------------------------------
+  build-ui:
+    name: Build Admin UI
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build
+        run: npm ci && npm run build
+
+      - name: Upload UI
+        uses: actions/upload-artifact@v4
+        with:
+          name: admin-ui
+          path: ui/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  # ---------------------------------------------------------------------------
   # Build Release Binaries
   # ---------------------------------------------------------------------------
   build-binaries:
     name: Build ${{ matrix.name }}
-    needs: get-version
+    needs: [get-version, build-ui]
     strategy:
       fail-fast: false
       matrix:
@@ -193,8 +224,21 @@ jobs:
           echo '[target.aarch64-unknown-linux-gnu]' >> .cargo/config.toml
           echo 'linker = "aarch64-linux-gnu-gcc"' >> .cargo/config.toml
 
+      # The server is built with the files in this folder
+      - name: Download UI
+        uses: actions/download-artifact@v4
+        with:
+          name: admin-ui
+          path: ui/dist
+
+      - name: Check that the UI is there
+        shell: bash
+        run: test -f ui/dist/index.html
+
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }} --bin server --bin cli
+        env:
+          GIT_COMMIT: ${{ github.sha }}
+        run: BUILD_DATE=$(date -u +%F) cargo build --release --target ${{ matrix.target }} --bin server --bin cli
 
       - name: Create archive
         shell: bash
@@ -266,12 +310,19 @@ jobs:
         id: platform
         run: echo "name=$(echo '${{ matrix.platform }}' | tr '/' '-')" >> $GITHUB_OUTPUT
 
+      - name: Get build date
+        id: date
+        run: echo "date=$(date -u +%F)" >> $GITHUB_OUTPUT
+
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.date.outputs.date }}
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=${{ needs.get-version.outputs.dry_run != 'true' }},name-canonical=true,push=${{ needs.get-version.outputs.dry_run != 'true' }}
           cache-from: type=gha,scope=${{ steps.platform.outputs.name }}
           cache-to: type=gha,mode=max,scope=${{ steps.platform.outputs.name }}

@@ -1,13 +1,10 @@
-<svg width="64" height="64" viewBox="0 0 48 48" xmlns="http://www.w3.org/2000/svg">
-  <polygon
-    points="24,4 44,40 4,40"
-    fill="none"
-    stroke="#06b6d4"
-    stroke-width="2"
-  />
-  <polygon
-    points="24,12 36,36 12,36"
-    fill="#06b6d4"
-    fill-opacity="0.1"
-  />
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+  <clipPath id="a"><path d="M24 4 47 44H1Z"/></clipPath>
+  <g clip-path="url(#a)">
+    <path fill="#1b1035" d="M0 0h48v48H0z"/>
+    <path fill="#3a35c9" d="M0 0h13v48H0z"/>
+    <path fill="#1fa3b8" d="M13 0h8v48h-8z"/>
+    <path fill="#f0cf2e" d="M26 0h8v48h-8z"/>
+    <path fill="#d8352a" d="M34 0h14v48H34z"/>
+  </g>
 </svg>
