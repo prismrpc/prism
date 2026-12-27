@@ -11,7 +11,10 @@ use prism_core::{
     upstream::{ConsensusConfig, DisputeBehavior, UpstreamManager, UpstreamManagerBuilder},
 };
 use serde_json::{json, Value};
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 const MISS: Option<CacheStatus> = Some(CacheStatus::Miss);
 const PARTIAL: Option<CacheStatus> = Some(CacheStatus::Partial);
@@ -113,6 +116,15 @@ impl Provider {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { url, requests }
+    }
+
+    fn requests(&self, method: &str) -> usize {
+        self.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|request| *request == method)
+            .count()
     }
 }
 
@@ -364,4 +376,28 @@ async fn a_changed_configuration_applies_to_the_cache() {
     assert_eq!(setup.statuses(&[&request, &request]).await, [MISS, MISS]);
     setup.upstreams.update_consensus_config(ConsensusConfig::default()).await;
     assert_eq!(setup.statuses(&[&request, &request]).await, [MISS, FULL]);
+}
+
+/// Only as many providers as consensus needs are asked if they have a new block.
+#[tokio::test]
+async fn enough_providers_with_a_new_block_do_not_wait_for_others() {
+    let request = ("eth_getBlockByNumber", json!([format!("{TIP:#x}"), false]));
+    let setup = Setup::new(&["0xaa", "0xaa", "0xaa"], consensus(&METHODS)).await;
+    let hanging = Provider::at_height("0xaa", 0).await;
+    setup.upstreams.add_upstream(UpstreamConfig {
+        name: "hanging".into(),
+        url: hanging.url.clone(),
+        ..UpstreamConfig::default()
+    });
+    let start = Instant::now();
+    setup.call(&request).await;
+    assert!(start.elapsed() < Duration::from_millis(500), "took {:?}", start.elapsed());
+    assert_eq!(hanging.requests("eth_blockNumber"), 0);
+
+    // With two, a third one is worth a short wait, but not more
+    setup.upstreams.remove_upstream("provider-2");
+    let start = Instant::now();
+    setup.call(&request).await;
+    assert!(start.elapsed() < Duration::from_millis(1500), "took {:?}", start.elapsed());
+    assert_eq!(hanging.requests("eth_blockNumber"), 1);
 }

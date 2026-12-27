@@ -63,11 +63,7 @@ impl SmartRouter {
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        let mut capable_upstreams = ctx.get_capable_upstreams(request).await;
-        // One upstream that has the block is not enough here
-        let known = Self::names(&capable_upstreams);
-        capable_upstreams.extend(ctx.find_other_upstreams(request, &known).await);
-
+        let capable_upstreams = ctx.get_upstreams_for_consensus(request).await;
         if capable_upstreams.is_empty() {
             return Err(ctx.unavailable_error(request).await);
         }

@@ -238,7 +238,7 @@ impl ConsensusEngine {
     ///
     /// Returns only upstreams that are available for consensus queries.
     /// Optimized to avoid intermediate allocations by checking sit-out status inline.
-    async fn filter_available_upstreams(
+    pub(crate) async fn filter_available_upstreams(
         &self,
         upstreams: Vec<Arc<UpstreamEndpoint>>,
     ) -> Vec<Arc<UpstreamEndpoint>> {
