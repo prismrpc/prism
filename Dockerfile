@@ -34,6 +34,8 @@ COPY rust-toolchain.toml ./
 COPY crates/ ./crates/
 # Compiled into the binaries, which create the API key database with it
 COPY db/init.sql ./db/init.sql
+# Compiled into prism-cli, which writes it with "config generate"
+COPY config/example.toml ./config/example.toml
 
 # Fetch dependencies (cached unless Cargo.toml changes)
 RUN cargo fetch
