@@ -64,14 +64,14 @@ impl SmartRouter {
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        let capable_upstreams = ctx.get_upstreams_for_consensus(request).await;
+        let (capable_upstreams, unchecked) = ctx.get_upstreams_for_consensus(request).await;
         if capable_upstreams.is_empty() {
             return Err(ctx.unavailable_error(request).await);
         }
 
         // From before the request, because an upstream could catch up in the meantime
-        let mut heights = HashMap::with_capacity(capable_upstreams.len());
-        for upstream in &capable_upstreams {
+        let mut heights = HashMap::with_capacity(capable_upstreams.len() + unchecked.len());
+        for upstream in capable_upstreams.iter().chain(&unchecked) {
             let name = Arc::clone(&upstream.config().name);
             heights.insert(name, upstream.get_health().await.latest_block);
         }
@@ -83,7 +83,12 @@ impl SmartRouter {
 
         let result = ctx
             .consensus_engine
-            .execute_consensus(Arc::new(request.clone()), capable_upstreams, &ctx.scoring_engine)
+            .execute_with_reserves(
+                Arc::new(request.clone()),
+                capable_upstreams,
+                unchecked,
+                &ctx.scoring_engine,
+            )
             .await?;
 
         // The group of the selected response comes first

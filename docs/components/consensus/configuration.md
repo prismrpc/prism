@@ -68,6 +68,8 @@ The next healthy upstreams are reserves, as many as `max_count` again. They are 
 - One for each upstream that has not answered after a quarter of `timeout_seconds`, and again after each further quarter
 - If all have answered without a consensus, as many as are missing for `min_count`, at least one. This is repeated until there is a consensus or no reserve is left. It does not happen for estimates, because they always differ, and not if the request itself is invalid
 
+If Prism does not know yet that a reserve has the requested block, it first asks for its height. One without the block does not get the request and does not count, and the next one is asked.
+
 All of them share the one limit of `timeout_seconds`. With `failure_behavior = "ReturnError"`, no reserves are asked.
 
 The upstreams are asked in the order of the configuration, or of their score if `[scoring]` is enabled. New ones without a score come first then, so that they get one. Upstreams that reported a rate limit or a timeout shortly before come last.

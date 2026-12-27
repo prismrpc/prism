@@ -229,38 +229,39 @@ impl RoutingContext {
     /// enough here. So if fewer than `max_count` can take part, the others are asked if they have
     /// it, until there are enough. Once there are `min_count`, this does not take longer than
     /// [`FURTHER_UPSTREAMS_WAIT`].
+    ///
+    /// The second list contains the healthy upstreams that may have the block as well, but that did
+    /// not have to be asked, or have not answered yet.
     pub(super) async fn get_upstreams_for_consensus(
         &self,
         request: &JsonRpcRequest,
-    ) -> Vec<Arc<UpstreamEndpoint>> {
+    ) -> (Vec<Arc<UpstreamEndpoint>>, Vec<Arc<UpstreamEndpoint>>) {
         let mut upstreams = self.get_capable_upstreams(request).await;
         let Some(block) = extract_requested_block(request) else {
-            return upstreams;
+            return (upstreams, Vec::new());
         };
         let engine = &self.consensus_engine;
         let config = engine.get_config().await;
         let known = engine.filter_available_upstreams(upstreams.clone()).await.len();
-        if known >= config.max_count {
-            return upstreams;
-        }
-
         let mut others = self.load_balancer.get_healthy_upstreams().await;
         others.retain(|other| !upstreams.iter().any(|upstream| Arc::ptr_eq(upstream, other)));
+        let others = engine.filter_available_upstreams(others).await;
+        if known >= config.max_count {
+            return (upstreams, others);
+        }
+
         // In tasks, so that the answers after that are recorded as well
-        let mut checks: FuturesUnordered<_> = engine
-            .filter_available_upstreams(others)
-            .await
-            .into_iter()
+        let mut checks: FuturesUnordered<_> = others
+            .iter()
             .enumerate()
             .map(|(index, upstream)| {
-                tokio::spawn(
-                    async move { upstream.has_block(block).await.then_some((index, upstream)) },
-                )
+                let upstream = Arc::clone(upstream);
+                tokio::spawn(async move { (index, upstream.has_block(block).await) })
             })
             .collect();
 
         let deadline = Instant::now() + FURTHER_UPSTREAMS_WAIT;
-        let mut found = Vec::new();
+        let (mut found, mut without_block) = (Vec::new(), Vec::new());
         while known + found.len() < config.max_count {
             let check = if known + found.len() < config.min_count {
                 checks.next().await
@@ -268,14 +269,21 @@ impl RoutingContext {
                 timeout_at(deadline, checks.next()).await.ok().flatten()
             };
             match check {
-                Some(Ok(Some(upstream))) => found.push(upstream),
-                Some(_) => {}
+                Some(Ok((index, true))) => found.push(index),
+                Some(Ok((index, false))) => without_block.push(index),
+                Some(Err(_)) => {}
                 None => break,
             }
         }
-        found.sort_by_key(|(index, _)| *index);
-        upstreams.extend(found.into_iter().map(|(_, upstream)| upstream));
-        upstreams
+        let mut unchecked = Vec::new();
+        for (index, upstream) in others.into_iter().enumerate() {
+            if found.contains(&index) {
+                upstreams.push(upstream);
+            } else if !without_block.contains(&index) {
+                unchecked.push(upstream);
+            }
+        }
+        (upstreams, unchecked)
     }
 
     /// Returns the newest block that a healthy upstream is known to have.

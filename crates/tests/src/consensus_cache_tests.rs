@@ -475,3 +475,36 @@ async fn ignored_fields_are_not_cached_for_other_methods() {
         assert_eq!(setup.statuses(&[&with, &with, &transaction]).await, [MISS, FULL, FULL]);
     }
 }
+
+/// Which providers have a new block is only checked for as many as are needed.
+#[tokio::test]
+async fn providers_with_an_unknown_height_are_reserves() {
+    let request = ("eth_getBlockByNumber", json!([format!("{TIP:#x}"), false]));
+    let config = |max_count: usize| ConsensusConfig {
+        max_count,
+        dispute_behavior: DisputeBehavior::RejectConflicts,
+        ..consensus(&METHODS)
+    };
+
+    let setup = Setup::new(&["0xaa", "0xbb", "0xcc"], config(3)).await;
+    let behind = Provider::at_height("0xaa", TIP - 1).await;
+    let (current, last) = (Provider::start("0xbb").await, Provider::start("0xbb").await);
+    for (name, provider) in [("behind", &behind), ("current", &current), ("last", &last)] {
+        setup.add_unchecked(name, provider);
+    }
+    let (answer, _) = setup.call(&request).await;
+    assert!(answer.contains("0xbb"), "{answer}");
+    assert_eq!((behind.requests("eth_blockNumber"), behind.requests(request.0)), (1, 0));
+    assert_eq!((current.requests("eth_blockNumber"), current.requests(request.0)), (1, 1));
+    assert_eq!((last.requests("eth_blockNumber"), last.requests(request.0)), (0, 0));
+
+    // Those without the block do not count for the limit of two times `max_count`
+    let setup = Setup::new(&["0xaa", "0xbb"], config(2)).await;
+    for index in 0..5 {
+        setup.add_unchecked(&format!("behind-{index}"), &behind);
+    }
+    setup.add_unchecked("other", &Provider::start("0xcc").await);
+    setup.add_unchecked("current", &current);
+    let (answer, _) = setup.call(&request).await;
+    assert!(answer.contains("0xbb"), "{answer}");
+}

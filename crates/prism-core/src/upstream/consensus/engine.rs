@@ -379,6 +379,18 @@ impl ConsensusEngine {
         upstreams: Vec<Arc<UpstreamEndpoint>>,
         scoring_engine: &Arc<ScoringEngine>,
     ) -> Result<ConsensusResult, UpstreamError> {
+        self.execute_with_reserves(request, upstreams, Vec::new(), scoring_engine).await
+    }
+
+    /// Like [`Self::execute_consensus`], with further upstreams that may not have the requested
+    /// block. They are the last reserves, and only then asked if they have it.
+    pub(crate) async fn execute_with_reserves(
+        &self,
+        request: Arc<JsonRpcRequest>,
+        upstreams: Vec<Arc<UpstreamEndpoint>>,
+        unchecked: Vec<Arc<UpstreamEndpoint>>,
+        scoring_engine: &Arc<ScoringEngine>,
+    ) -> Result<ConsensusResult, UpstreamError> {
         let start = Instant::now();
         // Clone config immediately to release lock before any async operations.
         // This prevents blocking config updates during long-running consensus queries
@@ -434,15 +446,21 @@ impl ConsensusEngine {
                 LowParticipantsBehavior::AcceptAvailable => {}
             }
         }
-        let upstreams = Self::by_preference(upstreams, scoring_engine);
+        let mut upstreams = Self::by_preference(upstreams, scoring_engine);
+        let checked = upstreams.len();
+        if !only_leader {
+            let unchecked = self.filter_available_upstreams(unchecked).await;
+            upstreams.extend(Self::by_preference(unchecked, scoring_engine));
+        }
 
         debug!(
             method = %request.method,
-            upstream_count = upstreams.len().min(config.max_count),
+            upstream_count = checked.min(config.max_count),
             "executing consensus query"
         );
 
-        let results = Self::query_upstreams(&request, &upstreams, scoring_engine, &config).await;
+        let results =
+            Self::query_upstreams(&request, &upstreams, checked, scoring_engine, &config).await;
         let mut result = self
             .decide(&request, &upstreams, results, config, only_leader, scoring_engine)
             .await?;
@@ -594,13 +612,18 @@ impl ConsensusEngine {
     /// could decide the result if there is no agreement after all answers. More answers do not help
     /// if any failure is an error, or if each upstream has its own answer, see [`is_estimate`].
     ///
+    /// Only the first `checked` upstreams are known to have the requested block. The others are
+    /// asked for it before they get the request. If they do not have it, the next one is asked, and
+    /// they do not count.
+    ///
     /// Waits for all answers, but not longer than the configured timeout, and only for
     /// [`STRAGGLER_WAIT`] once the missing answers cannot change the result anymore. The result is
     /// `None` for upstreams that did not answer by then. It has the order of the upstreams, and
-    /// ends with the last one that was asked.
+    /// only contains those that were asked.
     async fn query_upstreams(
         request: &Arc<JsonRpcRequest>,
         upstreams: &[Arc<UpstreamEndpoint>],
+        checked: usize,
         scoring_engine: &Arc<ScoringEngine>,
         config: &ConsensusConfig,
     ) -> Vec<Option<(Arc<str>, Result<JsonRpcResponse, UpstreamError>)>> {
@@ -610,23 +633,35 @@ impl ConsensusEngine {
         let part = (timeout / PARTS_OF_TIMEOUT).max(Duration::from_millis(1));
         let mut replace_silent = tokio::time::interval(part);
         replace_silent.tick().await; // The first tick is immediate
-        let upstreams = &upstreams[..upstreams.len().min(config.max_count * MAX_ROUNDS)];
+        let requested_block = extract_requested_block(request);
 
         let mut queries = JoinSet::new();
         let mut results = Vec::with_capacity(upstreams.len());
-        let ask = |count: usize, queries: &mut JoinSet<_>, results: &mut Vec<_>| {
-            for upstream in upstreams.iter().skip(results.len()).take(count) {
+        let mut without_block = Vec::new();
+        let ask = |count: usize,
+                   without_block: &[usize],
+                   queries: &mut JoinSet<_>,
+                   results: &mut Vec<_>| {
+            let limit = config.max_count * MAX_ROUNDS + without_block.len();
+            for upstream in upstreams.iter().take(limit).skip(results.len()).take(count) {
                 let index = results.len();
                 results.push(None);
                 let request = Arc::clone(request);
                 let upstream = Arc::clone(upstream);
                 let scoring_engine = Arc::clone(scoring_engine);
+                let unknown_block = requested_block.filter(|_| index >= checked);
                 queries.spawn(async move {
-                    (index, Self::query_upstream(&upstream, &request, &scoring_engine).await)
+                    if let Some(block) = unknown_block {
+                        if !upstream.has_block(block).await {
+                            return (index, None);
+                        }
+                    }
+                    let result = Self::query_upstream(&upstream, &request, &scoring_engine).await;
+                    (index, Some(result))
                 });
             }
         };
-        ask(config.max_count, &mut queries, &mut results);
+        ask(config.max_count.min(checked), &without_block, &mut queries, &mut results);
 
         let mut votes = quorum::Votes::new(config, &request.method);
         // With `ReturnError`, every missing answer can still turn the result into an error
@@ -642,14 +677,17 @@ impl ConsensusEngine {
                 () = tokio::time::sleep_until(deadline) => break,
                 _ = replace_silent.tick() => {
                     if accepts_failures && !votes.is_decided(queries.len()) {
-                        ask(queries.len(), &mut queries, &mut results);
+                        ask(queries.len(), &without_block, &mut queries, &mut results);
                     }
                     continue;
                 }
             };
 
             let mut has_failed = false;
-            if let Ok((index, result)) = finished {
+            if let Ok((index, None)) = finished {
+                without_block.push(index);
+                has_failed = true;
+            } else if let Ok((index, Some(result))) = finished {
                 match &result {
                     Ok(response) => votes.add(response),
                     Err(e) => {
@@ -673,7 +711,7 @@ impl ConsensusEngine {
             if queries.is_empty() && !is_estimate(&request.method) {
                 more = more.max(votes.missing_for_agreement());
             }
-            ask(more, &mut queries, &mut results);
+            ask(more, &without_block, &mut queries, &mut results);
         }
 
         if !queries.is_empty() {
@@ -686,7 +724,10 @@ impl ConsensusEngine {
         // The other queries end by their own timeout. Without this they would be cancelled, and
         // nothing would notice that these upstreams do not answer.
         queries.detach_all();
-        results
+        let asked = results.into_iter().enumerate();
+        asked
+            .filter_map(|(index, result)| (!without_block.contains(&index)).then_some(result))
+            .collect()
     }
 
     /// Queries one upstream and records the outcome for its score.
