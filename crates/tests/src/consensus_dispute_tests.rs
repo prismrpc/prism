@@ -472,3 +472,85 @@ async fn configured_fields_are_ignored_as_well() {
     let result = setup.query(logs()).await.expect("both agree");
     assert!(result.consensus_achieved);
 }
+
+/// A call at a block that does not change.
+fn call_at_fixed_block() -> JsonRpcRequest {
+    JsonRpcRequest::new("eth_call", Some(json!([{}, "0x10"])), json!(1))
+}
+
+fn refusal() -> Answer {
+    Answer::RpcError(200, -32000, "missing trie node")
+}
+
+fn revert() -> Answer {
+    Answer::RpcError(200, 3, "execution reverted: not the owner")
+}
+
+#[tokio::test]
+async fn upstreams_that_agree_on_a_revert_win_against_a_result() {
+    let result = Answer::Result(json!("0x01"));
+    let data = json!("0x08c379a0AB");
+    let errors = |first: Value, second: Value| [Answer::Error(first), Answer::Error(second)];
+    for [first, second] in [
+        [revert(), Answer::RpcError(200, -32000, "execution reverted")],
+        errors(
+            json!({"code": 3, "message": "execution reverted: a", "data": data}),
+            json!({"code": -32000, "message": "VM error: revert", "data": "0x08c379a0ab"}),
+        ),
+        errors(
+            json!({"code": 3, "message": "execution reverted", "data": "0x"}),
+            json!({"code": 3, "message": "reverted"}),
+        ),
+    ] {
+        for dispute_behavior in [
+            DisputeBehavior::default(),
+            DisputeBehavior::ReturnError,
+            DisputeBehavior::AcceptAnyValid,
+        ] {
+            let answers = [result.clone(), first.clone(), second.clone()];
+            let config = ConsensusConfig { dispute_behavior, ..config() };
+            let setup = Setup::at_tip(&answers, config).await;
+            match setup.query(call_at_fixed_block()).await {
+                Err(UpstreamError::RpcError(_, message, _)) => {
+                    assert!(message.contains("revert"), "{message}");
+                }
+                other => panic!("expected the revert, got {other:?}"),
+            }
+            assert!(setup.error_rate("a") > 0.0, "the result contradicts two upstreams");
+            assert!(setup.error_rate("b").abs() < f64::EPSILON);
+        }
+    }
+}
+
+#[tokio::test]
+async fn refusals_are_no_answer() {
+    let answers = [refusal(), refusal(), Answer::Result(json!("0x01"))];
+    let setup = Setup::at_tip(&answers, config()).await;
+    let result = setup.query(call_at_fixed_block()).await.expect("the only answer");
+    assert_eq!(result.response.result, Some(json!("0x01")));
+    assert_eq!(result.total_queried, 1);
+}
+
+#[tokio::test]
+async fn upstreams_are_not_penalized_for_their_errors() {
+    let result = Answer::Result(json!("0x01"));
+    let setup = Setup::at_tip(&[result.clone(), result.clone(), revert()], config()).await;
+    let answer = setup.query(call_at_fixed_block()).await.expect("two upstreams agree");
+    assert!(answer.consensus_achieved);
+    assert!(setup.error_rate("c").abs() < f64::EPSILON);
+
+    // Providers limit the gas of a call in their own way, so the result is not wrong
+    let out_of_gas = Answer::RpcError(200, -32000, "out of gas");
+    let setup = Setup::at_tip(&[out_of_gas.clone(), out_of_gas, result], config()).await;
+    let answer = setup.query(call_at_fixed_block()).await;
+    assert!(matches!(answer, Err(UpstreamError::RpcError(-32000, ..))), "{answer:?}");
+    assert!(setup.error_rate("c").abs() < f64::EPSILON);
+}
+
+#[tokio::test]
+async fn an_agreed_revert_does_not_wait_for_the_others() {
+    let setup = Setup::at_tip(&[revert(), revert(), Answer::Hang], config()).await;
+    let start = Instant::now();
+    assert!(matches!(setup.query(call()).await, Err(UpstreamError::RpcError(3, ..))));
+    assert!(start.elapsed() < Duration::from_millis(950), "took {:?}", start.elapsed());
+}

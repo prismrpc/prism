@@ -14,14 +14,18 @@ use super::{
     config::{ConsensusConfig, DisputeBehavior},
     types::{ConsensusMetadata, ConsensusResult, ResponseGroup, ResponseType, SelectionMethod},
 };
-use crate::{types::JsonRpcResponse, upstream::errors::UpstreamError};
+use crate::{
+    types::{JsonRpcError, JsonRpcResponse},
+    upstream::errors::{RpcErrorCategory, UpstreamError},
+};
 use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 /// Finds consensus among successful responses.
 ///
 /// Groups identical responses. The preferred group that at least `min_count` upstreams returned
 /// wins, unless another group is just as good: then nothing shows which of the two is right.
-/// Without a winner, `dispute_behavior` decides.
+/// Without a winner, `dispute_behavior` decides. It only chooses an error, like a revert, if there
+/// is no result.
 ///
 /// # Arguments
 /// * `responses` - Pairs of upstream names and their responses. If everything else is equal, the
@@ -52,7 +56,6 @@ pub fn find_consensus(
         return Err(UpstreamError::NoHealthyUpstreams);
     };
     let first_count = first.count;
-    let first_type = first.response_type;
 
     let (winner, selection_method) = if let Some(winner) = find_winner(&groups, config) {
         let selection_method = if groups[winner].count >= config.min_count {
@@ -76,11 +79,14 @@ pub fn find_consensus(
             DisputeBehavior::PreferHighestScore => SelectionMethod::HighestScore,
         };
 
-        let mut winner = 0;
+        let mut winner = groups.iter().position(|group| !group.is_error()).unwrap_or(0);
+        let (is_error, first_type) = (groups[winner].is_error(), groups[winner].response_type);
         if !matches!(config.dispute_behavior, DisputeBehavior::AcceptAnyValid) {
             let mut best_rank = f64::NEG_INFINITY;
             for (index, group) in groups.iter().enumerate() {
-                if config.prefer_non_empty && group.response_type != first_type {
+                if group.is_error() != is_error ||
+                    (config.prefer_non_empty && group.response_type != first_type)
+                {
                     continue;
                 }
                 let group_rank =
@@ -188,9 +194,53 @@ fn ignored_fields(config: &ConsensusConfig, method: &str) -> Vec<String> {
     optional.iter().map(ToString::to_string).chain(configured.cloned()).collect()
 }
 
+/// Returns the answer that this error stands for, for example a revert. An upstream that failed or
+/// refused the request did not give one.
+pub(super) fn answer_of_error(
+    error: &UpstreamError,
+    id: &Arc<serde_json::Value>,
+) -> Option<JsonRpcResponse> {
+    match error {
+        UpstreamError::RpcError(code, message, data)
+            if error.rpc_category() == Some(RpcErrorCategory::ExecutionError) =>
+        {
+            let error = JsonRpcError { code: *code, message: message.clone(), data: data.clone() };
+            let response = JsonRpcResponse::error(0, String::new(), Arc::clone(id));
+            Some(JsonRpcResponse { error: Some(error), ..response })
+        }
+        _ => None,
+    }
+}
+
+/// Returns the data of a revert.
+fn revert_data(error: &JsonRpcError) -> Option<&serde_json::Value> {
+    let is_data = |data: &str| data.starts_with("0x") && data != "0x";
+    error.data.as_ref().filter(|data| data.as_str().is_some_and(is_data))
+}
+
+/// Returns `true` if a contract rejected the call.
+pub(super) fn is_revert(error: &JsonRpcError) -> bool {
+    revert_data(error).is_some() || error.message.to_lowercase().contains("revert")
+}
+
+/// Returns what has to be equal in two errors. Client software has different codes and messages
+/// for the same revert, so its data is compared, if there is any.
+fn comparable_error(error: &JsonRpcError) -> JsonRpcError {
+    let data = revert_data(error).cloned();
+    let message = match &data {
+        Some(_) => String::new(),
+        None if is_revert(error) => "revert".to_string(),
+        None => error.message.to_lowercase(),
+    };
+    JsonRpcError { code: 0, message, data }
+}
+
 /// Returns the hash that is the same for all responses of a group.
 fn group_hash(response: &JsonRpcResponse, ignored_fields: &[String]) -> u64 {
-    if ignored_fields.is_empty() {
+    if let Some(error) = &response.error {
+        let error = Some(comparable_error(error));
+        hash_response(&JsonRpcResponse { error, ..response.clone() })
+    } else if ignored_fields.is_empty() {
         hash_response(response)
     } else {
         crate::utils::json_hash::hash_json_response_filtered(response, ignored_fields)

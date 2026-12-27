@@ -241,7 +241,7 @@ impl ConsensusEngine {
     /// - `NoHealthyUpstreams`: All upstreams are sitting out, or all of them failed
     /// - `ConsensusFailure`: Not enough upstreams, or no quorum, and the configuration asks for an
     ///   error in this case
-    /// - `RpcError`: The upstreams rejected the request
+    /// - `RpcError`: The upstreams rejected the request, or agree on an error like a revert
     pub async fn execute_consensus(
         &self,
         request: Arc<JsonRpcRequest>,
@@ -311,7 +311,16 @@ impl ConsensusEngine {
 
         let results = Self::query_upstreams(&request, &upstreams, scoring_engine, &config).await;
         let any_failed = results.iter().any(|result| !matches!(result, Some((_, Ok(_)))));
-        let (successes, _) = validation::process_query_results(results, &config)?;
+        let errors: Vec<_> = results
+            .iter()
+            .flatten()
+            .filter_map(|(name, result)| {
+                let error = result.as_ref().err()?;
+                Some((Arc::clone(name), quorum::answer_of_error(error, &request.id)?))
+            })
+            .collect();
+        let (mut answers, _) = validation::process_query_results(results, &config)?;
+        answers.extend(errors);
 
         if any_failed &&
             matches!(config.failure_behavior, FailureBehavior::UseHighestScore) &&
@@ -327,14 +336,17 @@ impl ConsensusEngine {
                 prefer_non_empty: false,
                 ..config
             };
-            quorum::find_consensus(successes, &accept, &request.method, |_| 0.0)?
+            quorum::find_consensus(answers, &accept, &request.method, |_| 0.0)?
         } else {
-            let result = quorum::find_consensus(successes, &config, &request.method, |name| {
+            let result = quorum::find_consensus(answers, &config, &request.method, |name| {
                 Self::rank(name, config.dispute_behavior, scoring_engine)
             })?;
             self.penalize(&result, &request, scoring_engine, &config).await;
             result
         };
+        if let Some(error) = result.response.error {
+            return Err(UpstreamError::RpcError(error.code, error.message, error.data));
+        }
 
         result.metadata.duration_ms =
             u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -371,8 +383,13 @@ impl ConsensusEngine {
         while let Ok(Some(finished)) = tokio::time::timeout_at(deadline, queries.join_next()).await
         {
             let Ok((index, result)) = finished else { continue };
-            if let Ok(response) = &result {
-                votes.add(response);
+            match &result {
+                Ok(response) => votes.add(response),
+                Err(e) => {
+                    if let Some(answer) = quorum::answer_of_error(e, &request.id) {
+                        votes.add(&answer);
+                    }
+                }
             }
             results[index] = Some((Arc::clone(&upstreams[index].config().name), result));
 
@@ -455,6 +472,9 @@ impl ConsensusEngine {
     /// for requests that depend on the latest, safe or finalized block, and none if one side does
     /// not have a block, transaction or receipt that is new. Estimates and simulations are no
     /// reason either, see [`is_estimate`].
+    ///
+    /// Each provider has its own limits, for example for the gas of a call. So there is no penalty
+    /// for an error, and none for a result that others did not get because of their limits.
     async fn penalize(
         &self,
         result: &ConsensusResult,
@@ -474,9 +494,12 @@ impl ConsensusEngine {
         let Some((selected, others)) = result.metadata.response_groups.split_first() else {
             return;
         };
+        if selected.response.error.as_ref().is_some_and(|error| !quorum::is_revert(error)) {
+            return;
+        }
         let tip = scoring_engine.chain_tip();
         let is_wrong = |group: &&ResponseGroup| {
-            !may_be_timing(request, &selected.response, &group.response, tip)
+            !group.is_error() && !may_be_timing(request, &selected.response, &group.response, tip)
         };
         let wrong: Vec<Arc<str>> = others
             .iter()
