@@ -14,7 +14,7 @@ use crate::{
     },
     proxy::engine::SharedContext,
     types::{CacheStatus, JsonRpcError, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
-    upstream::errors::UpstreamError,
+    upstream::{consensus::CachedData, errors::UpstreamError},
 };
 
 use super::super::{
@@ -212,12 +212,17 @@ impl LogsHandler {
         }
     }
 
-    /// Returns the limits of a response, or `None` if it is unknown which blocks the upstream has.
+    /// Returns the limits of a response, or `None` if it must not be cached: because consensus does
+    /// not allow it, or because it is unknown which blocks the upstream has.
     async fn fetch_limits(
         &self,
         started: FetchStart,
+        agreed: Option<bool>,
         serving_upstream: Option<&str>,
     ) -> Option<FetchLimits> {
+        if !self.ctx.may_cache(agreed, CachedData::Logs).await {
+            return None;
+        }
         let reached = self.ctx.upstream_manager.get_latest_block_of(serving_upstream?).await?;
         let coverable = self.ctx.cache_manager.log_cache.safe_block(started.tip).min(reached);
         Some(FetchLimits { reached, coverable })
@@ -265,6 +270,7 @@ impl LogsHandler {
             id: Arc::clone(&request.id),
             cache_status: Some(CacheStatus::Full),
             serving_upstream: None,
+            agreed: None,
         })
     }
 
@@ -279,6 +285,7 @@ impl LogsHandler {
             id: Arc::new(serde_json::Value::Null),
             cache_status: Some(CacheStatus::Empty),
             serving_upstream: None,
+            agreed: None,
         }
     }
 
@@ -332,6 +339,7 @@ impl LogsHandler {
                     id: Arc::clone(&request.id),
                     cache_status: Some(CacheStatus::Miss),
                     serving_upstream: None,
+                    agreed: None,
                 });
             }
             Err(e) => return Err(e),
@@ -369,6 +377,7 @@ impl LogsHandler {
             id: Arc::clone(&request.id),
             cache_status: Some(CacheStatus::Partial),
             serving_upstream: None,
+            agreed: None,
         })
     }
 
@@ -577,6 +586,7 @@ impl LogsHandler {
                 CacheStatus::PartialWithFailures
             }),
             serving_upstream: None,
+            agreed: None,
         })
     }
 
@@ -636,13 +646,13 @@ impl LogsHandler {
 
         let t0 = std::time::Instant::now();
         let res = self.ctx.forward_to_upstream(&range_request).await.and_then(|response| {
-            let serving_upstream = response.serving_upstream.clone();
-            Ok((Self::into_range_logs(response)?, serving_upstream))
+            let (agreed, serving_upstream) = (response.agreed, response.serving_upstream.clone());
+            Ok((Self::into_range_logs(response)?, agreed, serving_upstream))
         });
         let upstream_ms = t0.elapsed().as_millis();
 
         match res {
-            Ok((logs, serving_upstream)) => {
+            Ok((logs, agreed, serving_upstream)) => {
                 debug!(
                     logs_count = logs.len(),
                     from_block = from_block,
@@ -650,7 +660,8 @@ impl LogsHandler {
                     fetch_time_ms = upstream_ms,
                     "range fetch complete"
                 );
-                if let Some(limits) = self.fetch_limits(started, serving_upstream.as_deref()).await
+                if let Some(limits) =
+                    self.fetch_limits(started, agreed, serving_upstream.as_deref()).await
                 {
                     self.cache_logs_from_response(&logs, &range_filter, limits, started.snapshot)
                         .await;
@@ -1097,8 +1108,9 @@ impl LogsHandler {
                     to_block = filter.to_block,
                     "caching logs from upstream response"
                 );
-                if let Some(limits) =
-                    self.fetch_limits(started, response.serving_upstream.as_deref()).await
+                if let Some(limits) = self
+                    .fetch_limits(started, response.agreed, response.serving_upstream.as_deref())
+                    .await
                 {
                     self.cache_logs_from_response(logs_array, filter, limits, started.snapshot)
                         .await;

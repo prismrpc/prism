@@ -3,7 +3,7 @@
 use super::{asks_for_head, extract_block_number, may_exist_elsewhere, RoutingContext};
 use crate::{
     types::{JsonRpcRequest, JsonRpcResponse},
-    upstream::{endpoint::UpstreamEndpoint, errors::UpstreamError},
+    upstream::{consensus::SelectionMethod, endpoint::UpstreamEndpoint, errors::UpstreamError},
     utils::hex_buffer::format_hex_u64,
 };
 use std::{
@@ -85,6 +85,8 @@ impl SmartRouter {
             .next()
             .map_or(vec![], |g| g.upstreams);
         let mut response = result.response;
+        let method = result.metadata.selection_method;
+        response.agreed = Some(matches!(method, SelectionMethod::Consensus));
 
         for upstream_name in &upstreams {
             Self::record_block(upstream_name, request, &response, ctx).await;

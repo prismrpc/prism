@@ -5,6 +5,7 @@
 //! implemented in the [`super::quorum`] module.
 
 use super::{
+    caching::CachedData,
     config::{ConsensusConfig, DisputeBehavior, FailureBehavior, LowParticipantsBehavior},
     quorum,
     types::{ConsensusResult, ResponseGroup, SelectionMethod},
@@ -191,9 +192,25 @@ impl ConsensusEngine {
         config.enabled && config.methods.iter().any(|m| m == method)
     }
 
+    /// Returns whether an answer may be stored in this part of the cache.
+    ///
+    /// `agreed` is [`JsonRpcResponse::agreed`]. If enough upstreams agreed, the answer can be used
+    /// for all methods, and if they did not, for none. An answer from one upstream can be stored
+    /// unless one of the methods that use this data needs consensus.
+    pub async fn may_cache(&self, agreed: Option<bool>, data: CachedData) -> bool {
+        if let Some(agreed) = agreed {
+            return agreed;
+        }
+        let config = self.config.read().await;
+        let needs_consensus = |method: &&str| config.methods.iter().any(|other| other == method);
+        !config.enabled || !data.methods().iter().any(needs_consensus)
+    }
+
     /// Updates the consensus configuration at runtime.
     ///
-    /// Also updates the misbehavior tracker configuration if tracking is enabled.
+    /// Also updates the misbehavior tracker configuration if tracking is enabled. What is in the
+    /// cache stays there, although it may not have been compared. Clear the cache if a method needs
+    /// consensus from now on.
     pub async fn update_config(&self, config: ConsensusConfig) {
         // Update misbehavior tracker config if it exists
         if let Some(tracker) = &self.misbehavior_tracker {

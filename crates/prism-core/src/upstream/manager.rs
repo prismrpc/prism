@@ -514,6 +514,8 @@ impl UpstreamManager {
     }
 
     /// Updates the consensus configuration at runtime.
+    ///
+    /// The cache keeps what it has, see [`ConsensusEngine::update_config`].
     pub async fn update_consensus_config(&self, consensus_config: ConsensusConfig) {
         self.consensus_engine.update_config(consensus_config).await;
         info!("consensus configuration updated");

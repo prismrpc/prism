@@ -1,6 +1,6 @@
 //! Keeps the `newHeads` subscriptions of all providers running.
 
-use super::{endpoint::UpstreamEndpoint, manager::UpstreamManager};
+use super::{consensus::ConsensusEngine, endpoint::UpstreamEndpoint, manager::UpstreamManager};
 use crate::cache::{reorg_manager::ReorgManager, CacheManager};
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -51,6 +51,7 @@ pub fn start_head_subscriptions(
                     Arc::clone(upstream),
                     Arc::clone(&cache_manager),
                     Arc::clone(&reorg_manager),
+                    upstream_manager.get_consensus_engine(),
                 ));
                 running.push((Arc::clone(upstream), task));
             }
@@ -83,12 +84,17 @@ async fn keep_subscribed(
     upstream: Arc<UpstreamEndpoint>,
     cache_manager: Arc<CacheManager>,
     reorg_manager: Arc<ReorgManager>,
+    consensus_engine: Arc<ConsensusEngine>,
 ) {
     let mut delay = MIN_RECONNECT_DELAY;
     loop {
         if upstream.should_attempt_websocket_subscription().await {
             let result = upstream
-                .subscribe_to_new_heads(Arc::clone(&cache_manager), Arc::clone(&reorg_manager))
+                .subscribe_to_new_heads(
+                    Arc::clone(&cache_manager),
+                    Arc::clone(&reorg_manager),
+                    Arc::clone(&consensus_engine),
+                )
                 .await;
             if let Err(e) = result {
                 warn!(

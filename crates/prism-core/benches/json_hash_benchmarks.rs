@@ -155,6 +155,7 @@ fn bench_response_hashing(c: &mut Criterion) {
         id: std::sync::Arc::new(json!(1)),
         cache_status: None,
         serving_upstream: None,
+        agreed: None,
     };
 
     group.throughput(Throughput::Elements(1));
@@ -178,6 +179,7 @@ fn bench_response_hashing(c: &mut Criterion) {
         id: std::sync::Arc::new(json!(2)),
         cache_status: None,
         serving_upstream: None,
+        agreed: None,
     };
 
     group.bench_function("error_response_optimized", |b| {
@@ -212,6 +214,7 @@ fn bench_consensus_workload(c: &mut Criterion) {
             id: std::sync::Arc::new(json!(i)),
             cache_status: None,
             serving_upstream: None,
+            agreed: None,
         })
         .collect();
 

@@ -310,6 +310,10 @@ pub struct JsonRpcResponse {
     /// Name of the upstream that served this request (used for metrics, not serialized to client)
     #[serde(skip)]
     pub serving_upstream: Option<Arc<str>>,
+    /// Whether enough upstreams agreed on this answer, or `None` if consensus did not compare it.
+    /// Decides if it may be cached, and is not serialized to the client.
+    #[serde(skip)]
+    pub agreed: Option<bool>,
 }
 
 /// Writes either `error` or `result`, because clients take the presence of `error` for a failure.
@@ -354,6 +358,7 @@ impl JsonRpcResponse {
             id,
             cache_status: None,
             serving_upstream: None,
+            agreed: None,
         }
     }
 
@@ -367,6 +372,7 @@ impl JsonRpcResponse {
             id,
             cache_status: None,
             serving_upstream: None,
+            agreed: None,
         }
     }
 
@@ -380,6 +386,7 @@ impl JsonRpcResponse {
             id: Arc::clone(&request.id),
             cache_status: None,
             serving_upstream: None,
+            agreed: None,
         }
     }
 }

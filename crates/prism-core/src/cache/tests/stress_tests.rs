@@ -490,6 +490,7 @@ fn stress_test_response(result: Option<serde_json::Value>) -> crate::types::Json
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
+        agreed: None,
     }
 }
 
@@ -599,6 +600,7 @@ fn stress_test_consensus_error_responses() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
+        agreed: None,
     };
 
     // Create error responses with different error codes
@@ -613,6 +615,7 @@ fn stress_test_consensus_error_responses() {
         id: Arc::new(serde_json::json!(1)),
         cache_status: None,
         serving_upstream: None,
+        agreed: None,
     };
 
     let success_response = stress_test_response(Some(serde_json::json!({"success": true})));

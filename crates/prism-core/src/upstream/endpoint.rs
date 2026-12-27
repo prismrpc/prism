@@ -15,6 +15,7 @@ use crate::{
     upstream::{
         calls::{Call, CallReason},
         circuit_breaker::{CircuitBreaker, CircuitBreakerState},
+        consensus::ConsensusEngine,
         http_client::HttpClient,
         websocket::WebSocketHandler,
     },
@@ -640,7 +641,8 @@ impl UpstreamEndpoint {
     /// Subscribes to `newHeads` via WebSocket for real-time block updates.
     ///
     /// The subscription enables automatic cache invalidation and reorganization
-    /// detection by monitoring new blocks as they arrive.
+    /// detection by monitoring new blocks as they arrive. New blocks are also loaded for the
+    /// cache, unless `consensus_engine` has to compare them.
     ///
     /// # Errors
     ///
@@ -650,9 +652,10 @@ impl UpstreamEndpoint {
         &self,
         cache_manager: Arc<CacheManager>,
         reorg_manager: Arc<ReorgManager>,
+        consensus_engine: Arc<ConsensusEngine>,
     ) -> Result<(), UpstreamError> {
         self.websocket_handler
-            .subscribe_to_new_heads(cache_manager, reorg_manager)
+            .subscribe_to_new_heads(cache_manager, reorg_manager, consensus_engine)
             .await
     }
 

@@ -130,6 +130,7 @@ fn default_consensus_methods() -> Vec<String> {
     vec![
         "eth_getBlockByNumber".to_string(),
         "eth_getBlockByHash".to_string(),
+        "eth_getBlockReceipts".to_string(),
         "eth_getTransactionByHash".to_string(),
         "eth_getTransactionReceipt".to_string(),
         "eth_getLogs".to_string(),

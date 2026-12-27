@@ -17,6 +17,11 @@
 //! - **Failed upstreams**: Ignored or an error, based on `FailureBehavior`
 //! - **No quorum**: Error or the answer of the most trusted upstream, based on `DisputeBehavior`
 //!
+//! ## Cache
+//!
+//! What the cache answers for a method with consensus was agreed on by at least `min_count`
+//! upstreams. [`ConsensusEngine::may_cache`] decides what is stored.
+//!
 //! ## Penalty System
 //!
 //! Upstreams that disagree with a quorum receive two complementary penalties:
@@ -25,12 +30,14 @@
 //!
 //! # Module Organization
 //!
+//! - [`caching`]: Which data may be cached (`CachedData`)
 //! - [`config`]: Configuration types (`ConsensusConfig`, behavior enums)
 //! - [`types`]: Result types (`ConsensusResult`, `ResponseGroup`, etc.)
 //! - [`engine`][]: Orchestration (`ConsensusEngine` - main entry point)
 //! - [`quorum`]: Core consensus algorithm (response grouping, preference sorting)
 //! - [`validation`]: Response validation and result processing
 
+pub mod caching;
 pub mod config;
 pub mod engine;
 pub mod quorum;
@@ -41,6 +48,7 @@ pub mod validation;
 mod tests;
 
 // Re-export all public types to maintain backwards compatibility
+pub use caching::CachedData;
 pub use config::{ConsensusConfig, DisputeBehavior, FailureBehavior, LowParticipantsBehavior};
 pub use engine::ConsensusEngine;
 pub use types::{ConsensusMetadata, ConsensusResult, ResponseGroup, ResponseType, SelectionMethod};

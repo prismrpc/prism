@@ -14,6 +14,7 @@ use crate::{
     },
     proxy::engine::SharedContext,
     types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
+    upstream::consensus::CachedData,
     utils::{block_param::BlockTag, BlockParameter},
 };
 
@@ -112,6 +113,7 @@ impl BlocksHandler {
                 id: request.id,
                 cache_status: Some(CacheStatus::Full),
                 serving_upstream: None,
+                agreed: None,
             });
         }
 
@@ -122,7 +124,8 @@ impl BlocksHandler {
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_block_from_response(result, |h| h.number == block_number, true, snapshot)
+            let is_requested = |header: &BlockHeader| header.number == block_number;
+            self.cache_block_from_response(result, response.agreed, is_requested, true, snapshot)
                 .await;
         }
 
@@ -164,6 +167,7 @@ impl BlocksHandler {
                 id: request.id,
                 cache_status: Some(CacheStatus::Full),
                 serving_upstream: None,
+                agreed: None,
             });
         }
 
@@ -174,7 +178,8 @@ impl BlocksHandler {
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_block_from_response(result, |h| h.hash == block_hash_array, false, snapshot)
+            let is_requested = |header: &BlockHeader| header.hash == block_hash_array;
+            self.cache_block_from_response(result, response.agreed, is_requested, false, snapshot)
                 .await;
         }
 
@@ -210,6 +215,7 @@ impl BlocksHandler {
                 id: request.id,
                 cache_status: Some(CacheStatus::Full),
                 serving_upstream: None,
+                agreed: None,
             });
         }
 
@@ -222,7 +228,11 @@ impl BlocksHandler {
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(receipts) = response.result.as_ref().and_then(Value::as_array) {
-            self.cache_receipts_from_response(receipts, block, snapshot, safe_block).await;
+            if self.ctx.may_cache(response.agreed, CachedData::Receipts).await {
+                let with_logs = self.ctx.may_cache(response.agreed, CachedData::Logs).await;
+                let safe_block = with_logs.then_some(safe_block);
+                self.cache_receipts_from_response(receipts, block, snapshot, safe_block).await;
+            }
         }
 
         Ok(response)
@@ -250,13 +260,13 @@ impl BlocksHandler {
     /// A reorg can go unnoticed without a `WebSocket` connection. Only an answer to a request by
     /// number shows that the block is still part of the chain. What is cached of another block at
     /// its height is outdated then, and its logs are cached as well, unless the block is newer than
-    /// `safe_block` and can still be replaced.
+    /// `safe_block` and can still be replaced. Without a `safe_block`, no logs are cached.
     async fn cache_receipts_from_response(
         &self,
         receipts: &[Value],
         block: RequestedBlock,
         snapshot: CacheSnapshot,
-        safe_block: u64,
+        safe_block: Option<u64>,
     ) {
         let cache_manager = &self.ctx.cache_manager;
         let number = match block {
@@ -302,7 +312,7 @@ impl BlocksHandler {
             debug!(?block, "block can have been replaced, not caching its receipts");
             return;
         };
-        let with_logs = is_confirmed && header.number <= safe_block;
+        let with_logs = is_confirmed && safe_block.is_some_and(|safe| header.number <= safe);
         let store = cache_manager.insert_block_receipts(
             header.number,
             &header.hash,
@@ -338,20 +348,22 @@ impl BlocksHandler {
         }
     }
 
-    /// Caches a block that a provider returned, along with its transactions if it has them.
+    /// Caches a block that a provider returned, along with its transactions if it has them, as far
+    /// as consensus allows it.
     ///
     /// `is_requested` guards against a provider that answers with another block.
     async fn cache_block_from_response(
         &self,
         block_json: &Value,
+        agreed: Option<bool>,
         is_requested: impl Fn(&BlockHeader) -> bool,
         canonical: bool,
         snapshot: CacheSnapshot,
     ) {
-        if block_json.is_null() {
+        if block_json.is_null() || !self.ctx.may_cache(agreed, CachedData::Blocks).await {
             return;
         }
-        let Some((header, body, transactions)) = json_block_to_records(block_json) else {
+        let Some((header, body, mut transactions)) = json_block_to_records(block_json) else {
             tracing::warn!("failed to convert block, not caching it");
             return;
         };
@@ -361,6 +373,9 @@ impl BlocksHandler {
                 "provider returned another block than requested, not caching it"
             );
             return;
+        }
+        if !self.ctx.may_cache(agreed, CachedData::Transactions).await {
+            transactions.clear();
         }
         let cache_manager = &self.ctx.cache_manager;
         let (block_number, block_hash) = (header.number, header.hash);

@@ -153,7 +153,7 @@ async fn test_consensus_default_configuration() {
     assert!(!config.enabled);
     assert_eq!(config.max_count, 3);
     assert_eq!(config.min_count, 2);
-    assert_eq!(config.methods.len(), 5);
+    assert_eq!(config.methods.len(), 6);
     assert!((config.disagreement_penalty - 10.0).abs() < f64::EPSILON);
     assert_eq!(config.timeout_seconds, 10);
     assert!(matches!(config.dispute_behavior, DisputeBehavior::RejectConflicts));

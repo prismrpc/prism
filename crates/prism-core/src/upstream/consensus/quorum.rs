@@ -404,6 +404,7 @@ mod tests {
             id: Arc::new(id),
             cache_status: None,
             serving_upstream: None,
+            agreed: None,
         }
     }
 
