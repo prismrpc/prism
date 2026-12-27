@@ -226,6 +226,7 @@ mod tests {
                     circuit_breaker_threshold: 2,
                     circuit_breaker_timeout_seconds: 1,
                 }],
+                ..Default::default()
             },
             ..Default::default()
         }

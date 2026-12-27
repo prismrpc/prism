@@ -4,7 +4,7 @@ use super::{
     consensus::{ConsensusConfig, ConsensusEngine},
     dynamic_registry::DynamicUpstreamRegistry,
     hedging::{HedgeConfig, HedgeExecutor},
-    http_client::HttpClient,
+    http_client::{HttpClient, HttpClientConfig},
     load_balancer::LoadBalancer,
     manager::{UpstreamManager, UpstreamManagerConfig},
     router::{RoutingContext, SmartRouter},
@@ -51,7 +51,7 @@ pub enum BuilderError {
 /// ```
 pub struct UpstreamManagerBuilder {
     chain_state: Option<Arc<ChainState>>,
-    concurrency_limit: usize,
+    http_client_config: HttpClientConfig,
     config: UpstreamManagerConfig,
     scoring_config: ScoringConfig,
     hedge_config: HedgeConfig,
@@ -66,7 +66,7 @@ impl UpstreamManagerBuilder {
     pub fn new() -> Self {
         Self {
             chain_state: None,
-            concurrency_limit: 1000,
+            http_client_config: HttpClientConfig::default(),
             config: UpstreamManagerConfig::default(),
             scoring_config: ScoringConfig::default(),
             hedge_config: HedgeConfig::default(),
@@ -85,7 +85,14 @@ impl UpstreamManagerBuilder {
     /// Sets HTTP client concurrency limit (default: 1000).
     #[must_use]
     pub fn concurrency_limit(mut self, limit: usize) -> Self {
-        self.concurrency_limit = limit;
+        self.http_client_config.concurrent_limit = limit;
+        self
+    }
+
+    /// Sets the largest answer of an upstream that is read, in bytes (default: 512 MB).
+    #[must_use]
+    pub fn max_response_size(mut self, bytes: usize) -> Self {
+        self.http_client_config.max_response_size = bytes;
         self
     }
 
@@ -131,12 +138,14 @@ impl UpstreamManagerBuilder {
         self
     }
 
-    /// Uses the hedging, scoring and consensus settings of the application.
+    /// Uses the hedging, scoring and consensus settings of the application, and its limit for the
+    /// size of responses.
     #[must_use]
     pub fn routing_config(self, config: &AppConfig) -> Self {
         self.hedge_config(config.hedging.clone())
             .scoring_config(config.scoring.clone())
             .consensus_config(config.consensus.clone())
+            .max_response_size(config.max_response_size())
     }
 
     /// Sets custom `SmartRouter` instance (default: creates new `SmartRouter`).
@@ -167,7 +176,7 @@ impl UpstreamManagerBuilder {
 
         #[allow(clippy::expect_used)]
         let http_client = Arc::new(
-            HttpClient::with_concurrency_limit(self.concurrency_limit)
+            HttpClient::with_config(self.http_client_config)
                 .map_err(|e| BuilderError::HttpClientInit(e.to_string()))?,
         );
 
@@ -256,5 +265,14 @@ mod tests {
             .build();
 
         assert!(result.is_ok());
+    }
+
+    #[test]
+    fn test_size_limit_of_the_application_is_used() {
+        let mut config = AppConfig::default();
+        config.upstreams.max_response_size_mb = 2;
+
+        let builder = UpstreamManagerBuilder::new().routing_config(&config);
+        assert_eq!(builder.http_client_config.max_response_size, 2 * 1024 * 1024);
     }
 }

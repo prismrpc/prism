@@ -41,7 +41,9 @@
 use crate::{
     cache::CacheManagerConfig,
     types::UpstreamConfig,
-    upstream::{ConsensusConfig, HedgeConfig, ScoringConfig},
+    upstream::{
+        http_client::DEFAULT_MAX_RESPONSE_SIZE_MB, ConsensusConfig, HedgeConfig, ScoringConfig,
+    },
     utils::MASKED,
 };
 use config::{Config, ConfigError, Environment, File};
@@ -141,8 +143,17 @@ fn default_circuit_breaker_timeout_seconds() -> u64 {
 /// Must contain at least one provider for the application to function.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamsConfig {
+    /// Largest answer of a provider that Prism reads, in MB. Compressed answers count with their
+    /// unpacked size. The client gets an error instead of a larger one. Defaults to `512`.
+    #[serde(default = "default_max_response_size_mb")]
+    pub max_response_size_mb: usize,
+
     /// List of configured upstream RPC providers. Cannot be empty.
     pub providers: Vec<UpstreamProvider>,
+}
+
+fn default_max_response_size_mb() -> usize {
+    DEFAULT_MAX_RESPONSE_SIZE_MB
 }
 
 /// Health check configuration for monitoring upstream provider availability.
@@ -423,6 +434,7 @@ impl Default for ServerConfig {
 impl Default for UpstreamsConfig {
     fn default() -> Self {
         Self {
+            max_response_size_mb: default_max_response_size_mb(),
             providers: vec![
                 UpstreamProvider {
                     name: "infura".to_string(),
@@ -641,6 +653,12 @@ impl AppConfig {
         Duration::from_secs(self.server.request_timeout_seconds)
     }
 
+    /// Returns the size of the largest answer of a provider that is read, in bytes.
+    #[must_use]
+    pub fn max_response_size(&self) -> usize {
+        self.upstreams.max_response_size_mb.saturating_mul(1024 * 1024)
+    }
+
     /// Returns the health check interval as a [`Duration`].
     ///
     /// Converts `health_check.interval_seconds` to a [`Duration`] for scheduling health checks.
@@ -771,6 +789,9 @@ impl AppConfig {
         let providers = &self.upstreams.providers;
         if providers.is_empty() {
             return Err("No upstream RPC endpoints configured".to_string());
+        }
+        if self.upstreams.max_response_size_mb == 0 {
+            return Err("max_response_size_mb of the upstreams must be greater than 0".to_string());
         }
 
         for provider in providers {
@@ -1113,10 +1134,12 @@ cache_ttl_seconds = 600
         assert_eq!(load_toml(&same_chain).validate(), Ok(()));
 
         let log_cache = "[cache.manager_config.log_cache]\nchunk_size = 0\n";
+        let response_size = "[upstreams]\nmax_response_size_mb = 0\n".to_string();
         for (toml, message) in [
             (provider("a", 1) + &provider("b", 137), "same chain_id, but a has 1 and b has 137"),
             (provider("a", 1) + "timeout_seconds = 0\n", "timeout_seconds of upstream a"),
             (provider("a", 1) + log_cache, "chunk_size"),
+            (response_size + &provider("a", 1), "max_response_size_mb"),
         ] {
             let error = load_toml(&toml).validate().unwrap_err();
             assert!(error.contains(message), "{error}");
@@ -1132,6 +1155,18 @@ cache_ttl_seconds = 600
         let path = dir.path().join("config.toml");
         std::fs::write(&path, toml).unwrap();
         AppConfig::from_file(&path).unwrap()
+    }
+
+    #[test]
+    fn test_max_response_size() {
+        let provider =
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\nhttps_url = \"https://a\"\n";
+        let size = |toml: &str| load_toml(toml).max_response_size();
+
+        assert_eq!(size(provider), 512 * 1024 * 1024);
+        let limit = "[upstreams]\nmax_response_size_mb = 2\n";
+        assert_eq!(size(&format!("{limit}{provider}")), 2 * 1024 * 1024);
+        assert_eq!(size(&format!("{provider}{limit}")), 2 * 1024 * 1024);
     }
 
     #[test]

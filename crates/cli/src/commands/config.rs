@@ -141,6 +141,7 @@ fn render_config(config: &AppConfig, show_sensitive: bool) -> String {
 
     // Upstreams
     lines.push(format!("\n[Upstreams] ({} providers)", config.upstreams.providers.len()));
+    lines.push(format!("  Max Response Size: {} MB", config.upstreams.max_response_size_mb));
     for provider in &config.upstreams.providers {
         lines.push(format!(
             "  {}: {} (chain {})",
@@ -376,6 +377,7 @@ mod tests {
     async fn test_upstreams_fails_if_a_provider_does_not_work() {
         let block = r#"{"jsonrpc": "2.0", "id": 1, "result": "0x10"}"#;
         let invalid_key = r#"{"error": {"code": -32000, "message": "invalid key"}}"#;
+        let too_large = format!(r#"{{"result": "0x10", "x": "{}"}}"#, "x".repeat(2 * 1024 * 1024));
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml").display().to_string();
 
@@ -384,6 +386,7 @@ mod tests {
             ("200 OK", block, 137, false),
             ("200 OK", invalid_key, 1, false),
             ("200 OK", "<html></html>", 1, false),
+            ("200 OK", too_large.leak(), 1, false),
             ("500 Internal Server Error", "", 1, false),
         ] {
             let url = start_provider(status, body).await;
@@ -394,6 +397,7 @@ mod tests {
             std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
 
             let result = test_upstreams(&path, 5).await;
+            let body = &body[..body.len().min(100)];
             assert_eq!(result.is_ok(), works, "{status} {body} on chain {chain_id}: {result:?}");
         }
     }

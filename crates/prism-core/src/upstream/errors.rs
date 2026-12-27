@@ -209,6 +209,26 @@ impl RpcErrorCategory {
     }
 }
 
+/// Returns `true` for methods whose result is far below the lowest limit for the size of an answer,
+/// 1 MB, whatever the client asks for.
+fn has_small_result(method: &str) -> bool {
+    matches!(
+        method,
+        "net_version" |
+            "web3_clientVersion" |
+            "eth_blockNumber" |
+            "eth_chainId" |
+            "eth_estimateGas" |
+            "eth_gasPrice" |
+            "eth_getBalance" |
+            "eth_getCode" |
+            "eth_getStorageAt" |
+            "eth_getTransactionCount" |
+            "eth_maxPriorityFeePerGas" |
+            "eth_sendRawTransaction"
+    )
+}
+
 /// Errors that can occur when interacting with upstream RPC providers.
 #[derive(Error, Debug)]
 #[non_exhaustive]
@@ -240,6 +260,13 @@ pub enum UpstreamError {
     /// Response from upstream could not be parsed or was malformed.
     #[error("Invalid response: {0}")]
     InvalidResponse(String),
+
+    /// The answer is larger than Prism accepts, so it was not read to the end.
+    #[error(
+        "Response size exceeded: the answer is larger than Prism accepts. Ask for less, for \
+         example for a smaller block range"
+    )]
+    ResponseTooLarge,
 
     /// All configured upstream endpoints are unhealthy or unavailable.
     #[error("No healthy upstreams available")]
@@ -309,13 +336,14 @@ impl UpstreamError {
     /// Permanent errors include:
     /// - Invalid requests (bad input from client)
     /// - Invalid responses (parsing errors, likely protocol issues)
+    /// - Responses that are too large
     /// - HTTP 4xx client errors (except 429 rate limit)
     /// - RPC client errors (invalid params, method not found, etc.)
     /// - RPC execution errors (transaction reverts, out of gas, etc.)
     #[must_use]
     pub fn is_permanent(&self) -> bool {
         match self {
-            Self::InvalidRequest(_) | Self::InvalidResponse(_) => true,
+            Self::InvalidRequest(_) | Self::InvalidResponse(_) | Self::ResponseTooLarge => true,
             Self::HttpError(status, _) => {
                 // 4xx client errors are permanent (except 429 which is transient)
                 (400..=499).contains(status) && *status != 429
@@ -347,12 +375,17 @@ impl UpstreamError {
     /// breaker or does not serve this block, state or range. Invalid requests and reverts are the
     /// same everywhere, and [`Self::ConcurrencyLimit`] is a limit of Prism that all upstreams
     /// share.
+    ///
+    /// An answer to this `method` that is too large would be just as large everywhere, for example
+    /// the logs of a long range. But if the result of the method is always small, something is
+    /// wrong with this upstream.
     #[must_use]
-    pub fn should_try_next_upstream(&self) -> bool {
+    pub fn should_try_next_upstream(&self, method: &str) -> bool {
         self.should_penalize_upstream() ||
             self.is_rate_limit() ||
             self.is_request_error() ||
-            matches!(self, Self::CircuitBreakerOpen)
+            matches!(self, Self::CircuitBreakerOpen) ||
+            (matches!(self, Self::ResponseTooLarge) && has_small_result(method))
     }
 
     /// Returns `true` if the upstream works but does not answer this particular request.
@@ -383,7 +416,7 @@ impl UpstreamError {
     /// example because the connection was lost before the answer.
     #[must_use]
     pub(crate) fn is_outcome_unknown(&self) -> bool {
-        self.should_penalize_upstream()
+        self.should_penalize_upstream() || matches!(self, Self::ResponseTooLarge)
     }
 
     /// Returns the error that tells a client more, or `other` if both are equally useful.
@@ -395,6 +428,7 @@ impl UpstreamError {
         let rank = |error: &Self| match error {
             Self::NoHealthyUpstreams => 0,
             Self::CircuitBreakerOpen => 1,
+            Self::ResponseTooLarge => 3,
             _ if error.is_request_error() => 3,
             _ => 2,
         };
@@ -420,7 +454,7 @@ impl UpstreamError {
     /// - Execution errors (transaction issues from client)
     /// - Request errors (block, state or range that the upstream cannot serve)
     /// - Rate limits (expected behavior, not an error)
-    /// - Prism's own concurrency limit
+    /// - Prism's own limits for concurrent requests and for the size of a response
     #[must_use]
     pub fn should_penalize_upstream(&self) -> bool {
         match self {
@@ -559,7 +593,8 @@ mod tests {
             assert_eq!(category, RpcErrorCategory::RequestError, "{code} {message}");
             assert!(!category.should_penalize_upstream());
             assert!(!category.should_trigger_circuit_breaker());
-            assert!(UpstreamError::RpcError(code, message.into(), None).should_try_next_upstream());
+            assert!(UpstreamError::RpcError(code, message.into(), None)
+                .should_try_next_upstream("eth_call"));
         }
 
         // The contract chooses the reason of a revert
@@ -580,18 +615,18 @@ mod tests {
         let error = |message: &str| UpstreamError::RpcError(-32000, message.to_string(), None);
         for message in ["already known", "AlreadyKnown", "Known transaction: 0x12"] {
             assert!(error(message).is_already_known(), "{message}");
-            assert!(!error(message).should_try_next_upstream(), "{message}");
+            assert!(!error(message).should_try_next_upstream("eth_call"), "{message}");
         }
         for message in ["unknown transaction type", "nonce too low", "header not found"] {
             assert!(!error(message).is_already_known(), "{message}");
         }
         for message in ["Nonce too low", "OldNonce, Current nonce: 5", "nonce is too low"] {
             assert!(error(message).is_nonce_too_low(), "{message}");
-            assert!(!error(message).should_try_next_upstream(), "{message}");
+            assert!(!error(message).should_try_next_upstream("eth_call"), "{message}");
         }
         assert!(!error("nonce too high").is_nonce_too_low());
         // Another provider can have a lower minimum price
-        assert!(error("transaction underpriced").should_try_next_upstream());
+        assert!(error("transaction underpriced").should_try_next_upstream("eth_call"));
     }
 
     #[test]
@@ -612,19 +647,37 @@ mod tests {
             UpstreamError::RpcError(-32600, "limited to a 10 block range".into(), None),
             UpstreamError::RpcError(-32601, "method not found".into(), None),
         ] {
-            assert!(error.should_try_next_upstream(), "{error:?}");
+            assert!(error.should_try_next_upstream("eth_call"), "{error:?}");
         }
         for error in [
             UpstreamError::InvalidRequest("bad".into()),
             UpstreamError::ConcurrencyLimit("limit".into()),
+            UpstreamError::ResponseTooLarge,
             UpstreamError::NoHealthyUpstreams,
             UpstreamError::HttpError(400, String::new()),
             UpstreamError::RpcError(-32600, "invalid request".into(), None),
             UpstreamError::RpcError(-32602, "invalid argument 0".into(), None),
             UpstreamError::RpcError(3, "execution reverted".into(), None),
         ] {
-            assert!(!error.should_try_next_upstream(), "{error:?}");
+            assert!(!error.should_try_next_upstream("eth_call"), "{error:?}");
         }
+    }
+
+    #[test]
+    fn test_next_upstream_after_an_answer_that_is_too_large() {
+        for (method, expected) in [
+            ("eth_getBalance", true),
+            ("eth_sendRawTransaction", true),
+            ("eth_getLogs", false),
+            ("eth_getBlockByNumber", false),
+            ("eth_getTransactionReceipt", false),
+        ] {
+            let error = UpstreamError::ResponseTooLarge;
+            assert_eq!(error.should_try_next_upstream(method), expected, "{method}");
+        }
+        assert!(
+            !UpstreamError::InvalidRequest("bad".into()).should_try_next_upstream("eth_chainId")
+        );
     }
 
     #[test]
@@ -636,6 +689,7 @@ mod tests {
             (UpstreamError::Timeout, UpstreamError::HttpError(503, "down".into()), "down"),
             (UpstreamError::Timeout, refused(), "range"),
             (refused(), UpstreamError::Timeout, "range"),
+            (UpstreamError::ResponseTooLarge, UpstreamError::Timeout, "toolarge"),
         ] {
             let error = format!("{:?}", first.or_more_useful(second)).to_lowercase();
             assert!(error.contains(expected), "{error} should contain {expected}");
@@ -776,6 +830,7 @@ mod tests {
 
         // Should not penalize (client errors)
         assert!(!UpstreamError::InvalidRequest("bad".into()).should_penalize_upstream());
+        assert!(!UpstreamError::ResponseTooLarge.should_penalize_upstream());
         assert!(!UpstreamError::HttpError(400, "Bad Request".into()).should_penalize_upstream());
         assert!(
             !UpstreamError::HttpError(429, "Too Many Requests".into()).should_penalize_upstream()

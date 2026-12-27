@@ -9,6 +9,10 @@ max_concurrent_requests = 100
 request_timeout_seconds = 90
 
 [upstreams]
+# Largest answer that is read from a provider, after unpacking. Clients get an error for larger ones.
+# Processing an answer takes several times its size, so set less if the server has little memory.
+# max_response_size_mb = 512
+
 [[upstreams.providers]]
 name = "mevblocker"
 chain_id = 1

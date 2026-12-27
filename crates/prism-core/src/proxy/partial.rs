@@ -449,6 +449,9 @@ impl From<ProxyError> for RangeError {
                     RangeError::NetworkError("circuit breaker open".to_string())
                 }
                 UpstreamError::InvalidRequest(msg) => RangeError::InvalidRequest(msg),
+                UpstreamError::ResponseTooLarge => {
+                    RangeError::InvalidRequest(upstream_err.to_string())
+                }
                 // Handle remaining variants as generic upstream errors
                 _ => RangeError::UpstreamError { code: None, message: upstream_err.to_string() },
             },
@@ -650,6 +653,9 @@ mod tests {
         // Test invalid request conversion
         let invalid = RangeError::from(ProxyError::InvalidParams("test".into()));
         assert!(matches!(invalid, RangeError::InvalidRequest(_)));
+
+        let too_large = RangeError::from(ProxyError::Upstream(UpstreamError::ResponseTooLarge));
+        assert!(!too_large.is_retryable(), "the answer would be just as large again");
 
         // Test RPC error conversion
         let rpc_err = RangeError::from(ProxyError::Upstream(UpstreamError::RpcError(

@@ -276,6 +276,7 @@ Cost optimization for paid RPC providers:
 - Reduce chunk size in log cache config
 - Lower `max_exact_results` and bitmap limits
 - Decrease `retain_blocks` setting
+- Lower `max_response_size_mb` in `[upstreams]`, if the memory rises with large answers
 
 ### Low Cache Hit Rates
 - Increase hot window size for block cache

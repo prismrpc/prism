@@ -144,7 +144,7 @@ impl ConfigExport {
         Self {
             environment: app_config.environment.clone(),
             server: app_config.server.clone(),
-            upstreams: UpstreamsConfig { providers },
+            upstreams: UpstreamsConfig { providers, ..app_config.upstreams.clone() },
             cache: app_config.cache.clone(),
             health_check: app_config.health_check.clone(),
             auth: app_config.auth.clone(),
@@ -403,6 +403,7 @@ mod tests {
                 serde_json::to_string_pretty(&export).expect("JSON"),
             ]
         };
+        assert!(export(false).iter().all(|text| text.contains("max_response_size_mb")));
         for (field, value) in expected {
             assert!(export(false).iter().all(|text| !text.contains(value)), "{field} is exported");
             assert!(export(true).iter().all(|text| text.contains(value)), "{field} is missing");
