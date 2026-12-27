@@ -625,22 +625,16 @@ for group in result.metadata.response_groups {
 
 ### Response Hashing
 
-**Location**: Lines 565-587 in consensus.rs
+**Location**: `consensus/quorum.rs`, with the functions of `utils/json_hash.rs`
 
-The consensus system uses deterministic hashing to group identical responses.
+Answers are the same if they have the same hash.
 
-**Method**: `hash_response(response: &JsonRpcResponse) -> u64`
+- The values of the `result` are hashed directly with `AHasher`, without writing them as a JSON string. The order of the keys in an object makes no difference, the order of the elements in a list does
+- Members that are `null`, upper and lower case in hex strings, and [fields that only some client software returns](./configuration.md#ignore_fields-hashmapstring-vecstring) make no difference either. The same applies to the configured `ignore_fields`
+- Errors such as reverts are compared by their data, or by their message if they have none, but not by their code
+- `id` and `jsonrpc` are not part of the hash
 
-**Hashing Strategy**:
-1. Hash the `result` field by serializing to JSON string (lines 573-577)
-2. Compare errors such as reverts by their data, or by their message if they have none
-3. Ignore `id` and `jsonrpc` fields (they vary per request but don't affect data), members that are `null`, upper and lower case in hex strings, and [fields that only some client software returns](./configuration.md#ignore_fields-hashmapstring-vecstring)
-4. Use `DefaultHasher` for consistent hash values (line 570)
-
-**Why JSON String Hashing**:
-- Ensures identical data produces identical hash regardless of internal representation
-- Handles nested objects and arrays correctly
-- Works with any JSON-RPC response structure
+`hash_response(response: &JsonRpcResponse) -> u64` compares a whole answer without `ignore_fields`. The hashes are only valid within one process.
 
 **Example**:
 ```rust
