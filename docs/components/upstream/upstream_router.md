@@ -152,12 +152,12 @@ The `SmartRouter` automatically selects the best routing strategy based on reque
 Used when the request method requires consensus validation (e.g., `eth_getLogs`, `eth_getBlockByNumber`).
 
 **Algorithm**:
-1. Get capable upstreams for the request
-2. Execute consensus across multiple upstreams
+1. Get capable upstreams for the request. If fewer than `max_count` are known to have the block, ask the others for their height, until there are enough. Once there are `min_count`, this takes at most half a second
+2. Execute consensus across multiple upstreams, and ask further ones if some fail or do not agree
 3. Wait for quorum agreement
 4. Record success for all agreeing upstreams
 5. Extract and record block numbers
-6. Return consensus response
+6. Return consensus response, with `agreed` set if it may be cached
 
 **When Active**:
 - `consensus.enabled = true`

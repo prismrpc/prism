@@ -283,13 +283,14 @@ Endpoints can subscribe to real-time block updates via WebSocket for efficient c
 
 ### WebSocket Methods
 
-#### `async fn subscribe_to_new_heads(&self, cache_manager: Arc<CacheManager>, reorg_manager: Arc<ReorgManager>) -> Result<(), UpstreamError>`
+#### `async fn subscribe_to_new_heads(&self, cache_manager: Arc<CacheManager>, reorg_manager: Arc<ReorgManager>, consensus_engine: Arc<ConsensusEngine>) -> Result<(), UpstreamError>`
 
 Establishes WebSocket connection and subscribes to `newHeads` events.
 
 **Parameters:**
 - `cache_manager` - Cache manager to invalidate on new blocks
 - `reorg_manager` - Reorg manager to handle chain reorganizations
+- `consensus_engine` - Decides if new blocks may be loaded into the cache
 
 **Use Case:** Real-time cache invalidation when new blocks arrive
 
@@ -622,7 +623,8 @@ if endpoint.config().supports_websocket {
     if endpoint.should_attempt_websocket_subscription().await {
         match endpoint.subscribe_to_new_heads(
             cache_manager.clone(),
-            reorg_manager.clone()
+            reorg_manager.clone(),
+            upstream_manager.get_consensus_engine()
         ).await {
             Ok(_) => {
                 println!("WebSocket connection ended");

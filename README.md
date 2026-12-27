@@ -22,7 +22,7 @@ Prism sits between your services and one or more Ethereum RPC providers. Your ap
 | **Caching** | Blocks, transactions, receipts and logs are shared between all clients. If a part of an `eth_getLogs` range is cached, only the rest is requested |
 | **Routing and failover** | Requests go to the fastest working provider, and to another one if it fails. Optionally, providers are scored by latency, errors, rate limits and how far they are behind |
 | **Reorgs** | Prism follows the chain tip and removes replaced blocks from the cache |
-| **Consensus** | Optionally asks several providers and compares their answers |
+| **Consensus** | Optionally asks several providers, compares their answers, and caches only what enough of them agree on. If they contradict each other, the client gets an error |
 | **Hedging** | Optionally asks a second provider if the first one takes longer than usual |
 | **API keys** | Optional, with allowed methods, rate limits and daily limits |
 | **Metrics** | For Prometheus |

@@ -50,13 +50,14 @@ Each JSON type is prefixed with a discriminant byte to prevent collisions:
 - Number: `2u8` + number representation
 - String: `3u8` + length + bytes
 - Array: `4u8` + length + each element
-- Object: `5u8` + length + sorted (key, value) pairs
+- Object: `5u8` + length + sorted (key, value) pairs, without members that are `null`
 
 **Key Sorting** (Lines 113-114):
 Objects keys are collected into a `Vec<&String>` and sorted to ensure deterministic hashing:
 ```rust
-let mut sorted_keys: Vec<&String> = obj.keys().collect();
-sorted_keys.sort_unstable();
+let mut keys: Vec<_> =
+    object.iter().filter(|(_, value)| !value.is_null()).map(|(key, _)| key).collect();
+keys.sort_unstable();
 ```
 
 This ensures `{"a":1,"b":2}` and `{"b":2,"a":1}` produce identical hashes.

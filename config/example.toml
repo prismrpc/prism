@@ -84,17 +84,20 @@ max_reorg_depth = 256
 interval_seconds = 60
 
 # Asks several providers for the same data and compares their answers. Every request for these
-# methods that the cache cannot answer goes to max_count providers.
+# methods that the cache cannot answer goes to max_count providers, and to others if they do not
+# agree. The cache only keeps what min_count providers agreed on.
 [consensus]
 enabled = false
-max_count = 3   # Providers to ask
+max_count = 3   # Providers to ask at first
 min_count = 2   # How many have to agree
 timeout_seconds = 10
-# Without agreement: PreferBlockHeadLeader, PreferHighestScore, AcceptAnyValid or ReturnError
-dispute_behavior = "PreferBlockHeadLeader"
+# Without agreement: RejectConflicts returns an error if the answers contradict each other. The
+# others are ReturnError, PreferBlockHeadLeader, PreferHighestScore and AcceptAnyValid
+dispute_behavior = "RejectConflicts"
 methods = [
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
+    "eth_getBlockReceipts",
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getLogs",
@@ -102,6 +105,7 @@ methods = [
 # dispute_threshold = 10        # Exclude a provider that disagrees this often within the window
 # dispute_window_seconds = 300
 # sit_out_penalty_seconds = 60
+# ignore_fields = { eth_getTransactionReceipt = ["l1Fee"] }  # Do not compare these fields
 
 # Selects providers by latency, errors, rate limits and how far they are behind the chain tip,
 # instead of only by response time. `weight` of a provider applies in both cases.
