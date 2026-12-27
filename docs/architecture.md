@@ -772,6 +772,9 @@ api_key_middleware (middleware/auth.rs:89-117)
 | `eth_getTransactionCount` | Forward to upstream (`pending`: to all, highest number) | No |
 | `eth_call` | Forward to upstream | No |
 | `eth_estimateGas` | Forward to upstream | No |
+| `eth_getStorageAt` | Forward to upstream | No |
+| `eth_feeHistory` | Forward to upstream | No |
+| `eth_maxPriorityFeePerGas` | Forward to upstream | No |
 | `eth_sendRawTransaction` | Forward to upstream (never hedged, no consensus) | No |
 | `eth_getBlockByHash` | BlocksHandler | Yes (BlockCache) |
 | `eth_getBlockByNumber` | BlocksHandler | Yes (BlockCache) |

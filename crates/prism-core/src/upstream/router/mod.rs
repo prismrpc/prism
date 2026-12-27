@@ -234,6 +234,8 @@ impl RoutingContext {
 /// - `eth_getBlockByNumber`: first param is block number/tag
 /// - `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`:
 ///   second param is block number/tag, or an object with `blockNumber`
+/// - `eth_getStorageAt`: the same as third param
+/// - `eth_feeHistory`: second param is the newest block of the range
 /// - `eth_getLogs`: `toBlock` from filter object (uses the higher bound)
 /// - `eth_getTransactionReceipt`, `eth_getTransactionByHash`: returns None (no block param)
 #[must_use]
@@ -249,10 +251,12 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
         "eth_getCode" |
         "eth_getTransactionCount" |
         "eth_call" |
-        "eth_estimateGas" => {
+        "eth_estimateGas" |
+        "eth_feeHistory" => {
             let block_param = params.get(1).or_else(|| params.as_array()?.get(1))?;
             parse_block_param(block_param)
         }
+        "eth_getStorageAt" => parse_block_param(params.get(2)?),
         "eth_getLogs" => {
             let filter = params.get(0).or_else(|| params.as_array()?.first())?;
             if let Some(to_block) = filter.get("toBlock") {
@@ -361,6 +365,21 @@ mod tests {
             assert_eq!(requested(method, json!("latest")), None, "{method}");
             assert_eq!(requested(method, json!(null)), None, "{method}");
         }
+        assert_eq!(requested("eth_feeHistory", json!("0x10")), Some(16));
         assert_eq!(requested("eth_sendRawTransaction", json!("0x10")), None);
+        assert_eq!(requested("eth_maxPriorityFeePerGas", json!("0x10")), None);
+    }
+
+    #[test]
+    fn test_requested_block_of_storage_is_the_third_parameter() {
+        let requested = |params| {
+            extract_requested_block(&JsonRpcRequest::new("eth_getStorageAt", params, json!(1)))
+        };
+        // The slot must not be taken for the block
+        assert_eq!(requested(Some(json!(["0xaa", "0x5", "0x10"]))), Some(16));
+        assert_eq!(requested(Some(json!(["0xaa", "0x5", {"blockNumber": "0x10"}]))), Some(16));
+        assert_eq!(requested(Some(json!(["0xaa", "0x5", "latest"]))), None);
+        assert_eq!(requested(Some(json!(["0xaa", "0x5"]))), None);
+        assert_eq!(requested(None), None);
     }
 }

@@ -434,7 +434,7 @@ An upstream is penalized if it disagrees with an answer that at least `min_count
 - `scoring_engine.record_error()` counts one failed request, unless `disagreement_penalty` is 0
 - The misbehavior tracker counts one dispute, if `dispute_threshold` is set
 
-There are no penalties if a dispute was resolved without a quorum, for requests for the latest block, and for `eth_estimateGas`.
+There are no penalties if a dispute was resolved without a quorum, for requests for the latest block, and for estimates (`eth_estimateGas`, `eth_gasPrice`, `eth_maxPriorityFeePerGas` and `eth_feeHistory`).
 
 #### How Penalties Affect Upstream Selection
 

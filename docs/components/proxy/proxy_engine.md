@@ -175,6 +175,8 @@ pub fn is_method_supported(method: &str) -> bool
 - `eth_blockNumber` - Current block number
 - `eth_chainId` - Chain ID
 - `eth_gasPrice` - Current gas price
+- `eth_maxPriorityFeePerGas` - Suggested tip for a transaction
+- `eth_feeHistory` - Base fees and tips of a range of blocks
 - `eth_getBalance` - Account balance lookup
 - `eth_getBlockByHash` - Block retrieval by hash (cached)
 - `eth_getBlockByNumber` - Block retrieval by number (cached)
@@ -182,6 +184,7 @@ pub fn is_method_supported(method: &str) -> bool
 - `eth_getTransactionByHash` - Transaction lookup (cached)
 - `eth_getTransactionReceipt` - Transaction receipt (cached)
 - `eth_getCode` - Code of a contract
+- `eth_getStorageAt` - Storage slot of a contract
 - `eth_getTransactionCount` - Number of transactions of an account
 - `eth_call` - Call of a contract without a transaction
 - `eth_estimateGas` - Gas that a transaction needs
