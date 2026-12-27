@@ -19,6 +19,7 @@ use crate::{
         load_balancer::LoadBalancer,
         scoring::ScoringEngine,
     },
+    utils::hex_buffer::format_hex_u64,
 };
 use futures::{future::join_all, stream::FuturesUnordered, StreamExt};
 use std::sync::Arc;
@@ -217,6 +218,44 @@ impl RoutingContext {
             .zip(have_block)
             .filter_map(|(u, has)| has.then_some(u))
             .collect()
+    }
+
+    /// Returns the newest block that a healthy upstream is known to have.
+    ///
+    /// It is never above the chain tip: a reorg lowers the tip at once, but the known heights only
+    /// with the next health check.
+    async fn newest_available_block(&self) -> u64 {
+        let upstreams = self.load_balancer.get_healthy_upstreams().await;
+        let heights = join_all(upstreams.iter().map(|upstream| upstream.known_height())).await;
+        heights.into_iter().max().unwrap_or(0).min(self.chain_state.current_tip())
+    }
+
+    /// Raises the answer to `eth_blockNumber` to the newest block that a healthy upstream has.
+    ///
+    /// Otherwise clients would see new blocks late if the upstream that answers lags behind, and
+    /// the number would go back and forth between upstreams of different height. Requests for the
+    /// block go to an upstream that has it, see [`Self::get_capable_upstreams`].
+    pub(super) async fn raise_block_number(
+        &self,
+        request: &JsonRpcRequest,
+        response: &mut JsonRpcResponse,
+    ) {
+        if request.method != "eth_blockNumber" {
+            return;
+        }
+        let Some(answer) = extract_block_number(request, response) else {
+            return;
+        };
+        let newest = self.newest_available_block().await;
+        if newest > answer {
+            tracing::debug!(
+                upstream = response.serving_upstream.as_deref().unwrap_or("unknown"),
+                answer,
+                newest,
+                "upstream lags behind, answering with the newest block"
+            );
+            response.result = Some(serde_json::Value::String(format_hex_u64(newest)));
+        }
     }
 
     /// Checks if any healthy upstreams are available.

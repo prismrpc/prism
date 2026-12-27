@@ -29,7 +29,8 @@ const SECOND_OPINION_TIMEOUT: Duration = Duration::from_secs(5);
 /// 4. Response-time-aware selection (fallback)
 ///
 /// Without consensus, a request that fails because of the upstream is sent to the next one, and one
-/// more upstream is asked if the first one does not have the block, transaction or receipt.
+/// more upstream is asked if the first one does not have the block, transaction or receipt. The
+/// answer to `eth_blockNumber` is raised if another upstream has a newer block.
 ///
 /// Transactions and the number of pending transactions are special, see
 /// [`Self::send_transaction`] and [`Self::highest_transaction_count`].
@@ -352,11 +353,12 @@ impl SmartRouter {
         // Priority 2 and 4: By score if scoring is enabled, or else by response time.
         // Priority 3: Hedging, which is not used together with scoring.
         let hedge = !ctx.scoring_engine.is_enabled() && ctx.hedger.get_config().enabled;
-        let response = if hedge {
+        let mut response = if hedge {
             Self::route_with_hedge(request, ctx).await?
         } else {
             Self::route_with_failover(request, ctx).await?
         };
+        ctx.raise_block_number(request, &mut response).await;
         Ok(Self::with_second_opinion(request, response, ctx).await)
     }
 }
