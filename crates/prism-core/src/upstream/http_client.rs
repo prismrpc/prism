@@ -11,10 +11,11 @@ use crate::{
 
 /// Default for the largest answer of a provider that is read, in MB.
 ///
-/// It is far above what providers send, so that it only stops answers that would fill the memory.
-/// Even a block of 200 million gas with nothing but the cheapest logs has less than 200 MB of
-/// receipts. 512 MB have room for about 80 token transfers in each of 10,000 blocks, the longest
-/// range that Prism accepts for logs.
+/// It is far above what providers send, so that no useful answer is lost. Even a block of 200
+/// million gas with nothing but the cheapest logs has less than 200 MB of receipts. 512 MB have
+/// room for about 80 token transfers in each of 10,000 blocks, the longest range that Prism accepts
+/// for logs. Servers with little memory need a lower limit, because a parsed answer takes several
+/// times its size.
 pub(crate) const DEFAULT_MAX_RESPONSE_SIZE_MB: usize = 512;
 
 /// Configuration for HTTP client concurrency and timeout behavior.
@@ -50,7 +51,10 @@ impl Default for HttpClientConfig {
 /// Reads the body of an answer, and stops as soon as it is larger than `max_size` bytes.
 ///
 /// A compressed answer is unpacked piece by piece while it is read, and its unpacked size counts.
-/// So a small answer cannot fill the memory.
+/// So a small answer cannot become a body of any size.
+///
+/// This only limits the body. Parsing it takes several times as much memory, and even more if it
+/// consists of many tiny values.
 ///
 /// # Errors
 ///

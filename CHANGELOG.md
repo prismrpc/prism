@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-* `max_response_size_mb` in `[upstreams]` limits the size of the answers that Prism reads from providers, 512 MB by default. Compressed answers count with their unpacked size. Before, a single answer could fill the memory. The client gets an error with code -32602 instead of a larger answer, and the provider stays in use
+* `max_response_size_mb` in `[upstreams]` limits the size of the answers that Prism reads from providers, 512 MB by default. Compressed answers count with their unpacked size. Before, Prism read answers of any size. The client gets an error with code -32602 instead of a larger answer, and the provider stays in use. Processing an answer takes several times its size, so set a lower limit on servers with little memory. `config/docker.toml` sets 128 MB, which fits the memory limit of 2 GB in `docker/docker-compose.prod.yml`
 
 ### Changed
 * Prism asks its providers for answers compressed with gzip, and unpacks them. Blocks, receipts and logs arrive much smaller, and nothing has to be configured. Providers that do not compress work as before
