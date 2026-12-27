@@ -330,9 +330,14 @@ rpc_upstream_calls_total{upstream,method,reason}
 rpc_upstream_health{upstream}         # 1 = healthy, 0 = unhealthy
 rpc_healthy_upstreams
 rpc_circuit_breaker_state{upstream}   # 0 = closed, 0.5 = half-open, 1 = open
+
+# Consensus metrics
+rpc_consensus_queries_total{method,outcome}   # agreed, conflict, timing or too_few
 ```
 
 Methods that Prism does not support are counted as `method="unsupported"`.
+
+`outcome="conflict"` means that providers contradict each other, so one of them has wrong data. The log then contains a warning with their names. See [consensus](./components/consensus/README.md#key-metrics-to-track) for the other values.
 
 For percentiles, add up the buckets first:
 
@@ -347,7 +352,7 @@ histogram_quantile(0.95, sum by (le) (rate(rpc_request_duration_seconds_bucket[5
 | `reason` | Calls |
 |----------|-------|
 | `client` | To answer requests of clients. Hedging, consensus, retries and the parts of a log query that are not in the cache can turn one request into several calls |
-| `internal` | For Prism itself: health checks, checks of the block height and for reorgs, blocks and receipts that are loaded into the cache after a new block was announced, and the subscription to new blocks |
+| `internal` | For Prism itself: health checks, checks of the block height and for reorgs, blocks and receipts that are loaded into the cache after a new block was announced, unless they need consensus, and the subscription to new blocks |
 
 - Every attempt counts, also if there is no answer, or if Prism does not wait for it anymore because another provider was faster. An attempt that never reached the provider, for example because it refused the connection, counts as well.
 - While the circuit breaker is open, requests of clients and health checks are not sent, so they do not count. The subscription to new blocks and the blocks that are loaded after an announcement do not depend on it, and still count.

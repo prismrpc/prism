@@ -98,7 +98,7 @@ These functions never wait for an update:
 
 ## Prefetching
 
-The WebSocket handler fetches each new block with its receipts in the background. As it asks by block number, it only caches them if they have the announced hash and `validate_block_hash` still accepts it. See [upstream clients](../upstream/upstream_clients.md).
+The WebSocket handler fetches each new block with its receipts in the background. As it asks by block number, it only caches them if they have the announced hash and `validate_block_hash` still accepts it. Data that needs [consensus](../consensus/configuration.md#consensus-and-the-cache) is not cached this way. See [upstream clients](../upstream/upstream_clients.md).
 
 ## Usage Example
 

@@ -293,7 +293,7 @@ If a non-success answer contains a JSON-RPC error that the request caused, such 
 The `WebSocketHandler` manages persistent WebSocket connections to upstream RPC providers for real-time `eth_subscribe` notifications. Key features:
 
 - **Real-time Block Subscriptions**: Subscribes to `newHeads` events for immediate cache updates
-- **Automatic Block Caching**: Fetches full block data (header, body, transactions, receipts, logs) on new blocks
+- **Automatic Block Caching**: Fetches full block data (header, body, transactions, receipts, logs) on new blocks, as far as [consensus](../consensus/configuration.md#consensus-and-the-cache) allows it. If blocks need consensus, nothing is fetched
 - **Broken Connections**: Notices connections that are open but no longer deliver blocks
 - **Failure Tracking**: Smart retry logic prevents endless reconnection attempts to broken upstreams
 - **Chain Tip Updates**: Updates cache manager and reorg manager with latest block information
@@ -397,7 +397,7 @@ let ws_handler = WebSocketHandler::new(
 
 #### Subscription Management
 
-##### `subscribe_to_new_heads(&self, cache_manager: Arc<CacheManager>, reorg_manager: Arc<ReorgManager>) -> Result<(), UpstreamError>`
+##### `subscribe_to_new_heads(&self, cache_manager: Arc<CacheManager>, reorg_manager: Arc<ReorgManager>, consensus_engine: Arc<ConsensusEngine>) -> Result<(), UpstreamError>`
 
 Subscribes to `newHeads` events and processes incoming blocks.
 
@@ -407,6 +407,7 @@ Subscribes to `newHeads` events and processes incoming blocks.
 let result = ws_handler.subscribe_to_new_heads(
     cache_manager.clone(),
     reorg_manager.clone(),
+    upstream_manager.get_consensus_engine(),
 ).await;
 ```
 
@@ -902,6 +903,7 @@ if ws_handler.should_attempt_websocket_subscription().await {
     match ws_handler.subscribe_to_new_heads(
         cache_manager.clone(),
         reorg_manager.clone(),
+        upstream_manager.get_consensus_engine(),
     ).await {
         Ok(()) => {
             // A working connection has ended

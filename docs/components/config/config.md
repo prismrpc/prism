@@ -453,20 +453,22 @@ Configuration for consensus validation across multiple upstreams.
 
 **Fields:**
 - `enabled: bool` - Enable consensus validation globally (default: false)
-- `max_count: usize` - Maximum upstreams to query in parallel (default: 3)
+- `max_count: usize` - Upstreams to query in parallel at first. Others are asked if these fail or do not agree (default: 3)
 - `min_count: usize` - Minimum upstreams that must agree for consensus (default: 2)
-- `dispute_behavior: DisputeBehavior` - How to handle disagreements (default: PreferBlockHeadLeader)
+- `dispute_behavior: DisputeBehavior` - How to handle disagreements (default: RejectConflicts)
 - `failure_behavior: FailureBehavior` - How to handle upstream failures (default: AcceptAnyValid)
 - `low_participants_behavior: LowParticipantsBehavior` - Behavior when insufficient upstreams (default: AcceptAvailable)
 - `methods: Vec<String>` - RPC methods requiring consensus validation
 - `disagreement_penalty: f64` - Score penalty for disagreeing upstreams (default: 10.0)
 - `timeout_seconds: u64` - Consensus operation timeout (default: 10)
+- `ignore_fields: HashMap<String, Vec<String>>` - Fields of the result that are not compared, for each method (default: empty). Prism always ignores a few fields that only some client software returns, such as `blockTimestamp` in logs
 
 **Default Methods List** (Lines 83-91 in `crates/prism-core/src/upstream/consensus/config.rs`):
 ```rust
 vec![
     "eth_getBlockByNumber".to_string(),
     "eth_getBlockByHash".to_string(),
+    "eth_getBlockReceipts".to_string(),
     "eth_getTransactionByHash".to_string(),
     "eth_getTransactionReceipt".to_string(),
     "eth_getLogs".to_string(),
@@ -474,8 +476,9 @@ vec![
 ```
 
 **DisputeBehavior Enum:**
-- `PreferBlockHeadLeader` - Use response from most synced upstream (default)
-- `ReturnError` - Return error when consensus cannot be reached
+- `RejectConflicts` - Return error if the answers contradict each other. If one upstream may just not have new data yet, use the response from the most synced one (default)
+- `PreferBlockHeadLeader` - Use response from most synced upstream
+- `ReturnError` - Return error when consensus cannot be reached, whatever the reason
 - `AcceptAnyValid` - Accept any valid response without consensus
 - `PreferHighestScore` - Use response from highest-scoring upstream
 
@@ -495,12 +498,13 @@ ConsensusConfig {
     enabled: false,
     max_count: 3,
     min_count: 2,
-    dispute_behavior: DisputeBehavior::PreferBlockHeadLeader,
+    dispute_behavior: DisputeBehavior::RejectConflicts,
     failure_behavior: FailureBehavior::AcceptAnyValid,
     low_participants_behavior: LowParticipantsBehavior::AcceptAvailable,
     methods: vec![
         "eth_getBlockByNumber".to_string(),
         "eth_getBlockByHash".to_string(),
+        "eth_getBlockReceipts".to_string(),
         "eth_getTransactionByHash".to_string(),
         "eth_getTransactionReceipt".to_string(),
         "eth_getLogs".to_string(),
@@ -516,9 +520,10 @@ Controls the consensus validation system that queries multiple upstreams in para
 When `enabled` is true and a request method is in the `methods` list, the system:
 1. Queries `max_count` upstreams in parallel
 2. Groups responses by hash
-3. Checks if at least `min_count` upstreams agree
+3. Checks if at least `min_count` upstreams agree, and asks further ones if they do not
 4. Returns consensus response or handles disputes based on `dispute_behavior`
 5. Penalizes disagreeing upstreams via `disagreement_penalty`
+6. Caches the response only if enough upstreams agreed. See [Consensus and the Cache](../consensus/configuration.md#consensus-and-the-cache)
 
 The `timeout_seconds` caps the entire consensus operation, preventing indefinite waits for slow upstreams.
 
@@ -528,7 +533,7 @@ The `timeout_seconds` caps the entire consensus operation, preventing indefinite
 enabled = true
 max_count = 3
 min_count = 2
-dispute_behavior = "PreferBlockHeadLeader"
+dispute_behavior = "RejectConflicts"
 failure_behavior = "AcceptAnyValid"
 low_participants_behavior = "AcceptAvailable"
 disagreement_penalty = 10.0
@@ -537,6 +542,7 @@ timeout_seconds = 10
 methods = [
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
+    "eth_getBlockReceipts",
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getLogs"
@@ -548,7 +554,7 @@ methods = [
 PRISM__CONSENSUS__ENABLED=true
 PRISM__CONSENSUS__MAX_COUNT=3
 PRISM__CONSENSUS__MIN_COUNT=2
-PRISM__CONSENSUS__DISPUTE_BEHAVIOR=PreferBlockHeadLeader
+PRISM__CONSENSUS__DISPUTE_BEHAVIOR=RejectConflicts
 PRISM__CONSENSUS__FAILURE_BEHAVIOR=AcceptAnyValid
 PRISM__CONSENSUS__LOW_PARTICIPANTS_BEHAVIOR=AcceptAvailable
 PRISM__CONSENSUS__DISAGREEMENT_PENALTY=10.0
@@ -569,7 +575,7 @@ PRISM__CONSENSUS__TIMEOUT_SECONDS=10
 
 **Important Notes:**
 - **Consensus does not work for `eth_sendRawTransaction`**: Prism does not start with it in `methods`, because a transaction is sent to one provider
-- **Consider load impact**: Consensus multiplies upstream load by `max_count`
+- **Consider load impact**: Consensus multiplies upstream load by `max_count`, and new blocks are not in the cache before the first request
 - **Balance safety vs availability**: Conservative settings may reduce availability during outages
 
 **Related Documentation:**

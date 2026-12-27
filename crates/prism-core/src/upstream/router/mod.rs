@@ -21,7 +21,11 @@ use crate::{
     },
 };
 use futures::{future::join_all, stream::FuturesUnordered, StreamExt};
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
+use tokio::time::{timeout_at, Instant};
+
+/// How long to look for further upstreams with a block if there are enough for a consensus.
+const FURTHER_UPSTREAMS_WAIT: Duration = Duration::from_millis(500);
 
 /// Shared context required by request routers.
 ///
@@ -217,6 +221,69 @@ impl RoutingContext {
             .zip(have_block)
             .filter_map(|(u, has)| has.then_some(u))
             .collect()
+    }
+
+    /// Returns healthy upstreams that can answer a request which needs consensus.
+    ///
+    /// These are the ones of [`Self::get_capable_upstreams`]. One of them that has the block is not
+    /// enough here. So if fewer than `max_count` can take part, the others are asked if they have
+    /// it, until there are enough. Once there are `min_count`, this does not take longer than
+    /// [`FURTHER_UPSTREAMS_WAIT`].
+    ///
+    /// The second list contains the healthy upstreams that may have the block as well, but that did
+    /// not have to be asked, or have not answered yet.
+    pub(super) async fn get_upstreams_for_consensus(
+        &self,
+        request: &JsonRpcRequest,
+    ) -> (Vec<Arc<UpstreamEndpoint>>, Vec<Arc<UpstreamEndpoint>>) {
+        let mut upstreams = self.get_capable_upstreams(request).await;
+        let Some(block) = extract_requested_block(request) else {
+            return (upstreams, Vec::new());
+        };
+        let engine = &self.consensus_engine;
+        let config = engine.get_config().await;
+        let known = engine.filter_available_upstreams(upstreams.clone()).await.len();
+        let mut others = self.load_balancer.get_healthy_upstreams().await;
+        others.retain(|other| !upstreams.iter().any(|upstream| Arc::ptr_eq(upstream, other)));
+        let others = engine.filter_available_upstreams(others).await;
+        if known >= config.max_count {
+            return (upstreams, others);
+        }
+
+        // In tasks, so that the answers after that are recorded as well
+        let mut checks: FuturesUnordered<_> = others
+            .iter()
+            .enumerate()
+            .map(|(index, upstream)| {
+                let upstream = Arc::clone(upstream);
+                tokio::spawn(async move { (index, upstream.has_block(block).await) })
+            })
+            .collect();
+
+        let deadline = Instant::now() + FURTHER_UPSTREAMS_WAIT;
+        let (mut found, mut without_block) = (Vec::new(), Vec::new());
+        while known + found.len() < config.max_count {
+            let check = if known + found.len() < config.min_count {
+                checks.next().await
+            } else {
+                timeout_at(deadline, checks.next()).await.ok().flatten()
+            };
+            match check {
+                Some(Ok((index, true))) => found.push(index),
+                Some(Ok((index, false))) => without_block.push(index),
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
+        let mut unchecked = Vec::new();
+        for (index, upstream) in others.into_iter().enumerate() {
+            if found.contains(&index) {
+                upstreams.push(upstream);
+            } else if !without_block.contains(&index) {
+                unchecked.push(upstream);
+            }
+        }
+        (upstreams, unchecked)
     }
 
     /// Returns the newest block that a healthy upstream is known to have.

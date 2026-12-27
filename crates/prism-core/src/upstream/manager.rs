@@ -165,10 +165,11 @@ impl UpstreamManager {
         self.remove_statistics(name);
     }
 
-    /// Forgets scoring metrics and latencies of an upstream.
+    /// Forgets scoring metrics, latencies and consensus disputes of an upstream.
     fn remove_statistics(&self, name: &str) {
         self.scoring_engine.remove_metrics(name);
         self.hedge_executor.remove_latency_tracker(name);
+        self.consensus_engine.remove_upstream(name);
     }
 
     /// Updates an upstream endpoint's configuration atomically.
@@ -514,6 +515,8 @@ impl UpstreamManager {
     }
 
     /// Updates the consensus configuration at runtime.
+    ///
+    /// The cache keeps what it has, see [`ConsensusEngine::update_config`].
     pub async fn update_consensus_config(&self, consensus_config: ConsensusConfig) {
         self.consensus_engine.update_config(consensus_config).await;
         info!("consensus configuration updated");

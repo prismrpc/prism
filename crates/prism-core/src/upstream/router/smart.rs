@@ -2,11 +2,12 @@
 
 use super::{asks_for_head, extract_block_number, may_exist_elsewhere, RoutingContext};
 use crate::{
-    types::{JsonRpcRequest, JsonRpcResponse},
-    upstream::{endpoint::UpstreamEndpoint, errors::UpstreamError},
+    types::{counted_method, Agreement, JsonRpcRequest, JsonRpcResponse},
+    upstream::{consensus::SelectionMethod, endpoint::UpstreamEndpoint, errors::UpstreamError},
     utils::hex_buffer::format_hex_u64,
 };
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -63,18 +64,31 @@ impl SmartRouter {
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        let mut capable_upstreams = ctx.get_capable_upstreams(request).await;
-        // One upstream that has the block is not enough here
-        let known = Self::names(&capable_upstreams);
-        capable_upstreams.extend(ctx.find_other_upstreams(request, &known).await);
-
+        let (capable_upstreams, unchecked) = ctx.get_upstreams_for_consensus(request).await;
         if capable_upstreams.is_empty() {
             return Err(ctx.unavailable_error(request).await);
         }
 
+        // From before the request, because an upstream could catch up in the meantime
+        let mut heights = HashMap::with_capacity(capable_upstreams.len() + unchecked.len());
+        for upstream in capable_upstreams.iter().chain(&unchecked) {
+            let name = Arc::clone(&upstream.config().name);
+            heights.insert(name, upstream.get_health().await.latest_block);
+        }
+        let config = ctx.consensus_engine.get_config().await;
+        let ignores_fields = config
+            .ignore_fields
+            .get(&request.method)
+            .is_some_and(|fields| !fields.is_empty());
+
         let result = ctx
             .consensus_engine
-            .execute_consensus(Arc::new(request.clone()), capable_upstreams, &ctx.scoring_engine)
+            .execute_with_reserves(
+                Arc::new(request.clone()),
+                capable_upstreams,
+                unchecked,
+                &ctx.scoring_engine,
+            )
             .await?;
 
         // The group of the selected response comes first
@@ -85,6 +99,15 @@ impl SmartRouter {
             .next()
             .map_or(vec![], |g| g.upstreams);
         let mut response = result.response;
+        let method = result.metadata.selection_method;
+        let mut confirmed: Vec<u64> =
+            upstreams.iter().filter_map(|name| *heights.get(name)?).collect();
+        confirmed.sort_unstable_by(|a, b| b.cmp(a));
+        response.agreement = Some(Agreement {
+            is_reached: matches!(method, SelectionMethod::Consensus),
+            height: confirmed.get(config.min_count.saturating_sub(1)).copied(),
+            only_for: ignores_fields.then(|| counted_method(&request.method)),
+        });
 
         for upstream_name in &upstreams {
             Self::record_block(upstream_name, request, &response, ctx).await;

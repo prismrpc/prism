@@ -153,10 +153,10 @@ async fn test_consensus_default_configuration() {
     assert!(!config.enabled);
     assert_eq!(config.max_count, 3);
     assert_eq!(config.min_count, 2);
-    assert_eq!(config.methods.len(), 5);
+    assert_eq!(config.methods.len(), 6);
     assert!((config.disagreement_penalty - 10.0).abs() < f64::EPSILON);
     assert_eq!(config.timeout_seconds, 10);
-    assert!(matches!(config.dispute_behavior, DisputeBehavior::PreferBlockHeadLeader));
+    assert!(matches!(config.dispute_behavior, DisputeBehavior::RejectConflicts));
     assert!(matches!(config.failure_behavior, FailureBehavior::AcceptAnyValid));
     assert!(matches!(config.low_participants_behavior, LowParticipantsBehavior::AcceptAvailable));
 }
@@ -1231,6 +1231,8 @@ async fn test_misbehavior_tracking_dispute_threshold() {
         create_upstream_endpoint("misbehaving", &misbehaving_server.url()),
     ];
 
+    // The requested block is not a new one, for which upstreams may disagree
+    scoring_engine.record_block_number("correct-1", 0x1000).await;
     let request = Arc::new(create_test_request("eth_getBlockByNumber"));
 
     for _ in 0..2 {
@@ -1244,6 +1246,11 @@ async fn test_misbehavior_tracking_dispute_threshold() {
             .iter()
             .any(|n| n.as_ref() == "misbehaving"));
     }
+
+    // Now it has to sit out
+    let result = engine.execute_consensus(request, upstreams, &scoring_engine).await.unwrap();
+    assert_eq!(result.total_queried, 2);
+    assert!(result.disagreeing_upstreams.is_empty());
 }
 
 #[tokio::test]
@@ -1388,6 +1395,7 @@ async fn test_consensus_quorum_requirements_for_partial_responses() {
 async fn test_consensus_dispute_behavior_variant_construction() {
     // Smoke test: verify all dispute behavior variants can be constructed
     let behaviors = vec![
+        DisputeBehavior::RejectConflicts,
         DisputeBehavior::PreferBlockHeadLeader,
         DisputeBehavior::ReturnError,
         DisputeBehavior::AcceptAnyValid,

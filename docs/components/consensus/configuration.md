@@ -22,6 +22,8 @@ pub struct ConsensusConfig {
     pub methods: Vec<String>,
     pub disagreement_penalty: f64,
     pub timeout_seconds: u64,
+    pub ignore_fields: HashMap<String, Vec<String>>,
+    // and others
 }
 ```
 
@@ -58,13 +60,26 @@ enabled = true
 
 **Default**: `3`
 
-Maximum number of upstreams to query in parallel for consensus.
+How many upstreams are asked at first, in parallel.
+
+The next healthy upstreams are reserves, as many as `max_count` again. They are only asked if they can help:
+
+- One for each upstream that fails, limits its requests or refuses this one, for example because it does not have the old state
+- One for each upstream that has not answered after a quarter of `timeout_seconds`, and again after each further quarter
+- If all have answered without a consensus, as many as are missing for `min_count`, at least one. This is repeated until there is a consensus or no reserve is left. It does not happen for estimates, because they always differ, and not if the request itself is invalid
+
+If Prism does not know yet that a reserve has the requested block, it first asks for its height. One without the block does not get the request and does not count, and the next one is asked.
+
+All of them share the one limit of `timeout_seconds`. With `failure_behavior = "ReturnError"`, no reserves are asked.
+
+The upstreams are asked in the order of the configuration, or of their score if `[scoring]` is enabled. New ones without a score come first then, so that they get one. Upstreams that reported a rate limit or a timeout shortly before come last.
 
 **Values**:
 - Minimum: `1` (but renders consensus pointless)
 - Practical minimum: `2` (allows basic validation)
 - Recommended: `3-5` (balances validation and overhead)
-- Maximum: Limited by number of available upstreams
+- With as many upstreams as `max_count`, there are no reserves
+- One request never goes to more than twice this number of upstreams
 
 **Trade-offs**:
 
@@ -78,7 +93,7 @@ Maximum number of upstreams to query in parallel for consensus.
 **Example**:
 ```toml
 [consensus]
-max_count = 3  # Query 3 upstreams per consensus request
+max_count = 3  # Ask 3 upstreams, and others only if necessary
 ```
 
 **Recommendations**:
@@ -133,19 +148,51 @@ assert!(min_count >= 1, "min_count must be at least 1");
 
 ### `dispute_behavior: DisputeBehavior`
 
-**Default**: `PreferBlockHeadLeader`
+**Default**: `RejectConflicts`
 
-Defines which answer is returned if there is no consensus. That is the case if no answer was given by `min_count` upstreams, and also if two different answers got the same number of votes, for example 2 against 2.
+Defines what happens if there is no consensus. That is the case if no answer was given by `min_count` upstreams, and also if two different answers got the same number of votes, for example 2 against 2. Before that, Prism asks [further upstreams](#max_count-usize), if there are any.
 
-If the upstreams are equal by the rule below, the most common answer wins, then data over an empty result, then the order of the upstreams. With `prefer_non_empty`, only answers with data are considered if there are any.
+If an answer is chosen and the upstreams are equal by the rule below, the most common answer wins, then data over an empty result, then the order of the upstreams. With `prefer_non_empty`, only answers with data are considered if there are any. An error such as a revert is not chosen if there is a result.
 
-Nobody is penalized in a dispute, because nothing shows which upstream is wrong.
+Nobody is penalized in a dispute, because nothing shows which upstream is wrong. An answer that was chosen without a consensus is not [cached](#consensus-and-the-cache).
 
-#### DisputeBehavior::PreferBlockHeadLeader (DEFAULT)
+#### DisputeBehavior::RejectConflicts (DEFAULT)
+
+**Description**: Return an error if the answers contradict each other.
+
+**Use Case**: Wrong data costs more than an error, but clients should not get errors only because a block is new
+
+**Example**:
+```toml
+[consensus]
+dispute_behavior = "RejectConflicts"
+```
+
+**Behavior**:
+
+| Answers | Result |
+|---------|--------|
+| Different data for the same block, transaction, receipt or range of logs, however new it is | Error |
+| Different blocks at the same height near the tip, because of a reorg | Error. The client can repeat the request, and nobody is penalized |
+| Data from one upstream, and `null` from another, for something that is more than 64 blocks old | Error |
+| Data from one upstream, and `null` or a pending transaction from another, for something that is at most 64 blocks old | As with `PreferBlockHeadLeader` |
+| The request is for `latest`, `pending`, `safe` or `finalized`, or for a block above the known chain tip | As with `PreferBlockHeadLeader` |
+| Estimates and simulations, for example `eth_estimateGas` and `eth_gasPrice` | As with `PreferBlockHeadLeader` |
+| Only one answer, because the others failed or do not exist | This answer. See `failure_behavior` and `low_participants_behavior` |
+
+So a client that waits for a new receipt gets `null` or the receipt, and not an error, while the upstreams get the block one after the other.
+
+With `failure_behavior = "UseHighestScore"`, answers that contradict each other are an error as well.
+
+---
+
+#### DisputeBehavior::PreferBlockHeadLeader
 
 **Description**: Prefer the response from the upstream with the highest block number (most synced to chain tip).
 
-**Use Case**: Most common scenario - assume the most up-to-date node has the correct data
+**Use Case**: An answer is more important than being sure about it - assume the most up-to-date node has the correct data
+
+The height of an upstream is the newest block that Prism knows about, from health checks, WebSocket notifications and answers.
 
 **Example**:
 ```toml
@@ -166,7 +213,7 @@ No consensus (each response unique)
 ```
 
 **Advantages**:
--  Logical default (most synced node likely has correct data)
+-  The most synced node likely has the newest data
 -  Handles stale nodes gracefully
 -  Works well during network propagation delays
 
@@ -178,7 +225,7 @@ No consensus (each response unique)
 
 #### DisputeBehavior::ReturnError
 
-**Description**: Return an error to the client when consensus cannot be reached.
+**Description**: Return an error to the client whenever consensus cannot be reached, whatever the reason. This includes new data that not every upstream has yet, and a single answer because the other upstreams failed.
 
 **Use Case**: Conservative applications that require strong consensus guarantees
 
@@ -302,6 +349,8 @@ Defines behavior when upstreams fail or do not answer in time.
 
 JSON-RPC errors that the request itself causes, for example a block range that is too large, are not failures. If no upstream has a result, the client gets the most common of these errors with its original code and message.
 
+A call that failed, for example with a revert, is an answer like a result. If `min_count` upstreams agree on it, the client gets the error with its original code, message and data, even if another upstream has a result. Reverts are the same if their data is the same. The code and the message do not matter, because each client software has its own. Without data, all reverts are the same, and other errors such as "out of gas" are compared by their message. Errors of upstreams that refuse a request do not count as answers.
+
 #### FailureBehavior::AcceptAnyValid (DEFAULT)
 
 **Description**: Accept any valid response, ignoring upstream failures.
@@ -380,7 +429,7 @@ Consensus could be achieved (2 agree), but 1 upstream failed
 
 #### FailureBehavior::UseHighestScore
 
-**Description**: If an upstream failed and there is no consensus, use the response from the highest-scoring upstream that succeeded. This replaces `dispute_behavior`, except for `ReturnError`.
+**Description**: If an upstream failed and there is no consensus, use the response from the highest-scoring upstream that succeeded. This replaces `dispute_behavior`, except for `ReturnError`, and for answers that contradict each other with `RejectConflicts`.
 
 **Use Case**: Trust historically reliable upstreams during partial failures
 
@@ -397,7 +446,7 @@ Query 3 upstreams:
 ├─ Upstream B: score 87.5, Error (timeout)
 └─ Upstream C: score 92.0, Valid response Y
 
-2 valid responses available, no consensus
+2 valid responses available, no consensus, dispute_behavior = "PreferBlockHeadLeader"
 → Select Upstream A (highest score 95.0)
 → Return response X
 ```
@@ -417,7 +466,7 @@ Query 3 upstreams:
 
 **Default**: `AcceptAvailable`
 
-Defines behavior when fewer than `min_count` upstreams are available or respond.
+Defines behavior when fewer than `min_count` upstreams are available. The answer is not [cached](#consensus-and-the-cache), because nobody confirmed it. Prism warns at the start if fewer upstreams are configured.
 
 #### LowParticipantsBehavior::AcceptAvailable (DEFAULT)
 
@@ -532,16 +581,17 @@ Healthy upstreams < min_count
 
 ### `methods: Vec<String>`
 
-**Default**: `["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getTransactionByHash", "eth_getTransactionReceipt", "eth_getLogs"]`
+**Default**: `["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts", "eth_getTransactionByHash", "eth_getTransactionReceipt", "eth_getLogs"]`. These are all methods that the cache answers.
 
 List of RPC methods that require consensus validation.
 
 **Default Methods**:
 1. `eth_getBlockByNumber` - Block retrieval by number
 2. `eth_getBlockByHash` - Block retrieval by hash
-3. `eth_getTransactionByHash` - Transaction retrieval
-4. `eth_getTransactionReceipt` - Transaction receipt
-5. `eth_getLogs` - Event log queries
+3. `eth_getBlockReceipts` - All receipts of a block. The answers can be megabytes, and every provider sends one
+4. `eth_getTransactionByHash` - Transaction retrieval
+5. `eth_getTransactionReceipt` - Transaction receipt
+6. `eth_getLogs` - Event log queries
 
 **Selection Criteria**:
 - Methods that return blockchain state that could diverge across nodes
@@ -553,7 +603,6 @@ List of RPC methods that require consensus validation.
 - **Chain metadata**: `eth_chainId`, `net_version` (static values)
 - **Current state**: `eth_blockNumber` (changes constantly, no benefit from consensus)
 - **Estimates and simulations**: `eth_estimateGas`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`, `eth_feeHistory`, `eth_createAccessList` and `eth_simulateV1` (differ between clients, so there is no penalty for them)
-- **Large answers**: `eth_getBlockReceipts` (possible, but every provider then sends all receipts of the block, which can be megabytes. Some clients add `blockTimestamp` to the logs, so put `"*.logs.*.blockTimestamp"` into `ignore_fields` for this method)
 
 **Example - Minimal**:
 ```toml
@@ -581,6 +630,7 @@ methods = [
 
 **Performance Impact**:
 - Each method in the list incurs `max_count`x load increase
+- The list also decides what is [cached](#consensus-and-the-cache)
 - Methods not in the list use normal single-upstream routing
 - Empty list = consensus disabled for all methods (even if `enabled = true`)
 
@@ -593,6 +643,37 @@ methods = [
 | Block Explorer | `eth_getBlockByNumber`, `eth_getTransactionByHash`, `eth_getLogs` |
 | Price Oracle | `eth_call` (critical for accurate prices) |
 | General Web3 | Default list (balanced coverage) |
+
+---
+
+### `ignore_fields: HashMap<String, Vec<String>>`
+
+**Default**: empty
+
+Fields that are not compared, for each method. The names are paths in the result: `"timestamp"` is a field of an object, `"*.data"` is the field `data` of every element of a list, and `"transactions.*"` is everything below `transactions`.
+
+```toml
+[consensus.ignore_fields]
+eth_getLogs = ["*.data"]
+eth_getTransactionReceipt = ["l1Fee", "logs.*.data"]
+```
+
+Prism always ignores differences that say nothing about the data:
+
+- Fields that only some client software returns: `blockTimestamp` in logs, also in those of receipts, and in transactions, `totalDifficulty` in blocks, and `yParity` in transactions, which is the same as `v`
+- A field that is `null` and one that is missing are the same
+- Upper and lower case in hex strings, for example in an address with a checksum
+
+If answers only differ in such a field, the client gets the one of the first upstream. So the value of an ignored field comes from one upstream.
+
+**Effect on the cache**: if you configure fields for a method, its answers are only cached where no other method with consensus would use them, see the table in [Consensus and the Cache](#consensus-and-the-cache). Otherwise the other method would return values that nobody compared. With the default `methods`:
+
+| Fields for | Cached |
+|------------|--------|
+| `eth_getLogs` | As before |
+| `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, `eth_getTransactionByHash` or `eth_getTransactionReceipt` | Answers to this method are not cached, because other methods use the same data |
+
+The differences that Prism always ignores have no such effect.
 
 ---
 
@@ -609,6 +690,9 @@ Upstreams are only penalized if at least `min_count` others agreed on a differen
 
 - The request depends on the latest, pending, safe or finalized block, or on a block above the known chain tip.
 - One side does not have a block, transaction or receipt, or only has it as pending, and it is at most 64 blocks old.
+- The answers have different block hashes, and the block is at most 12 below the known chain tip. During a reorg, two correct upstreams can be on different forks. This does not apply if the request names the block by its hash.
+
+There is also no penalty for an error such as a revert, and none for a result if the others agree on an error that is no revert, for example "out of gas". Each provider has its own limits.
 
 `dispute_threshold` is independent of this setting. It excludes upstreams from consensus queries for a while if they disagree too often.
 
@@ -656,6 +740,27 @@ Queries that are not finished by then go on in the background, so upstreams that
 - **Medium timeout (10s)**: Balanced (default)
 - **Long timeout (30s+)**: Tolerates slow upstreams, poor user experience
 
+## Consensus and the Cache
+
+**What the cache answers for a method in `methods` was agreed on by `min_count` upstreams.** Everything else is not cached: answers without a consensus, whatever `dispute_behavior` does with them, and answers that nobody confirmed because there are too few upstreams. The next request asks the upstreams again. This also applies to the ranges of `eth_getLogs` that are missing in the cache.
+
+An upstream answers `eth_getLogs` without an error if it does not have the last blocks of the range yet. So a range is only cached up to the newest block that `min_count` of the upstreams with this answer are known to have.
+
+Most answers fill the cache for several methods, for example the receipts of a block for `eth_getTransactionReceipt` and `eth_getLogs`. If a method is not in `methods`, its answers come from one upstream, and are only stored where no method with consensus would use them:
+
+| Part of the cache | Used for |
+|-------------------|----------|
+| Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts` |
+| Transactions | `eth_getTransactionByHash`, and blocks with full transactions |
+| Receipts | `eth_getTransactionReceipt`, `eth_getBlockReceipts` |
+| Logs | `eth_getLogs` |
+
+For example, with `methods = ["eth_getLogs"]`, receipts are cached, but their logs are not.
+
+With a WebSocket connection, Prism usually loads each new block with its receipts into the cache when a provider announces it. This data comes from one provider, so it follows the same rule, and nothing is loaded if blocks need consensus. The first request for a new block then goes to the upstreams and takes longer. Announced blocks still update the chain tip, and Prism still notices reorgs.
+
+If consensus is turned on at runtime, or for more methods, what is already in the cache stays there. Call `clear_cache()` of the `CacheManager` in this case.
+
 ## Configuration Presets
 
 ### Production (Balanced)
@@ -665,7 +770,7 @@ Queries that are not finished by then go on in the background, so upstreams that
 enabled = true
 max_count = 3
 min_count = 2
-dispute_behavior = "PreferBlockHeadLeader"
+dispute_behavior = "RejectConflicts"
 failure_behavior = "AcceptAnyValid"
 low_participants_behavior = "AcceptAvailable"
 disagreement_penalty = 10.0
@@ -674,6 +779,7 @@ timeout_seconds = 10
 methods = [
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
+    "eth_getBlockReceipts",
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getLogs"
@@ -700,6 +806,7 @@ timeout_seconds = 15
 methods = [
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
+    "eth_getBlockReceipts",
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getLogs",
@@ -772,7 +879,7 @@ export PRISM__CONSENSUS__TIMEOUT_SECONDS=10
 export PRISM__CONSENSUS__DISAGREEMENT_PENALTY=10.0
 
 # Behaviors (use enum variant names)
-export PRISM__CONSENSUS__DISPUTE_BEHAVIOR=PreferBlockHeadLeader
+export PRISM__CONSENSUS__DISPUTE_BEHAVIOR=RejectConflicts
 export PRISM__CONSENSUS__FAILURE_BEHAVIOR=AcceptAnyValid
 export PRISM__CONSENSUS__LOW_PARTICIPANTS_BEHAVIOR=AcceptAvailable
 ```
@@ -907,7 +1014,7 @@ dispute_behavior = "ReturnError"
 
 **Why**: Any single failure fails the entire request, leading to poor availability
 
-**Fix**: Use more permissive behaviors like `AcceptAnyValid` or `PreferBlockHeadLeader`
+**Fix**: Use the defaults `AcceptAnyValid`, `AcceptAvailable` and `RejectConflicts`. Clients then only get an error if the answers contradict each other
 
 ## Troubleshooting
 
@@ -919,11 +1026,13 @@ dispute_behavior = "ReturnError"
 1. `min_count` too high for available upstreams
 2. `dispute_behavior = "ReturnError"` too strict
 3. Upstreams genuinely disagreeing (data integrity issue!)
+4. Upstreams that add fields of their own to blocks, receipts or logs
 
 **Solutions**:
-1. Lower `min_count` or increase upstream count
-2. Use `PreferBlockHeadLeader` dispute behavior
-3. Investigate upstream health and synchronization
+1. Lower `min_count` or increase upstream count. With more upstreams than `max_count`, the others can settle a dispute
+2. Use `RejectConflicts`, which accepts differences in new data
+3. Look for the warning `upstreams contradict each other` in the log. It contains the method, and which upstreams gave the same answer. `rpc_consensus_queries_total` with `outcome="conflict"` counts them
+4. Put these fields into `ignore_fields`
 
 ---
 
@@ -969,7 +1078,7 @@ dispute_behavior = "ReturnError"
 **Solutions**:
 1. Reduce `methods` list to critical methods only
 2. Lower `max_count` to 2-3
-3. Increase cache hit rate to reduce consensus operations
+3. Increase cache hit rate to reduce consensus operations. Answers without a consensus are not cached, so `outcome` should mostly be `agreed` in `rpc_consensus_queries_total`
 
 ---
 

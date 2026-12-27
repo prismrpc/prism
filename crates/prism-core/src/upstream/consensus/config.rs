@@ -20,7 +20,10 @@ pub struct ConsensusConfig {
     #[serde(default)]
     pub enabled: bool,
 
-    /// Maximum upstreams to query (default: 3)
+    /// How many upstreams are asked at first (default: 3)
+    ///
+    /// Others are only asked if one of these fails or refuses the request, or if they do not
+    /// agree.
     #[serde(default = "default_max_count")]
     pub max_count: usize,
 
@@ -75,10 +78,14 @@ pub struct ConsensusConfig {
     #[serde(default)]
     pub prefer_larger_responses: bool,
 
-    /// Per-method fields to exclude from response hashing.
-    /// Keys are method names, values are field paths to ignore.
-    /// Supports dot notation (`"timestamp"`, `"result.blockHash"`) and wildcards
+    /// Per-method fields that are not compared, in addition to those that only some client
+    /// software returns, such as `blockTimestamp` in logs.
+    /// Keys are method names, values are field paths in the result.
+    /// Supports dot notation (`"timestamp"`, `"withdrawals.0.index"`) and wildcards
     /// (`"transactions.*"`).
+    ///
+    /// An answer to one of these methods is only cached where no other method with consensus would
+    /// use it.
     ///
     /// Example:
     /// ```toml
@@ -126,6 +133,7 @@ fn default_consensus_methods() -> Vec<String> {
     vec![
         "eth_getBlockByNumber".to_string(),
         "eth_getBlockByHash".to_string(),
+        "eth_getBlockReceipts".to_string(),
         "eth_getTransactionByHash".to_string(),
         "eth_getTransactionReceipt".to_string(),
         "eth_getLogs".to_string(),
@@ -250,10 +258,16 @@ impl ConsensusConfig {
 /// Dispute resolution strategy when responses don't match.
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize)]
 pub enum DisputeBehavior {
-    /// Prefer the answer of the upstream with the highest block
+    /// Return an error if the answers contradict each other
+    ///
+    /// Correct upstreams can have different answers if one does not have the newest data yet, and
+    /// they calculate estimates in their own way. Then this is like `PreferBlockHeadLeader`. If
+    /// there is only one answer, because other upstreams failed or do not exist, it is accepted.
     #[default]
+    RejectConflicts,
+    /// Prefer the answer of the upstream with the highest block
     PreferBlockHeadLeader,
-    /// Return consensus failure error
+    /// Return an error whenever there is no consensus, whatever the reason
     ReturnError,
     /// Prefer the most common answer
     AcceptAnyValid,

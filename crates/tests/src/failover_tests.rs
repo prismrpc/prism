@@ -35,6 +35,8 @@ pub(crate) enum Answer {
     Result(Value),
     /// A JSON-RPC error with this HTTP status.
     RpcError(u16, i32, &'static str),
+    /// A JSON-RPC error with these members.
+    Error(Value),
     /// Only an HTTP status, without a JSON-RPC body.
     Status(u16),
     /// A body that is said to be compressed with gzip, but is not.
@@ -76,6 +78,9 @@ impl Provider {
                                 "error": {"code": code, "message": message}
                             }),
                         ),
+                        Answer::Error(error) => {
+                            (200, json!({"jsonrpc": "2.0", "id": id, "error": error}))
+                        }
                         Answer::Status(status) => (status, json!("no JSON-RPC response")),
                         Answer::BrokenGzip => {
                             return ([("content-encoding", "gzip")], "not gzip").into_response();
@@ -99,7 +104,7 @@ impl Provider {
         Self { url, requests }
     }
 
-    fn requests(&self) -> usize {
+    pub(crate) fn requests(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
     }
 

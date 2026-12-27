@@ -35,6 +35,7 @@ This document provides a deep technical dive into the consensus validation archi
              │  │    ├─ Query N upstreams in parallel            │
              │  │    ├─ Group responses by hash                  │
              │  │    ├─ Detect majority/quorum                   │
+             │  │    ├─ Ask further upstreams if necessary       │
              │  │    ├─ Apply dispute resolution                 │
              │  │    └─ Penalize disagreeing upstreams           │
              │  │                                                  │
@@ -78,6 +79,8 @@ This document provides a deep technical dive into the consensus validation archi
    │  └─ tokio::spawn(upstream_c.send_request(&req))
    │
    ├─ Wait for responses, at most config.timeout_seconds
+   │  ├─ Ask another upstream for each one that fails, refuses the request or is silent for too long
+   │  ├─ Ask further ones if all have answered without a consensus
    │  └─ At most 500 ms longer once the missing ones cannot change the result
    │
    ▼
@@ -135,7 +138,7 @@ This document provides a deep technical dive into the consensus validation archi
    ▼
 10. PROXY ENGINE
     │
-    └─ Cache response
+    └─ Cache response, because enough upstreams agreed
     └─ Return to client
 ```
 
@@ -202,28 +205,9 @@ pub fn hash_response(response: &JsonRpcResponse) -> u64 {
 }
 ```
 
-The underlying implementation (in `crate::utils::json_hash`) handles:
-- Serializing the result field to JSON string (ignoring id, jsonrpc)
-- Hashing error codes and messages if present
-- Using a stable hashing algorithm for consistent results
+The underlying implementation (in `crate::utils::json_hash`) hashes the values of the result directly. It ignores the id, the order of keys, members that are `null`, and upper and lower case in hex strings.
 
-#### Why JSON String Hashing?
-
-**Alternative Approaches Considered**:
-
-1. **Direct struct hashing** (derive Hash on JsonRpcResponse)
-   -  Problem: Different JSON representations of same data produce different hashes
-   - Example: `{"a":1,"b":2}` vs `{"b":2,"a":1}` would hash differently despite being equivalent
-
-2. **Normalized binary serialization** (bincode, etc.)
-   -  Problem: Still sensitive to field ordering
-   -  Problem: Requires all types to implement Serialize
-
-3. **JSON string hashing** (CHOSEN)
-   -  Benefit: Canonical representation via serde_json
-   -  Benefit: Works with any JSON-serializable type
-   -  Benefit: Consistent across runs
-   - ️ Trade-off: Slight performance overhead from serialization
+`group_hash` in the `quorum` module is used for the groups. It also leaves out `ignore_fields` and the fields that only some client software returns. For errors such as reverts, it uses the data, or the message if there is no data, but not the code.
 
 #### Hash Stability
 
@@ -232,7 +216,7 @@ The underlying implementation (in `crate::utils::json_hash`) handles:
 - Different JSON data → Different hash (with high probability)
 
 **Non-Guarantees**:
-- Hash values may differ across Rust versions (DefaultHasher implementation changes)
+- Hash values may differ across Rust versions (implementation changes of the hasher)
 - Hash values may differ across processes (hasher seeding)
 - **This is acceptable**: Hashes only used for grouping within a single consensus operation
 
@@ -269,13 +253,6 @@ assert_ne!(hash_response(&resp1), hash_response(&resp3));
 - Small response (block header): ~5-10 μs per hash
 - Medium response (transaction with logs): ~20-50 μs per hash
 - Large response (eth_getLogs with 100 logs): ~100-200 μs per hash
-
-**Optimization Opportunities**:
-- Use faster hasher (ahash, xxhash) - ~2x speedup
-- Cache serialized JSON strings - eliminates serialization cost
-- Parallel hashing for large response sets - leverages multi-core
-
-**Current Choice**: DefaultHasher is sufficient for consensus (overhead << network latency)
 
 ### Response Grouping
 
@@ -329,8 +306,10 @@ Output: ConsensusResult
    └─ RETURN success with agreed response
 
 5. ELSE (no consensus), APPLY dispute_behavior:
+   ├─ RejectConflicts → return Err(ConsensusFailure) if the answers contradict each other,
+   │  otherwise like PreferBlockHeadLeader
    ├─ ReturnError → return Err(ConsensusFailure)
-   ├─ AcceptAnyValid → return the first group
+   ├─ AcceptAnyValid → return the first group with a result
    ├─ PreferBlockHeadLeader → return the group with the highest block of an upstream
    └─ PreferHighestScore → return the group with the highest score of an upstream
 ```
@@ -411,7 +390,7 @@ groups = [
 ]
 
 largest_group.count (1) >= min_count (2) → No consensus
-Apply dispute_behavior (e.g., PreferBlockHeadLeader)
+Apply dispute_behavior (e.g., RejectConflicts)
 ```
 
 **Tie** (multiple groups with same count):
@@ -422,7 +401,7 @@ groups = [
 ]
 
 // There is no consensus, because nothing shows which group is right
-Apply dispute_behavior (e.g., PreferBlockHeadLeader)
+Apply dispute_behavior (e.g., RejectConflicts)
 ```
 
 ### Penalty Mechanism
@@ -434,7 +413,7 @@ An upstream is penalized if it disagrees with an answer that at least `min_count
 - `scoring_engine.record_error()` counts one failed request, unless `disagreement_penalty` is 0
 - The misbehavior tracker counts one dispute, if `dispute_threshold` is set
 
-There are no penalties if a dispute was resolved without a quorum, for requests for the latest block, and for estimates and simulations (`eth_estimateGas`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`, `eth_feeHistory`, `eth_createAccessList` and `eth_simulateV1`).
+There are no penalties for errors such as reverts, and none if a dispute was resolved without a quorum, for requests for the latest block, and for estimates and simulations (`eth_estimateGas`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`, `eth_feeHistory`, `eth_createAccessList` and `eth_simulateV1`).
 
 #### How Penalties Affect Upstream Selection
 
@@ -714,13 +693,17 @@ execute_consensus(request, upstreams, scoring_engine)
 │  │
 │  └─ ELSE: Sufficient upstreams, continue
 │
-├─ 3. SELECT UPSTREAMS
-│  ├─ query_count = min(config.max_count, upstreams.len())
-│  └─ selected_upstreams = &upstreams[..query_count]
+├─ 3. SORT UPSTREAMS
+│  ├─ By score if scoring is enabled, those to avoid at the moment last
+│  └─ The first config.max_count are asked, and as many others are reserves
 │
 ├─ 4. PARALLEL EXECUTION
-│  ├─ FOR EACH upstream in selected_upstreams:
+│  ├─ FOR EACH of the first config.max_count upstreams:
 │  │  └─ Spawn a task that sends the request and records the outcome for the score
+│  │
+│  ├─ An upstream failed or refused the request: Ask the next reserve
+│  ├─ A quarter of config.timeout_seconds is over: Ask one reserve for each silent upstream
+│  ├─ All answered without a consensus: Ask as many reserves as are missing for config.min_count
 │  │
 │  └─ Wait until all answered, config.timeout_seconds are over, or the result is decided
 │     └─ Unfinished tasks go on in the background
@@ -736,6 +719,7 @@ execute_consensus(request, upstreams, scoring_engine)
 ├─ 6. HANDLE FAILURES
 │  ├─ IF no upstream answered in time: Return Err(Timeout)
 │  ├─ IF any upstream failed and FailureBehavior::ReturnError: Return Err(ConsensusFailure)
+│  ├─ Reverts and similar errors are answers, and compete with the results
 │  ├─ IF successes.is_empty():
 │  │  ├─ The request caused JSON-RPC errors: Return the most common one
 │  │  └─ ELSE: Return Err(NoHealthyUpstreams)
@@ -745,7 +729,7 @@ execute_consensus(request, upstreams, scoring_engine)
 ├─ 7. FIND CONSENSUS
 │  └─ See "Consensus Detection" above
 │
-├─ 8. APPLY PENALTIES
+├─ 8. COUNT THE OUTCOME, LOG CONFLICTS AND APPLY PENALTIES
 │  └─ See "Penalty Mechanism" above
 │
 └─ 9. RETURN RESULT
@@ -757,48 +741,6 @@ execute_consensus(request, upstreams, scoring_engine)
        disagreeing_upstreams,
        metadata: { selection_method, response_groups, duration_ms }
      }
-```
-
-### Response Hashing Flow
-
-```
-hash_response(response: &JsonRpcResponse) -> u64
-│
-├─ 1. CREATE HASHER
-│  └─ hasher = DefaultHasher::new()
-│
-├─ 2. HASH RESULT FIELD
-│  ├─ IF response.result.is_some():
-│  │  ├─ json_str = serde_json::to_string(response.result)
-│  │  └─ json_str.hash(&mut hasher)
-│  └─ ELSE: skip
-│
-├─ 3. HASH ERROR FIELD
-│  ├─ IF response.error.is_some():
-│  │  ├─ error.code.hash(&mut hasher)
-│  │  └─ error.message.hash(&mut hasher)
-│  └─ ELSE: skip
-│
-└─ 4. RETURN HASH
-   └─ hasher.finish() → u64
-```
-
-**Example**:
-```rust
-JsonRpcResponse {
-    jsonrpc: "2.0",
-    result: Some(json!({"number": "0x123"})),
-    error: None,
-    id: json!(1),
-}
-
-↓ hash_response() ↓
-
-1. Create hasher
-2. Serialize result: "{\"number\":\"0x123\"}"
-3. Hash string: 0xabcd1234...
-4. No error, skip
-5. Return: 0xabcd1234...
 ```
 
 ## Testing Strategy
