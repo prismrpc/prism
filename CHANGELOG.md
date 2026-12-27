@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* `max_response_size_mb` in `[upstreams]` limits the size of the answers that Prism reads from providers, 512 MB by default. Compressed answers count with their unpacked size. Before, a single answer could fill the memory. The client gets an error with code -32602 instead of a larger answer, and the provider stays in use
+
 ### Changed
 * Prism asks its providers for answers compressed with gzip, and unpacks them. Blocks, receipts and logs arrive much smaller, and nothing has to be configured. Providers that do not compress work as before
 

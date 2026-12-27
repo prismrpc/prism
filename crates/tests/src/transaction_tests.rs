@@ -204,6 +204,20 @@ async fn accepted_transaction_is_found_if_all_providers_fail() {
 }
 
 #[tokio::test]
+async fn accepted_transaction_is_found_if_the_answer_is_too_large() {
+    let large = ("eth_sendRawTransaction", Answer::Result(json!("x".repeat(1000))));
+    let found = ("eth_getTransactionByHash", Answer::Result(json!({"hash": HASH})));
+    let limited = || UpstreamManagerBuilder::new().max_response_size(1000);
+
+    let a = Node::start(&[large.clone(), found]).await;
+    assert_eq!(send(&manager_with(&[&a], limited())).await, Ok(json!(HASH)));
+
+    let b = Node::start(&[large]).await;
+    let error = send(&manager_with(&[&b], limited())).await.unwrap_err();
+    assert!(error.starts_with("Response size exceeded"), "{error}");
+}
+
+#[tokio::test]
 async fn rejected_transaction_is_not_sent_again() {
     for message in
         ["insufficient funds for gas * price + value", "replacement transaction underpriced"]

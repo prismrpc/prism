@@ -241,6 +241,13 @@ pub enum UpstreamError {
     #[error("Invalid response: {0}")]
     InvalidResponse(String),
 
+    /// The answer is larger than Prism accepts, so it was not read to the end.
+    #[error(
+        "Response size exceeded: the answer is larger than Prism accepts. Ask for less, for \
+         example for a smaller block range"
+    )]
+    ResponseTooLarge,
+
     /// All configured upstream endpoints are unhealthy or unavailable.
     #[error("No healthy upstreams available")]
     NoHealthyUpstreams,
@@ -309,13 +316,14 @@ impl UpstreamError {
     /// Permanent errors include:
     /// - Invalid requests (bad input from client)
     /// - Invalid responses (parsing errors, likely protocol issues)
+    /// - Responses that are too large
     /// - HTTP 4xx client errors (except 429 rate limit)
     /// - RPC client errors (invalid params, method not found, etc.)
     /// - RPC execution errors (transaction reverts, out of gas, etc.)
     #[must_use]
     pub fn is_permanent(&self) -> bool {
         match self {
-            Self::InvalidRequest(_) | Self::InvalidResponse(_) => true,
+            Self::InvalidRequest(_) | Self::InvalidResponse(_) | Self::ResponseTooLarge => true,
             Self::HttpError(status, _) => {
                 // 4xx client errors are permanent (except 429 which is transient)
                 (400..=499).contains(status) && *status != 429
@@ -344,9 +352,9 @@ impl UpstreamError {
     /// Returns `true` if another upstream can probably answer the request.
     ///
     /// This is the case if the upstream failed, limits the requests, is blocked by its circuit
-    /// breaker or does not serve this block, state or range. Invalid requests and reverts are the
-    /// same everywhere, and [`Self::ConcurrencyLimit`] is a limit of Prism that all upstreams
-    /// share.
+    /// breaker or does not serve this block, state or range. Invalid requests, reverts and the
+    /// size of the answer are the same everywhere, and [`Self::ConcurrencyLimit`] is a limit of
+    /// Prism that all upstreams share.
     #[must_use]
     pub fn should_try_next_upstream(&self) -> bool {
         self.should_penalize_upstream() ||
@@ -383,7 +391,7 @@ impl UpstreamError {
     /// example because the connection was lost before the answer.
     #[must_use]
     pub(crate) fn is_outcome_unknown(&self) -> bool {
-        self.should_penalize_upstream()
+        self.should_penalize_upstream() || matches!(self, Self::ResponseTooLarge)
     }
 
     /// Returns the error that tells a client more, or `other` if both are equally useful.
@@ -395,6 +403,7 @@ impl UpstreamError {
         let rank = |error: &Self| match error {
             Self::NoHealthyUpstreams => 0,
             Self::CircuitBreakerOpen => 1,
+            Self::ResponseTooLarge => 3,
             _ if error.is_request_error() => 3,
             _ => 2,
         };
@@ -420,7 +429,7 @@ impl UpstreamError {
     /// - Execution errors (transaction issues from client)
     /// - Request errors (block, state or range that the upstream cannot serve)
     /// - Rate limits (expected behavior, not an error)
-    /// - Prism's own concurrency limit
+    /// - Prism's own limits for concurrent requests and for the size of a response
     #[must_use]
     pub fn should_penalize_upstream(&self) -> bool {
         match self {
@@ -617,6 +626,7 @@ mod tests {
         for error in [
             UpstreamError::InvalidRequest("bad".into()),
             UpstreamError::ConcurrencyLimit("limit".into()),
+            UpstreamError::ResponseTooLarge,
             UpstreamError::NoHealthyUpstreams,
             UpstreamError::HttpError(400, String::new()),
             UpstreamError::RpcError(-32600, "invalid request".into(), None),
@@ -636,6 +646,7 @@ mod tests {
             (UpstreamError::Timeout, UpstreamError::HttpError(503, "down".into()), "down"),
             (UpstreamError::Timeout, refused(), "range"),
             (refused(), UpstreamError::Timeout, "range"),
+            (UpstreamError::ResponseTooLarge, UpstreamError::Timeout, "toolarge"),
         ] {
             let error = format!("{:?}", first.or_more_useful(second)).to_lowercase();
             assert!(error.contains(expected), "{error} should contain {expected}");
@@ -776,6 +787,7 @@ mod tests {
 
         // Should not penalize (client errors)
         assert!(!UpstreamError::InvalidRequest("bad".into()).should_penalize_upstream());
+        assert!(!UpstreamError::ResponseTooLarge.should_penalize_upstream());
         assert!(!UpstreamError::HttpError(400, "Bad Request".into()).should_penalize_upstream());
         assert!(
             !UpstreamError::HttpError(429, "Too Many Requests".into()).should_penalize_upstream()

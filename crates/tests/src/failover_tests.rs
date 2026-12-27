@@ -324,6 +324,45 @@ async fn errors_of_the_provider_open_its_breaker() {
     }
 }
 
+/// The answer of another provider would be just as large.
+#[tokio::test]
+async fn answers_that_are_too_large_do_not_count_against_the_provider() {
+    let builder = || {
+        UpstreamManagerBuilder::new()
+            .chain_state(Arc::new(ChainState::new()))
+            .max_response_size(1000)
+    };
+    let consensus = ConsensusConfig {
+        enabled: true,
+        methods: vec!["eth_call".to_string()],
+        ..ConsensusConfig::default()
+    };
+    for (builder, providers_per_request) in [
+        (builder(), 1),
+        (builder().enable_scoring(), 1),
+        (builder().enable_hedging(), 1),
+        (builder().consensus_config(consensus), 2),
+    ] {
+        let large = Answer::Result(json!("x".repeat(1000)));
+        let (a, b) = (Provider::start(large.clone()).await, Provider::start(large).await);
+        let manager = builder.build().unwrap();
+        manager.add_upstream(a.config("a"));
+        manager.add_upstream(b.config("b"));
+
+        for _ in 0..3 {
+            let result = manager.send_request_auto(&call()).await;
+            assert!(matches!(result, Err(UpstreamError::ResponseTooLarge)), "{result:?}");
+        }
+
+        assert_eq!(a.requests() + b.requests(), 3 * providers_per_request);
+        for upstream in manager.get_all_upstreams().iter() {
+            assert_eq!(upstream.get_circuit_breaker_failure_count().await, 0);
+            assert_eq!(upstream.failed_requests(), 0);
+            assert!(upstream.is_healthy().await && !upstream.should_be_avoided());
+        }
+    }
+}
+
 #[tokio::test]
 async fn rate_limited_provider_is_avoided_while_there_are_others() {
     for limit in [
@@ -387,6 +426,7 @@ async fn own_connection_limit_does_not_count_against_the_provider() {
             permit_timeout_ms: 20,
             permit_timeout_scarce_ms: 20,
             scarce_permit_threshold: 0,
+            ..HttpClientConfig::default()
         })
         .unwrap(),
     );

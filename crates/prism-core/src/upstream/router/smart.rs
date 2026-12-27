@@ -154,7 +154,10 @@ impl SmartRouter {
                     is_outcome_unknown |= e.is_outcome_unknown();
                     last_error = last_error.or_more_useful(e);
                 }
-                Err(error) => return Err(Failure { error, is_outcome_unknown }),
+                Err(error) => {
+                    is_outcome_unknown |= error.is_outcome_unknown();
+                    return Err(Failure { error, is_outcome_unknown });
+                }
             }
         }
 

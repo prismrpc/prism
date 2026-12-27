@@ -16,6 +16,7 @@ const ERROR_NAMES: Record<string, string> = {
   network_error: "Connection broke off",
   http_error: "HTTP error",
   invalid_response: "Unreadable answer",
+  response_too_large: "Answer too large",
   circuit_breaker_open: "Not asked, because it was paused",
   concurrency_limit: "Too many requests at once",
   rpc_rate_limit: "Rate limit reached",
