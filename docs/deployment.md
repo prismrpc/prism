@@ -333,11 +333,16 @@ rpc_circuit_breaker_state{upstream}   # 0 = closed, 0.5 = half-open, 1 = open
 
 # Consensus metrics
 rpc_consensus_queries_total{method,outcome}   # agreed, conflict, timing or too_few
+
+# Checks against the block hash
+rpc_answer_checks_total{upstream,check,outcome}   # verified, mismatch, wrong, differs, unchecked or suspended
 ```
 
 Methods that Prism does not support are counted as `method="unsupported"`.
 
 `outcome="conflict"` means that providers contradict each other, so one of them has wrong data. The log then contains a warning with their names. See [consensus](./components/consensus/README.md#key-metrics-to-track) for the other values.
+
+`outcome="wrong"` means that a provider returned a block, transaction or receipts that do not match their hash, while another one had content that does. See [verification](./components/verification/README.md).
 
 For percentiles, add up the buckets first:
 

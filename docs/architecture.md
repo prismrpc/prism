@@ -122,6 +122,7 @@ prism-core/src/
 │   ├── health.rs:9-146             # HealthChecker
 │   ├── http_client.rs              # HttpClient (reqwest wrapper)
 │   ├── load_balancer.rs            # LoadBalancer (round-robin fallback)
+│   ├── answers.rs                  # Checks answers against the block hash
 │   ├── calls.rs                    # CallCounter (calls sent to each upstream)
 │   ├── circuit_breaker.rs          # CircuitBreaker pattern
 │   ├── websocket.rs                # WebSocketHandler (chain tip subscription)
@@ -136,6 +137,8 @@ prism-core/src/
 │   │   ├── validator.rs            # Response validation logic
 │   │   └── config.rs               # Consensus configuration
 │   └── errors.rs                   # UpstreamError enum
+│
+├── verification/                   # Verifier (hashes and roots of blocks, transactions, receipts)
 │
 └── utils/
     ├── mod.rs                      # Utility exports
@@ -505,6 +508,7 @@ max_parallel = 2
 
 See component-specific documentation for detailed configuration:
 - [Consensus System](components/consensus/README.md)
+- [Verification](components/verification/README.md)
 - [Hedging System](components/hedging/README.md)
 - [Scoring System](components/scoring/README.md)
 

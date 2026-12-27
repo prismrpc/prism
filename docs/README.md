@@ -60,6 +60,8 @@ Detailed documentation for each system component is organized in the `components
   - [consensus/README.md](components/consensus/README.md) - Consensus system overview and use cases
   - [consensus/architecture.md](components/consensus/architecture.md) - Consensus engine design and implementation
   - [consensus/configuration.md](components/consensus/configuration.md) - Configuration reference for consensus validation
+- **Verification** - Blocks, transactions and receipts checked against the block hash
+  - [verification/README.md](components/verification/README.md) - What is checked, what is not covered, and how false alarms are avoided
 - **Hedging System** - Tail latency optimization through parallel requests
   - [hedging/README.md](components/hedging/README.md) - Request hedging overview and strategy
   - [hedging/architecture.md](components/hedging/architecture.md) - Hedge executor design and implementation
@@ -241,6 +243,7 @@ Prometheus metrics available at `/metrics`:
 - `rpc_cache_hits_total` - Cache hits by method
 - `rpc_upstream_calls_total` - Calls really sent, by upstream, method and reason. See [Calls to Providers](deployment.md#calls-to-providers)
 - `rpc_upstream_errors_by_type_total` - Upstream errors by provider and type
+- `rpc_answer_checks_total` - Answers checked against the block hash, by provider, part and outcome
 - `rpc_request_duration_seconds` - Request latency histogram
 
 ## Testing Infrastructure
