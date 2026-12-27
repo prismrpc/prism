@@ -79,7 +79,7 @@ This document provides a deep technical dive into the consensus validation archi
    │  └─ tokio::spawn(upstream_c.send_request(&req))
    │
    ├─ Wait for responses, at most config.timeout_seconds
-   │  ├─ Ask another upstream for each one that fails or refuses the request
+   │  ├─ Ask another upstream for each one that fails, refuses the request or is silent for too long
    │  ├─ Ask further ones if all have answered without a consensus
    │  └─ At most 500 ms longer once the missing ones cannot change the result
    │
@@ -695,13 +695,14 @@ execute_consensus(request, upstreams, scoring_engine)
 │
 ├─ 3. SORT UPSTREAMS
 │  ├─ By score if scoring is enabled, those to avoid at the moment last
-│  └─ The first config.max_count are asked, the others are reserves
+│  └─ The first config.max_count are asked, and as many others are reserves
 │
 ├─ 4. PARALLEL EXECUTION
 │  ├─ FOR EACH of the first config.max_count upstreams:
 │  │  └─ Spawn a task that sends the request and records the outcome for the score
 │  │
 │  ├─ An upstream failed or refused the request: Ask the next reserve
+│  ├─ A quarter of config.timeout_seconds is over: Ask one reserve for each silent upstream
 │  ├─ All answered without a consensus: Ask as many reserves as are missing for config.min_count
 │  │
 │  └─ Wait until all answered, config.timeout_seconds are over, or the result is decided

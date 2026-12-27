@@ -711,18 +711,41 @@ async fn contradicting_answers_are_rejected_whatever_applies_to_failures() {
 
 #[tokio::test]
 async fn all_attempts_share_one_deadline() {
-    let answers = [
-        Answer::Result(json!("0x1")),
-        Answer::Result(json!("0x2")),
-        Answer::Hang,
-        Answer::Result(json!("0x1")),
-    ];
+    let answers =
+        [Answer::Result(json!("0x1")), Answer::Result(json!("0x2")), Answer::Hang, Answer::Hang];
     let config = ConsensusConfig { timeout_seconds: 1, ..two_at_first() };
     let setup = Setup::at_tip(&answers, config).await;
     let start = Instant::now();
     assert!(matches!(setup.query(receipt()).await, Err(UpstreamError::ConsensusFailure(_))));
     assert!(start.elapsed() < Duration::from_millis(1500), "took {:?}", start.elapsed());
-    assert_eq!(setup.requests(), [1, 1, 1, 0]);
+    assert_eq!(setup.requests(), [1, 1, 1, 1]);
+}
+
+/// Some requests may take longer than the timeout of consensus, so that they do not fail before.
+#[tokio::test]
+async fn upstreams_that_hang_are_replaced_before_the_timeout() {
+    let good = Answer::Result(json!("0x1"));
+    let answers = [good.clone(), Answer::Hang, good.clone(), good];
+    let config = ConsensusConfig { timeout_seconds: 2, ..two_at_first() };
+    let setup = Setup::at_tip(&answers, config).await;
+    let logs = JsonRpcRequest::new(
+        "eth_getLogs",
+        Some(json!([{"fromBlock": "0x1", "toBlock": "0x1"}])),
+        json!(1),
+    );
+    let start = Instant::now();
+    let result = setup.query(logs).await.expect("two upstreams agree");
+    assert!(result.consensus_achieved);
+    assert!(start.elapsed() < Duration::from_millis(1500), "took {:?}", start.elapsed());
+    assert_eq!(setup.requests(), [1, 1, 1, 0], "one for each that hangs");
+}
+
+/// A client can send such requests at will.
+#[tokio::test]
+async fn a_request_that_everyone_refuses_is_not_sent_to_all_upstreams() {
+    let setup = Setup::at_tip(&vec![refusal(); 7], two_at_first()).await;
+    assert!(matches!(setup.query(receipt()).await, Err(UpstreamError::RpcError(..))));
+    assert_eq!(setup.requests(), [1, 1, 1, 1, 0, 0, 0]);
 }
 
 #[tokio::test]

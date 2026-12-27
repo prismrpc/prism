@@ -62,10 +62,11 @@ enabled = true
 
 How many upstreams are asked at first, in parallel.
 
-Healthy upstreams beyond this number are reserves. They are only asked if they can help:
+The next healthy upstreams are reserves, as many as `max_count` again. They are only asked if they can help:
 
 - One for each upstream that fails, limits its requests or refuses this one, for example because it does not have the old state
-- If all have answered without a consensus, as many as are missing for `min_count`, at least one. This is repeated until there is a consensus or no upstream is left. It does not happen for estimates, because they always differ, and not if the request itself is invalid
+- One for each upstream that has not answered after a quarter of `timeout_seconds`, and again after each further quarter
+- If all have answered without a consensus, as many as are missing for `min_count`, at least one. This is repeated until there is a consensus or no reserve is left. It does not happen for estimates, because they always differ, and not if the request itself is invalid
 
 All of them share the one limit of `timeout_seconds`. With `failure_behavior = "ReturnError"`, no reserves are asked.
 
@@ -76,6 +77,7 @@ The upstreams are asked in the order of the configuration, or of their score if 
 - Practical minimum: `2` (allows basic validation)
 - Recommended: `3-5` (balances validation and overhead)
 - With as many upstreams as `max_count`, there are no reserves
+- One request never goes to more than twice this number of upstreams
 
 **Trade-offs**:
 

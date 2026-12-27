@@ -39,6 +39,15 @@ use crate::upstream::misbehavior::MisbehaviorTracker;
 /// still useful to find out if they disagree.
 const STRAGGLER_WAIT: Duration = Duration::from_millis(500);
 
+/// After each of these parts of the timeout, reserves are asked in place of upstreams that are
+/// still silent. Some requests may take longer than the timeout, so waiting for their failure is no
+/// option.
+const PARTS_OF_TIMEOUT: u32 = 4;
+
+/// How many times `max_count` upstreams are asked for one request, including the reserves. Clients
+/// can cause requests that every upstream refuses.
+const MAX_ROUNDS: usize = 2;
+
 pub struct ConsensusEngine {
     config: Arc<RwLock<ConsensusConfig>>,
     misbehavior_tracker: Option<Arc<MisbehaviorTracker>>,
@@ -475,10 +484,10 @@ impl ConsensusEngine {
 
     /// Queries multiple upstreams in parallel.
     ///
-    /// Asks the first `max_count` upstreams. The others are reserves: one of them is asked for each
-    /// upstream that fails or refuses the request, and as many as could decide the result if there
-    /// is no agreement after all answers. More answers do not help if any failure is an error, or
-    /// if each upstream has its own answer, see [`is_estimate`].
+    /// Asks the first `max_count` upstreams. As many others are reserves: one of them is asked for
+    /// each upstream that fails, refuses the request or is silent for too long, and as many as
+    /// could decide the result if there is no agreement after all answers. More answers do not help
+    /// if any failure is an error, or if each upstream has its own answer, see [`is_estimate`].
     ///
     /// Waits for all answers, but not longer than the configured timeout, and only for
     /// [`STRAGGLER_WAIT`] once the missing answers cannot change the result anymore. The result is
@@ -490,8 +499,13 @@ impl ConsensusEngine {
         scoring_engine: &Arc<ScoringEngine>,
         config: &ConsensusConfig,
     ) -> Vec<Option<(Arc<str>, Result<JsonRpcResponse, UpstreamError>)>> {
-        let mut deadline =
-            tokio::time::Instant::now() + Duration::from_secs(config.timeout_seconds);
+        let timeout = Duration::from_secs(config.timeout_seconds);
+        let mut deadline = tokio::time::Instant::now() + timeout;
+        // An interval of zero is not allowed
+        let part = (timeout / PARTS_OF_TIMEOUT).max(Duration::from_millis(1));
+        let mut replace_silent = tokio::time::interval(part);
+        replace_silent.tick().await; // The first tick is immediate
+        let upstreams = &upstreams[..upstreams.len().min(config.max_count * MAX_ROUNDS)];
 
         let mut queries = JoinSet::new();
         let mut results = Vec::with_capacity(upstreams.len());
@@ -513,8 +527,22 @@ impl ConsensusEngine {
         // With `ReturnError`, every missing answer can still turn the result into an error
         let accepts_failures = !matches!(config.failure_behavior, FailureBehavior::ReturnError);
 
-        while let Ok(Some(finished)) = tokio::time::timeout_at(deadline, queries.join_next()).await
-        {
+        loop {
+            let finished = tokio::select! {
+                biased;
+                finished = queries.join_next() => match finished {
+                    Some(finished) => finished,
+                    None => break,
+                },
+                () = tokio::time::sleep_until(deadline) => break,
+                _ = replace_silent.tick() => {
+                    if accepts_failures && !votes.is_decided(queries.len()) {
+                        ask(queries.len(), &mut queries, &mut results);
+                    }
+                    continue;
+                }
+            };
+
             let mut has_failed = false;
             if let Ok((index, result)) = finished {
                 match &result {
