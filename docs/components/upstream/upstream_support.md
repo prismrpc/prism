@@ -390,7 +390,7 @@ ResponseTooLarge
 
 **Handling**:
 - The client gets the error with code -32602 and has to ask for less, for example for a smaller block range
-- Not sent to another upstream, because its answer would be just as large
+- Not sent to another upstream, because its answer would be just as large. Methods whose result is always small, such as `eth_getBalance`, are sent to the next one
 - Does not count against the circuit breaker or the score
 
 #### No Healthy Upstreams

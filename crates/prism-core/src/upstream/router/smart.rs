@@ -140,7 +140,7 @@ impl SmartRouter {
 
             match Self::send_to_upstream(&upstream, request, ctx).await {
                 Ok(response) => return Ok(response),
-                Err(e) if e.should_try_next_upstream() => {
+                Err(e) if e.should_try_next_upstream(&request.method) => {
                     let upstream = &upstream.config().name;
                     let (method, others) = (&request.method, candidates.len());
                     if e.is_request_error() {
@@ -154,10 +154,7 @@ impl SmartRouter {
                     is_outcome_unknown |= e.is_outcome_unknown();
                     last_error = last_error.or_more_useful(e);
                 }
-                Err(error) => {
-                    is_outcome_unknown |= error.is_outcome_unknown();
-                    return Err(Failure { error, is_outcome_unknown });
-                }
+                Err(error) => return Err(Failure { error, is_outcome_unknown }),
             }
         }
 
@@ -275,7 +272,10 @@ impl SmartRouter {
         };
         Self::record_outcome(serving_name, request, start.elapsed(), &result, ctx).await;
         match result {
-            Err(e) if e.should_try_next_upstream() && start.elapsed() < FAILOVER_WINDOW => {
+            Err(e)
+                if e.should_try_next_upstream(&request.method) &&
+                    start.elapsed() < FAILOVER_WINDOW =>
+            {
                 let others = ctx.find_other_upstreams(request, &known).await;
                 if others.is_empty() {
                     return Err(e);

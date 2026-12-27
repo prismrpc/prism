@@ -807,7 +807,7 @@ mod tests {
                 panic!("expected an error, got {result:?}");
             };
             assert_eq!(error.to_string(), "Connection failed: response decode error");
-            assert!(error.should_try_next_upstream());
+            assert!(error.should_try_next_upstream("eth_call"));
         }
     }
 

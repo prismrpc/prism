@@ -827,7 +827,7 @@ Errors flow through these layers:
 
 ### Retry Decision Logic
 
-The router decides with `UpstreamError::should_try_next_upstream()` if another upstream gets the request. See [Failover](./upstream_router.md#failover) for the errors.
+The router decides with `UpstreamError::should_try_next_upstream(method)` if another upstream gets the request. See [Failover](./upstream_router.md#failover) for the errors.
 
 ### Error Context
 

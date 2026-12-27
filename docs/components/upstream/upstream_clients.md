@@ -812,7 +812,7 @@ pub enum UpstreamError {
     - HTTP: No permit in time
 
 11. **`ResponseTooLarge`**: The answer is larger than `max_response_size`
-    - The client has to ask for less. Another upstream is not tried, and the upstream is not penalized
+    - The client has to ask for less. Another upstream is only tried if the result of the method is always small, and the upstream is not penalized
 
 ### Error Context
 

@@ -74,7 +74,7 @@ With scoring and with response-time selection, a request that an upstream cannot
 | Data, ranges or methods that the upstream does not serve, such as "header not found", "missing trie node", "query returned more than 10000 results" or "method not found". The error code does not matter, because some providers use `-32600` or `-32602` for their limits | Yes | No |
 | Other JSON-RPC errors, for example that a provider wants an address in `eth_getLogs` | Yes | No |
 | Prism's own limit for concurrent requests | No | No |
-| A successful answer larger than `max_response_size_mb` in `[upstreams]` | No | No |
+| A successful answer larger than `max_response_size_mb` in `[upstreams]` | Only if the result of the method is always small, such as `eth_getBalance` or `eth_sendRawTransaction`. For others, such as `eth_getLogs`, the next answer would be just as large | No |
 
 An upstream that is avoided still gets requests if there is no other one.
 

@@ -215,6 +215,11 @@ async fn accepted_transaction_is_found_if_the_answer_is_too_large() {
     let b = Node::start(&[large]).await;
     let error = send(&manager_with(&[&b], limited())).await.unwrap_err();
     assert!(error.starts_with("Response size exceeded"), "{error}");
+
+    // Another provider gets the transaction as well
+    let c = Node::sending(Answer::Result(json!(HASH))).await;
+    assert_eq!(send(&manager_with(&[&b, &c], limited())).await, Ok(json!(HASH)));
+    assert_eq!(c.count("eth_sendRawTransaction"), 1);
 }
 
 #[tokio::test]

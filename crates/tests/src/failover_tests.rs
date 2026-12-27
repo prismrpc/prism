@@ -324,7 +324,7 @@ async fn errors_of_the_provider_open_its_breaker() {
     }
 }
 
-/// The answer of another provider would be just as large.
+/// With `eth_call`, the answer of another provider would be just as large.
 #[tokio::test]
 async fn answers_that_are_too_large_do_not_count_against_the_provider() {
     let builder = || {
@@ -360,6 +360,33 @@ async fn answers_that_are_too_large_do_not_count_against_the_provider() {
             assert_eq!(upstream.failed_requests(), 0);
             assert!(upstream.is_healthy().await && !upstream.should_be_avoided());
         }
+    }
+}
+
+/// The result of `eth_getBalance` is always small, so another provider can answer.
+#[tokio::test]
+async fn small_result_is_requested_elsewhere_if_the_answer_is_too_large() {
+    let builder = || {
+        UpstreamManagerBuilder::new()
+            .chain_state(Arc::new(ChainState::new()))
+            .max_response_size(1000)
+    };
+    let balance = JsonRpcRequest::new(
+        "eth_getBalance",
+        Some(json!(["0x0000000000000000000000000000000000000001", "latest"])),
+        json!(7),
+    );
+    for builder in [builder(), builder().enable_scoring(), builder().enable_hedging()] {
+        let a = Provider::start(Answer::Result(json!("x".repeat(1000)))).await;
+        let b = Provider::start(ok()).await;
+        let manager = builder.build().unwrap();
+        manager.add_upstream(a.config("a"));
+        manager.add_upstream(b.config("b"));
+
+        assert_eq!(served_by(&manager.send_request_auto(&balance).await), "b");
+        assert_eq!(a.requests(), 1, "the first provider should have been tried first");
+        assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Closed);
+        assert_eq!(manager.get_all_upstreams()[0].failed_requests(), 0);
     }
 }
 
