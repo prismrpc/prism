@@ -83,6 +83,7 @@ Its code is in `crates/server/src/admin`.
 - An API key is in the answer to its creation and never again.
 - `/admin/apikeys` is 404 if `[auth]` is off.
 - `source` in an answer says if it comes from Prometheus. If not, `data` is a single value for the time since the start.
+- Without Prometheus, the numbers for each method can miss requests under load. Their sum can be lower than `total-requests`, which does not.
 - Counts of a provider start over with every scoring window (30 minutes by default), except for `calls`, which count since the start. The figures on the overview count since the start.
 - `p99Improvement` in the hedging statistics is an estimate, not a measurement. Don't show it.
 - The server allows the UI to load its own files only (`Content-Security-Policy` in `ui.rs`): no inline scripts, no `data:` URLs, nothing from other servers.

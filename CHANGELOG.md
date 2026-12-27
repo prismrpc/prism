@@ -11,7 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Prism counts the calls that it really sends to each provider, with every retry, hedged request, consensus request and health check, and the new blocks it loads for the cache. `rpc_upstream_calls_total` has the labels `upstream`, `method` and `reason` (`client`, or `internal` for calls of Prism itself). The overview of the admin UI shows them next to the received requests, and the list of providers shows them for each provider. In the admin API, they are in `/admin/metrics/kpis` and as `calls` in `/admin/upstreams`
 
 ### Changed
-* The number of requests in the admin UI and in `/admin/metrics/kpis` is complete. Before, some were left out under load
+* The total number of requests no longer leaves some out under load. This is the number on the overview of the admin UI and in `/admin/metrics/kpis`, and without Prometheus also the one on the traffic page and in `/admin/metrics/request-volume`. Without Prometheus, the numbers for each method can still miss some
+* In the library, `HttpClient::send_request` needs a `Call` as its first parameter, which says how the attempts are counted. `HttpClient::calls` returns the totals
 
 ## [Released]
 

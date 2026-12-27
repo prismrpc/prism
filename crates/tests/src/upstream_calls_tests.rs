@@ -127,7 +127,7 @@ async fn test_health_checks_are_calls_of_prism_itself() {
 }
 
 #[tokio::test]
-async fn test_nothing_is_counted_while_the_circuit_breaker_is_open() {
+async fn test_unsent_requests_are_not_counted_while_the_circuit_breaker_is_open() {
     let client = Arc::new(HttpClient::new().unwrap());
     let upstream = endpoint("broken", "http://127.0.0.1:9", &client);
     for _ in 0..10 {

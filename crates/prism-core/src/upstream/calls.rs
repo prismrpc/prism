@@ -1,8 +1,8 @@
 //! Counts what Prism really sends to its upstreams.
 //!
-//! `rpc_requests_total` counts each request of a client once. Hedging, consensus and retries can
-//! turn it into several calls, and Prism also sends calls that no client asked for. Every attempt
-//! is counted here, so the numbers can be compared with those of the provider.
+//! `rpc_requests_total` counts each finished request of a client once. Hedging, consensus and
+//! retries can turn it into several calls, and Prism also sends calls that no client asked for.
+//! Every attempt is counted here, so the numbers can be compared with those of the provider.
 
 use crate::{metrics::record_upstream_call, types::counted_method};
 use dashmap::DashMap;

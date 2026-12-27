@@ -316,14 +316,15 @@ histogram_quantile(0.95, sum by (le) (rate(rpc_request_duration_seconds_bucket[5
 
 #### Calls to Providers
 
-`rpc_requests_total` counts every request of a client once, also if the cache answers it. Requests that Prism rejects, such as those with an unsupported method, are not included. `rpc_upstream_calls_total` counts what Prism really sends to a provider. Compare this one with the numbers of your provider. `reason` says why a call was sent:
+`rpc_requests_total` counts every request of a client once, also if the cache answers it. A request counts when it is finished. If the client gives up before, it is missing here, but the calls that were already sent for it count. Requests that Prism rejects, such as those with an unsupported method, are not included either. `rpc_upstream_calls_total` counts what Prism really sends to a provider. Compare this one with the numbers of your provider. `reason` says why a call was sent:
 
 | `reason` | Calls |
 |----------|-------|
 | `client` | To answer requests of clients. Hedging, consensus, retries and the parts of a log query that are not in the cache can turn one request into several calls |
 | `internal` | For Prism itself: health checks, checks of the block height and for reorgs, blocks and receipts that are loaded into the cache after a new block was announced, and the subscription to new blocks |
 
-- Every attempt counts, also if there is no answer, or if Prism does not wait for it anymore because another provider was faster. An attempt that never reached the provider, for example because it refused the connection, counts as well. Nothing is counted while the circuit breaker is open, because nothing is sent then.
+- Every attempt counts, also if there is no answer, or if Prism does not wait for it anymore because another provider was faster. An attempt that never reached the provider, for example because it refused the connection, counts as well.
+- While the circuit breaker is open, requests of clients and health checks are not sent, so they do not count. The subscription to new blocks and the blocks that are loaded after an announcement do not depend on it, and still count.
 - Via WebSocket, only the subscription request counts, as `eth_subscribe`. New connections, pings and the announced blocks do not. Some providers charge for announced blocks, so their number can be higher.
 - `method` is a supported method, `eth_getBlockReceipts` or `eth_subscribe`. Programs that use Prism as a library can also send batches, and each one counts once as `batch`.
 - Calls of `prism-cli`, for example to test providers, are not included.
