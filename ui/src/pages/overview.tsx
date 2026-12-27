@@ -59,7 +59,7 @@ export function Overview() {
           {(data) => (
             <Figures
               items={[
-                { label: "Requests received", value: count(figure(data, "total-requests")) },
+                { label: "Requests received", value: count(figure(data, "total-requests")), note: "Without rejected and cancelled ones" },
                 {
                   label: "Calls sent to providers",
                   value: count(figure(data, "upstream-calls")),

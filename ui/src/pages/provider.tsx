@@ -162,6 +162,17 @@ export function ProviderPage() {
     )
   }
 
+  const calls = (
+    <Section title="Calls sent since Prism started" intro="Every attempt counts, also if the provider did not answer or Prism did not need the answer anymore.">
+      <Figures
+        items={[
+          { label: "For clients", value: count(provider.calls.client), note: "With retries, hedging and consensus" },
+          { label: "For Prism itself", value: count(provider.calls.internal), note: "Health checks and new blocks" },
+        ]}
+      />
+    </Section>
+  )
+
   return (
     <>
       <PageHeader title={provider.name} actions={<Actions provider={provider} breakerIsClosed={provider.circuitBreakerState === "closed"} />}>
@@ -175,7 +186,10 @@ export function ProviderPage() {
       </PageHeader>
 
       {!provider.enabled ? (
-        <p className="px-gutter">Prism does not ask this provider while it is turned off, so there is nothing to show.</p>
+        <>
+          <p className="px-gutter">Prism does not ask this provider while it is turned off, so there are no current readings.</p>
+          {calls}
+        </>
       ) : (
         <>
           <div className="grid lg:grid-cols-2">
@@ -187,14 +201,7 @@ export function ProviderPage() {
             </Section>
           </div>
 
-          <Section title="Calls sent since Prism started" intro="Every attempt counts, also if the provider did not answer or Prism did not need the answer anymore.">
-            <Figures
-              items={[
-                { label: "For clients", value: count(provider.calls.client), note: "With retries, hedging and consensus" },
-                { label: "For Prism itself", value: count(provider.calls.internal), note: "Health checks and new blocks" },
-              ]}
-            />
-          </Section>
+          {calls}
 
           <Section title="Time to answer" actions={<RangePicker value={range} onChange={setRange} />}>
             <Loaded query={latency}>

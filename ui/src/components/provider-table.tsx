@@ -54,8 +54,9 @@ export function ProviderTable({ providers }: { providers: Provider[] }) {
                       <span className="w-10 text-right text-muted">{percent(share)}</span>
                     </span>
                   </td>
-                  <td className="number" title={describeCalls(provider.calls)}>
+                  <td className="number">
                     {count(provider.calls.client + provider.calls.internal)}
+                    <span className="block text-sm text-muted">{describeCalls(provider.calls)}</span>
                   </td>
                   <td className="number">{provider.latencyP90 ? milliseconds(provider.latencyP90) : NONE}</td>
                   <td className="number">{isAsked ? percent(provider.errorRate * 100) : NONE}</td>
