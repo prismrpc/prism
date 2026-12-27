@@ -8,11 +8,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+* `max_response_size_mb` in `[upstreams]` limits the size of the answers that Prism reads from providers, 512 MB by default. Compressed answers count with their unpacked size. Before, Prism read answers of any size. The client gets an error with code -32602 instead of a larger answer, and the provider stays in use. Processing an answer takes several times its size, so set a lower limit on servers with little memory. `config/docker.toml` sets 128 MB, which fits the memory limit of 2 GB in `docker/docker-compose.prod.yml`
+* Prism warns at the start about settings in the configuration file that it does not know, with their full path, for example `upstreams.providers[0].wieght`. A misspelled setting or section was ignored before. `prism-cli config validate` shows the same warnings, and fails with the new option `--strict`. Environment variables are not checked, because Kubernetes sets some that start with `PRISM_`
+* Text values in the configuration file can contain environment variables, for example `https_url = "https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"`. API keys do not have to be in the file anymore. A missing or empty variable is an error. Logs, the admin API and `prism-cli config show` contain URLs with the name of the variable instead of the value. Other settings such as names are shown with the value, so do not put secrets into them. If a value in your file already contains `${`, write `$${` instead
+* `eth_getBlockReceipts`, which returns all receipts of a block with one request. The block can be a number, a tag or a hash. If a provider answers `null`, another one is asked, as for single receipts
+* `eth_getBlockReceipts` is answered from the cache if Prism has the block and the receipts of all its transactions. With a WebSocket connection to a provider, this is the case for new blocks. Otherwise the receipts are cached when a client requests them by number or hash, provided that the block itself is in the cache because it was requested by its number. They then also serve `eth_getTransactionReceipt`, and `eth_getLogs` if they were requested by number and the block is deep enough below the newest one (`safety_depth` of the log cache, 12 by default). Requests with a tag such as `latest` always go to a provider
+* For `latest`, `eth_getBlockReceipts` returns the receipts of the newest block that a healthy provider has, as `eth_getBlockByNumber` does with the block. The exception is a provider that lags behind and whose newest block is empty: its empty list is returned
+* `eth_getProof`, `eth_createAccessList`, `eth_simulateV1` and `eth_blobBaseFee`. Except for `eth_blobBaseFee`, they are sent to a provider that has the requested block. Failed calls in a simulation reach the client as the provider reports them
+* API keys without a list of allowed methods can use the new methods as well. Each request counts as one, although `eth_simulateV1`, `eth_getProof` and `eth_getBlockReceipts` can be expensive for a provider. Keys with a list do not get the new methods by themselves
 * Prism counts the calls that it really sends to each provider, with every retry, hedged request, consensus request and health check, and the new blocks it loads for the cache. `rpc_upstream_calls_total` has the labels `upstream`, `method` and `reason` (`client`, or `internal` for calls of Prism itself). The overview of the admin UI shows them next to the received requests, and the list of providers shows them for each provider. In the admin API, they are in `/admin/metrics/kpis` and as `calls` in `/admin/upstreams`
 
 ### Changed
+* Prism asks its providers for answers compressed with gzip, and unpacks them. Blocks, receipts and logs arrive much smaller, and nothing has to be configured. Providers that do not compress work as before
 * The total number of requests no longer leaves some out under load. This is the number on the overview of the admin UI and in `/admin/metrics/kpis`, and without Prometheus also the one on the traffic page and in `/admin/metrics/request-volume`. Without Prometheus, the numbers for each method can still miss some
 * In the library, `HttpClient::send_request` needs a `Call` as its first parameter, which says how the attempts are counted. `HttpClient::calls` returns the totals
+
+### Fixed
+* `prism-cli config generate` writes `config/example.toml`, which works without changes. The old file had two settings that do not exist anymore, and two providers that do not work without an API key. The command also creates the directory of the file
+* If a provider returns fewer receipts for a new block than the block has transactions, the logs in them do not count as all logs of the block. `eth_getLogs` could miss logs after that
+* A block hash with many leading zeros is not taken for a block number when Prism looks for a provider that has the block
+* Consensus does not penalize providers for different answers if the request contains `latest` or another tag in an object with `blockNumber`
+* A call or a transaction that every provider refuses for the same reason, for example because its fee for blobs is too low, is not sent to further providers and does not count as a failure of the provider
+* If a provider does not offer a method, for example because it is not part of the plan, the next one is asked, also if the error has the code of an invalid request (`-32600`). With HTTP 403 or 404, such a refusal does not count as a failure of the provider if the answer is a JSON-RPC error that says so. A wrong API key still counts
 
 ## [Released]
 

@@ -2,6 +2,7 @@
 //!
 //! This crate contains various test modules:
 //!
+//! - `block_receipts_tests`: Tests for block receipts from the cache
 //! - `cache_cleanup_tests`: Tests for cache background cleanup and tip-triggered invalidation
 //! - `hedging_tests`: Integration tests for request hedging functionality
 //! - `scoring_tests`: Integration tests for multi-factor upstream scoring
@@ -57,6 +58,9 @@
 
 // `assert!(list.is_empty())` reads better than the comparison with a typed empty array
 #![allow(clippy::assert_is_empty)]
+
+#[cfg(test)]
+mod block_receipts_tests;
 
 #[cfg(test)]
 mod cache_cleanup_tests;

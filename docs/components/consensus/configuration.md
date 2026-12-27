@@ -552,7 +552,8 @@ List of RPC methods that require consensus validation.
 - **Sending**: `eth_sendRawTransaction` (Prism does not start with it in this list, because a transaction is sent to one provider)
 - **Chain metadata**: `eth_chainId`, `net_version` (static values)
 - **Current state**: `eth_blockNumber` (changes constantly, no benefit from consensus)
-- **Estimates**: `eth_estimateGas`, `eth_gasPrice`, `eth_maxPriorityFeePerGas` and `eth_feeHistory` (differ between clients, so there is no penalty for them)
+- **Estimates and simulations**: `eth_estimateGas`, `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_blobBaseFee`, `eth_feeHistory`, `eth_createAccessList` and `eth_simulateV1` (differ between clients, so there is no penalty for them)
+- **Large answers**: `eth_getBlockReceipts` (possible, but every provider then sends all receipts of the block, which can be megabytes. Some clients add `blockTimestamp` to the logs, so put `"*.logs.*.blockTimestamp"` into `ignore_fields` for this method)
 
 **Example - Minimal**:
 ```toml

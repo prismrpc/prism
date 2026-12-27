@@ -229,6 +229,34 @@ impl TransactionCache {
             .collect()
     }
 
+    /// Returns the receipts of a block in the order of its transactions, or `None` unless all are
+    /// cached.
+    ///
+    /// Does not count as hits or misses of the receipt cache.
+    #[must_use]
+    pub fn get_receipts_of(&self, body: &BlockBody) -> Option<Vec<Arc<ReceiptRecord>>> {
+        body.transactions
+            .iter()
+            .zip(0..)
+            .map(|(hash, index)| {
+                self.receipts_by_hash
+                    .get(hash)
+                    .filter(|r| r.block_hash == body.hash && r.transaction_index == index)
+                    .map(|receipt| Arc::clone(&receipt))
+            })
+            .collect()
+    }
+
+    /// Counts a request for all receipts of a block as one hit or miss of the receipt cache.
+    pub(crate) fn record_receipt_lookup(&self, is_hit: bool) {
+        let counter = if is_hit {
+            &self.receipt_hits
+        } else {
+            &self.receipt_misses
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// Checks if a transaction or receipt of another block at the same height is cached.
     pub(crate) fn has_other_block(&self, block_number: u64, block_hash: &[u8; 32]) -> bool {
         let has_other_transaction = self.block_transactions.get(&block_number).is_some_and(|txs| {
@@ -299,26 +327,6 @@ impl TransactionCache {
             }
 
             transactions
-        } else {
-            Vec::new()
-        }
-    }
-
-    /// Returns all cached receipts for a block.
-    ///
-    /// Returns empty vec if none is cached.
-    #[must_use]
-    pub fn get_block_receipts(&self, block_number: u64) -> Vec<Arc<ReceiptRecord>> {
-        if let Some(tx_hashes) = self.block_receipts.get(&block_number) {
-            let mut receipts = Vec::with_capacity(tx_hashes.len());
-
-            for tx_hash in tx_hashes.iter() {
-                if let Some(receipt_arc) = self.get_receipt(tx_hash) {
-                    receipts.push(receipt_arc);
-                }
-            }
-
-            receipts
         } else {
             Vec::new()
         }
@@ -490,7 +498,8 @@ mod tests {
         assert_eq!(block_txs.len(), 1);
         assert_eq!(block_txs[0].hash, [1u8; 32]);
 
-        let block_receipts = cache.get_block_receipts(1000);
+        let body = BlockBody { hash: [2u8; 32], transactions: vec![[1u8; 32]] };
+        let block_receipts = cache.get_receipts_of(&body).expect("receipts of the block");
         assert_eq!(block_receipts.len(), 1);
         assert_eq!(block_receipts[0].transaction_hash, [1u8; 32]);
     }
@@ -715,8 +724,8 @@ mod tests {
         }
         assert!(cache.get_block_transactions(100).is_empty());
         assert_eq!(cache.get_block_transactions(101).len(), 1);
-        assert!(cache.get_block_receipts(100).is_empty());
-        assert_eq!(cache.get_block_receipts(101).len(), 1);
+        assert!(!cache.block_receipts.contains_key(&100));
+        assert_eq!(cache.block_receipts.get(&101).map(|hashes| hashes.len()), Some(1));
 
         cache.invalidate_block(100).await;
         assert!(cache.get_transaction(&[1; 32]).is_some());
@@ -811,24 +820,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_block_index_get_block_receipts_returns_all() {
-        let config = TransactionCacheConfig::default();
-        let cache = TransactionCache::new(&config).expect("valid config");
+    async fn test_receipts_of_a_block_are_all_or_none() {
+        let cache = TransactionCache::new(&TransactionCacheConfig::default()).expect("valid");
+        let receipt = |hash: u8, index: u32| ReceiptRecord {
+            transaction_index: index,
+            ..create_test_receipt([hash; 32], 1000)
+        };
+        let hash = receipt(1, 0).block_hash;
+        let body = BlockBody { hash, transactions: vec![[2; 32], [1; 32]] };
+        let found = || {
+            let receipts = cache.get_receipts_of(&body)?;
+            Some(receipts.iter().map(|r| r.transaction_hash).collect::<Vec<_>>())
+        };
 
-        // Insert transactions and receipts
-        cache.insert_transaction(create_test_transaction([1u8; 32], Some(1000))).await;
-        cache.insert_receipt(create_test_receipt([1u8; 32], 1000)).await;
-        cache.insert_transaction(create_test_transaction([2u8; 32], Some(1000))).await;
-        cache.insert_receipt(create_test_receipt([2u8; 32], 1000)).await;
+        cache.insert_receipt(receipt(1, 1)).await;
+        assert_eq!(found(), None, "one receipt is missing");
+        cache.insert_receipt(receipt(2, 0)).await;
+        assert_eq!(found(), Some(body.transactions.clone()));
 
-        // Get receipts for block 1000
-        let block_receipts = cache.get_block_receipts(1000);
-        assert_eq!(block_receipts.len(), 2);
+        cache
+            .insert_receipt(ReceiptRecord { block_hash: [0xEE; 32], ..receipt(2, 0) })
+            .await;
+        assert_eq!(found(), None, "one receipt is of another block");
+        cache.insert_receipt(receipt(2, 1)).await;
+        assert_eq!(found(), None, "the receipt says that it has another position");
 
-        // Verify correct receipts returned
-        let hashes: Vec<[u8; 32]> = block_receipts.iter().map(|r| r.transaction_hash).collect();
-        assert!(hashes.contains(&[1u8; 32]));
-        assert!(hashes.contains(&[2u8; 32]));
+        let empty = BlockBody { hash, transactions: vec![] };
+        assert_eq!(cache.get_receipts_of(&empty).map(|receipts| receipts.len()), Some(0));
+        assert_eq!((cache.receipt_hit_count(), cache.receipt_miss_count()), (0, 0));
     }
 
     #[tokio::test]
@@ -839,9 +858,6 @@ mod tests {
         // Query non-existent block
         let block_txs = cache.get_block_transactions(9999);
         assert_eq!(block_txs.len(), 0);
-
-        let block_receipts = cache.get_block_receipts(9999);
-        assert_eq!(block_receipts.len(), 0);
     }
 
     #[tokio::test]

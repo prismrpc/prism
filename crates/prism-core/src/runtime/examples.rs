@@ -269,6 +269,7 @@ pub mod testing_example {
                 circuit_breaker_threshold: 2,
                 circuit_breaker_timeout_seconds: 1,
             }],
+            ..Default::default()
         };
 
         // Build runtime for testing

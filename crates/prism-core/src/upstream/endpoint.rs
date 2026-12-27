@@ -226,6 +226,7 @@ impl UpstreamEndpoint {
                 "eth_chainId" |
                 "eth_gasPrice" |
                 "eth_maxPriorityFeePerGas" |
+                "eth_blobBaseFee" |
                 "eth_getBlockByNumber" |
                 "eth_getBlockByHash" |
                 "eth_getTransactionByHash" |
@@ -804,9 +805,11 @@ impl UpstreamEndpoint {
     /// and `eth_getLogs` gets 30s due to potentially large result sets.
     fn get_timeout_for_method(&self, method: &str) -> Duration {
         match method {
-            "eth_blockNumber" | "eth_chainId" | "eth_gasPrice" | "eth_maxPriorityFeePerGas" => {
-                Duration::from_secs(5)
-            }
+            "eth_blockNumber" |
+            "eth_chainId" |
+            "eth_gasPrice" |
+            "eth_maxPriorityFeePerGas" |
+            "eth_blobBaseFee" => Duration::from_secs(5),
             "eth_getBlockByNumber" |
             "eth_getBlockByHash" |
             "eth_getTransactionByHash" |

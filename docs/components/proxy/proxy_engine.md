@@ -177,17 +177,22 @@ pub fn is_method_supported(method: &str) -> bool
 - `eth_gasPrice` - Current gas price
 - `eth_maxPriorityFeePerGas` - Suggested tip for a transaction
 - `eth_feeHistory` - Base fees and tips of a range of blocks
+- `eth_blobBaseFee` - Base fee for blobs in the next block
 - `eth_getBalance` - Account balance lookup
 - `eth_getBlockByHash` - Block retrieval by hash (cached)
 - `eth_getBlockByNumber` - Block retrieval by number (cached)
 - `eth_getLogs` - Event logs with advanced caching
 - `eth_getTransactionByHash` - Transaction lookup (cached)
 - `eth_getTransactionReceipt` - Transaction receipt (cached)
+- `eth_getBlockReceipts` - Receipts of all transactions of a block (cached)
 - `eth_getCode` - Code of a contract
 - `eth_getStorageAt` - Storage slot of a contract
+- `eth_getProof` - Account and storage slots with their Merkle proofs
 - `eth_getTransactionCount` - Number of transactions of an account
 - `eth_call` - Call of a contract without a transaction
 - `eth_estimateGas` - Gas that a transaction needs
+- `eth_createAccessList` - Addresses and storage slots that a transaction uses
+- `eth_simulateV1` - Simulates several blocks with calls
 - `eth_sendRawTransaction` - Sends a signed transaction
 
 **Implementation Note:**
@@ -371,6 +376,8 @@ match request.method.as_str() {
         blocks_handler.handle_block_by_number_request(request).await,
     "eth_getBlockByHash" =>
         blocks_handler.handle_block_by_hash_request(request).await,
+    "eth_getBlockReceipts" =>
+        blocks_handler.handle_block_receipts_request(request).await,
     "eth_getTransactionByHash" =>
         transactions_handler.handle_transaction_by_hash_request(request).await,
     "eth_getTransactionReceipt" =>
@@ -382,10 +389,11 @@ match request.method.as_str() {
 
 **Routing Strategy:**
 
-**Specialized Handlers** (5 methods):
+**Specialized Handlers** (6 methods):
 - `eth_getLogs`: Advanced partial-range caching with concurrent missing range fetch
 - `eth_getBlockByNumber`: Block header/body caching with special tag handling
 - `eth_getBlockByHash`: Block lookup by hash with header/body separation
+- `eth_getBlockReceipts`: All receipts of a block, if none of them is missing in the cache
 - `eth_getTransactionByHash`: Transaction data caching
 - `eth_getTransactionReceipt`: Receipt caching
 

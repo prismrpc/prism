@@ -117,6 +117,7 @@ impl MetricsState for UpstreamError {
             }
             Self::Network(_) => "network_error",
             Self::InvalidResponse(_) => "invalid_response",
+            Self::ResponseTooLarge => "response_too_large",
             Self::NoHealthyUpstreams => "no_healthy_upstreams",
             Self::CircuitBreakerOpen => "circuit_breaker_open",
             Self::InvalidRequest(_) => "invalid_request",
@@ -129,7 +130,10 @@ impl MetricsState for UpstreamError {
         use crate::upstream::errors::RpcErrorCategory;
 
         match self {
-            Self::Timeout | Self::Network(_) | Self::ConcurrencyLimit(_) => 0.5,
+            Self::Timeout |
+            Self::Network(_) |
+            Self::ResponseTooLarge |
+            Self::ConcurrencyLimit(_) => 0.5,
             Self::RpcError(code, message, _) => {
                 match RpcErrorCategory::from_code_and_message(*code, message) {
                     RpcErrorCategory::ClientError |
@@ -1341,6 +1345,9 @@ requests{upstream="gone"} 7
             "connection_failed"
         );
         assert_eq!(UpstreamError::ConnectionFailed("test".to_string()).as_gauge_value(), 1.0);
+
+        assert_eq!(UpstreamError::ResponseTooLarge.as_metric_str(), "response_too_large");
+        assert_eq!(UpstreamError::ResponseTooLarge.as_gauge_value(), 0.5);
 
         assert_eq!(UpstreamError::NoHealthyUpstreams.as_metric_str(), "no_healthy_upstreams");
         assert_eq!(UpstreamError::NoHealthyUpstreams.as_gauge_value(), 1.0);

@@ -261,6 +261,30 @@ level = "info"
 format = "json"  # Use "json" for production
 ```
 
+### Keeping Secrets out of the File
+
+Every text value in the file can contain environment variables as `${NAME}`. The file can then be kept in Git:
+
+```toml
+[[upstreams.providers]]
+name = "alchemy"
+chain_id = 1
+https_url = "https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"
+wss_url = "wss://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"
+```
+
+- Docker: `docker run -e ALCHEMY_KEY ...` or `--env-file`. In a compose file, add `- ALCHEMY_KEY` under `environment`
+- systemd: `EnvironmentFile=/opt/prism/secrets.env`, with a line `ALCHEMY_KEY=...` in this file
+- Kubernetes: `env` with `valueFrom.secretKeyRef`, or `envFrom` with a secret
+
+Prism does not start if a variable is missing or empty. The error names the variable and the setting. `prism-cli config validate`, `show` and `test-upstreams` need the variables too. In a CI job without the secrets, set them to a placeholder.
+
+Write `$${` for a literal `${`. Other uses of `$` have no special meaning. The value of a variable is used as it is, so a `${` in it is not replaced.
+
+Logs, the admin API, the masked configuration export and `prism-cli config show` contain `${ALCHEMY_KEY}` instead of the key. This applies to URLs. The `admin_token` is always hidden, and other settings such as names are shown with the value, so do not put secrets into them. The key itself is only in an export with `includeSecrets=true` and in the output of `config show --show-sensitive`.
+
+Providers that you add with the admin API are stored in `db/dynamic_upstreams.json` with their full URL. Variables do not work there.
+
 ### Validating Configuration
 
 ```bash
@@ -273,6 +297,8 @@ docker run --rm --entrypoint prism-cli \
   ghcr.io/prismrpc/prism:0.3.0 \
   config validate
 ```
+
+It warns about settings that Prism does not know, for example because of a typing error. Add `--strict` to fail in this case, for example in a CI job.
 
 ---
 
@@ -443,6 +469,8 @@ deploy:
       memory: 512M
 ```
 
+Set `max_response_size_mb` in `[upstreams]` to fit the memory limit. Prism reads answers of up to 512 MB from providers by default, and reading and parsing that many logs takes about 2 GB. `config/docker.toml` sets 128 MB for the 2 GB above. Several large answers at the same time need more. See [UpstreamsConfig](./components/config/config.md#upstreamsconfig).
+
 ### 5. Log Aggregation
 
 Use JSON logging for production:
@@ -510,6 +538,7 @@ prism-cli config test-upstreams
 **High memory usage:**
 - Reduce cache sizes in configuration
 - Lower `retain_blocks` value
+- Lower `max_response_size_mb` in `[upstreams]`, if the memory rises with large answers, for example to `eth_getLogs`
 
 **Authentication database errors:**
 - Ensure `/app/db` volume is mounted

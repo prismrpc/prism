@@ -1,5 +1,7 @@
 //! Hides credentials in URLs before they are logged or shown.
 
+use parking_lot::RwLock;
+use std::collections::BTreeMap;
 use url::{Host, Url};
 
 /// Replaces a secret completely.
@@ -7,7 +9,28 @@ pub const MASKED: &str = "***";
 
 const SENSITIVE_PARAMETERS: [&str; 5] = ["key", "token", "secret", "password", "auth"];
 
+/// Texts from the configuration file that contain environment variables, and what to show instead.
+///
+/// It is global, because a URL is shown in many places that only know the URL, and because the
+/// value of a variable can be too short or too simple to be recognized as a key.
+static WITH_VARIABLES: RwLock<BTreeMap<String, String>> = RwLock::new(BTreeMap::new());
+
+/// Lets [`mask_url`] and [`mask_variables`] return `shown` for this text.
+pub(crate) fn show_instead(text: &str, shown: &str) {
+    WITH_VARIABLES.write().insert(text.to_string(), shown.to_string());
+}
+
+/// Returns a setting with `${NAME}` instead of the values of environment variables, if it has some
+/// from the configuration file. Other settings are returned as they are.
+#[must_use]
+pub fn mask_variables(setting: &str) -> String {
+    WITH_VARIABLES.read().get(setting).map_or(setting, String::as_str).to_string()
+}
+
 /// Hides the parts of a URL that can be credentials.
+///
+/// If the URL is from the configuration file and contains environment variables such as
+/// `${ALCHEMY_KEY}`, their names are shown.
 ///
 /// Providers accept API keys in the path, in the query, as the username and as a subdomain. All
 /// of these are masked, but the provider stays recognizable. Of long keys in the path the first
@@ -23,6 +46,10 @@ const SENSITIVE_PARAMETERS: [&str; 5] = ["key", "token", "secret", "password", "
 /// ```
 #[must_use]
 pub fn mask_url(url: &str) -> String {
+    if let Some(shown) = WITH_VARIABLES.read().get(url) {
+        return shown.clone();
+    }
+
     let Ok(mut parsed) = Url::parse(url) else {
         return "[invalid-url]".to_string();
     };

@@ -3,7 +3,7 @@
 
 export const PRISM_URL = __ENV.PRISM_URL || 'http://localhost:3030';
 
-// Prism's supported methods (from crates/prism-core/src/types.rs lines 5-17)
+// Prism's supported methods (ALLOWED_METHODS in crates/prism-core/src/types.rs)
 export const ALLOWED_METHODS = [
   'net_version',
   'web3_clientVersion',
@@ -17,6 +17,18 @@ export const ALLOWED_METHODS = [
   'eth_getTransactionByHash',
   'eth_getTransactionReceipt',
   'eth_getCode',
+  'eth_getTransactionCount',
+  'eth_call',
+  'eth_estimateGas',
+  'eth_sendRawTransaction',
+  'eth_feeHistory',
+  'eth_maxPriorityFeePerGas',
+  'eth_getStorageAt',
+  'eth_getBlockReceipts',
+  'eth_createAccessList',
+  'eth_getProof',
+  'eth_blobBaseFee',
+  'eth_simulateV1',
 ];
 
 // Devnet chain configuration (matches docker/devnet/config.test.toml)

@@ -122,6 +122,7 @@ fn start_runtime_with(https_url: &str, ws_url: Option<&str>, cache_enabled: bool
                     circuit_breaker_threshold: 2,
                     circuit_breaker_timeout_seconds: 1,
                 }],
+                ..Default::default()
             },
             cache: CacheConfig { enabled: cache_enabled, ..Default::default() },
             ..Default::default()
@@ -266,6 +267,61 @@ async fn test_cache_can_be_disabled() {
         assert_eq!(requests.load(Ordering::SeqCst), if enabled { 1 } else { 2 });
         runtime.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn test_receipts_of_an_announced_block_come_from_the_cache() {
+    let hash = format!("0x{}", "11".repeat(32));
+    let transactions = ["aa", "bb"].map(|byte| format!("0x{}", byte.repeat(32)));
+    let mut block = BlockResponseBuilder::new(100).with_hash(&hash).with_parent_hash(&hash).build();
+    block["transactions"] = json!(transactions);
+    let address = format!("0x{}", "22".repeat(20));
+    let receipts: Vec<_> = transactions
+        .iter()
+        .enumerate()
+        .map(|(index, transaction)| {
+            json!({
+                "transactionHash": transaction, "transactionIndex": format!("{index:#x}"),
+                "blockHash": hash, "blockNumber": "0x64", "from": address, "to": address,
+                "cumulativeGasUsed": "0x1", "gasUsed": "0x1", "contractAddress": null,
+                "logs": [], "logsBloom": "0x00", "status": "0x1", "type": "0x3",
+                "effectiveGasPrice": "0x1", "blobGasPrice": "0x1", "blobGasUsed": "0x20000"
+            })
+        })
+        .collect();
+
+    // Each of them is only requested once, by Prism itself
+    let mut http = mockito::Server::new_async().await;
+    let mut mocks = Vec::new();
+    for (method, result) in
+        [("eth_getBlockByNumber", block), ("eth_getBlockReceipts", json!(receipts))]
+    {
+        let mock = http
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(method.into()))
+            .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        mocks.push(mock);
+    }
+    let provider = Provider::start(Behavior::Announce).await;
+    let runtime = start_runtime_with(&http.url(), Some(&provider.url), true);
+    eventually("the receipts are not cached", || {
+        runtime.cache_manager().get_receipt(&[0xbb; 32]).is_some()
+    })
+    .await;
+
+    for block in ["0x64", &hash] {
+        let request = JsonRpcRequest::new("eth_getBlockReceipts", Some(json!([block])), json!(1));
+        let response = runtime.proxy_engine().process_request(request).await.unwrap();
+        assert_eq!(response.cache_status, Some(CacheStatus::Full), "{block}");
+        assert_eq!(response.result, Some(json!(receipts)), "{block}");
+    }
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+    runtime.shutdown().await;
 }
 
 #[tokio::test]

@@ -3,7 +3,7 @@
 //! Protects against malicious or buggy upstreams by validating data before caching.
 
 use crate::{
-    cache::types::LogFilter,
+    cache::types::{BlockBody, LogFilter},
     utils::hex_buffer::{parse_hex_array, parse_hex_or_decimal_u64},
 };
 use serde_json::Value;
@@ -85,6 +85,51 @@ pub fn validate_receipt_response(receipt_json: &Value, expected_tx_hash: &[u8; 3
 
     debug!(tx_hash = ?expected_tx_hash, "receipt validation passed");
     true
+}
+
+/// Checks if a receipt, or a log in one, belongs to another block than the one with this hash.
+///
+/// Without a hash, they do not count as belonging to another block.
+#[must_use]
+pub fn has_other_block(receipts: &[Value], block_hash: &[u8; 32]) -> bool {
+    let is_other_block = |item: &Value| {
+        let hash = item.get("blockHash").and_then(Value::as_str);
+        hash.is_some_and(|hash| parse_hex_array(hash) != Some(*block_hash))
+    };
+    receipts.iter().any(|receipt| {
+        let logs = receipt.get("logs").and_then(Value::as_array);
+        is_other_block(receipt) || logs.is_some_and(|logs| logs.iter().any(is_other_block))
+    })
+}
+
+/// Checks that these are the receipts of all transactions of a block, in the same order.
+///
+/// Their logs have to belong to the same block and transaction.
+#[must_use]
+pub fn are_receipts_of_block(receipts: &[Value], block_number: u64, body: &BlockBody) -> bool {
+    let is_hash = |item: &Value, field: &str, expected: &[u8; 32]| {
+        item.get(field).and_then(Value::as_str).and_then(parse_hex_array).as_ref() == Some(expected)
+    };
+    let number = |item: &Value, field: &str| {
+        item.get(field).and_then(Value::as_str).and_then(parse_hex_or_decimal_u64)
+    };
+    let belongs_to = |item: &Value, transaction: &[u8; 32], index: u64| {
+        is_hash(item, "blockHash", &body.hash) &&
+            is_hash(item, "transactionHash", transaction) &&
+            number(item, "blockNumber") == Some(block_number) &&
+            number(item, "transactionIndex") == Some(index)
+    };
+
+    receipts.len() == body.transactions.len() &&
+        receipts
+            .iter()
+            .zip(&body.transactions)
+            .zip(0..)
+            .all(|((receipt, hash), index)| {
+                let logs = receipt.get("logs").and_then(Value::as_array);
+                belongs_to(receipt, hash, index) &&
+                    logs.is_some_and(|logs| logs.iter().all(|log| belongs_to(log, hash, index)))
+            })
 }
 
 #[cfg(test)]
@@ -185,5 +230,35 @@ mod tests {
         });
 
         assert!(!validate_receipt_response(&receipt, &expected_hash));
+    }
+
+    #[test]
+    fn test_receipts_have_to_be_those_of_the_block() {
+        let hash = |byte: &str| format!("0x{}", byte.repeat(32));
+        let item = |transaction: &str, index: &str| {
+            json!({
+                "blockHash": hash("bb"), "blockNumber": "0x64",
+                "transactionHash": hash(transaction), "transactionIndex": index, "logs": []
+            })
+        };
+        let body = BlockBody { hash: [0xbb; 32], transactions: vec![[1; 32], [2; 32]] };
+        let mut receipts = vec![item("01", "0x0"), item("02", "0x1")];
+        receipts[1]["logs"] = json!([item("02", "0x1")]);
+
+        assert!(are_receipts_of_block(&receipts, 100, &body));
+        assert!(!are_receipts_of_block(&receipts, 101, &body));
+        assert!(!are_receipts_of_block(&receipts[..1], 100, &body));
+        assert!(!has_other_block(&receipts, &[0xbb; 32]));
+        let other_block = BlockBody { hash: [0xcc; 32], ..body.clone() };
+        assert!(!are_receipts_of_block(&receipts, 100, &other_block));
+        assert!(has_other_block(&receipts, &[0xcc; 32]));
+
+        receipts[1]["logs"] = json!([item("01", "0x0")]);
+        assert!(!are_receipts_of_block(&receipts, 100, &body), "log of another transaction");
+        receipts.reverse();
+        assert!(!are_receipts_of_block(&receipts, 100, &body), "wrong order");
+
+        let empty = BlockBody { transactions: vec![], ..body };
+        assert!(are_receipts_of_block(&[], 100, &empty));
     }
 }

@@ -21,6 +21,7 @@ AppConfig (Root)
 │   ├── max_concurrent_requests
 │   └── request_timeout_seconds
 ├── upstreams: UpstreamsConfig
+│   ├── max_response_size_mb
 │   └── providers: Vec<UpstreamProvider>
 │       ├── name
 │       ├── chain_id
@@ -162,6 +163,7 @@ Each provider represents a distinct RPC endpoint. With `weight = 2`, a provider 
 Container for all upstream provider configurations.
 
 **Fields:**
+- `max_response_size_mb: usize` - Largest answer that is read from a provider, in MB (default: 512)
 - `providers: Vec<UpstreamProvider>` - List of configured RPC providers
 
 **Default Implementation (Lines 231-258 in `crates/prism-core/src/config/mod.rs`):**
@@ -171,6 +173,10 @@ Includes two example providers:
 
 **Functionality:**
 Aggregates multiple upstream providers. The proxy engine uses this list for load balancing and failover. At least one provider must be configured; validation enforces this requirement.
+
+`max_response_size_mb` keeps very large answers out of the memory of the server. Prism stops reading an answer as soon as it is larger, and compressed answers count with their unpacked size. The client then gets an error with code -32602 that tells it to ask for less, for example for a smaller block range. The provider stays in use. The request is not sent to another one, because its answer would be just as large. Only methods whose result is always small, such as `eth_getBalance` or `eth_sendRawTransaction`, go to the next provider. The warning `answer is too large` in the log shows when this happens.
+
+The default is far above what providers send: the receipts of a block of 200 million gas are smaller than 200 MB, even if it contains nothing but the cheapest logs. The logs of 10,000 blocks, the longest range that Prism accepts, fit with about 80 token transfers per block. Set a lower limit on servers with little memory. The limit only counts the answer itself. Parsing it takes several times as much: with logs, the answer and its parsed form together took about 4 times the size in a measurement. An answer that consists of nothing but tiny values takes far more, up to about 100 times its size. So the limit is no complete protection from a provider that sends harmful answers on purpose. Several large answers can also arrive at the same time. `config/docker.toml` sets 128 MB for a container with 2 GB of memory.
 
 ### CacheConfig
 
@@ -600,7 +606,23 @@ The method uses `Environment::with_prefix("PRISM").separator("__")` which means:
 Returns `ConfigError` if:
 - File parsing fails (invalid TOML syntax)
 - Type conversion fails (e.g., string where number expected)
-- Deserialization fails (unknown fields with strict mode)
+- A required setting is missing, for example the `name` of a provider
+- An environment variable in the file is missing or empty, see below
+
+**Variables in the File:**
+`${NAME}` in a text value of the file is replaced with the environment variable `NAME`, also in lists and nested sections. A name consists of ASCII letters, digits and `_`, and does not start with a digit. This happens after the file is parsed and before the other sources are added, so it applies neither to `PRISM_` variables nor to `dynamic_upstreams.json`, and a value cannot change the structure of the file. A number or a boolean can be written as text, for example `bind_port = "${PORT}"`.
+
+- `$${` is a literal `${`
+- Values are not searched for further variables
+- The error for a missing or empty variable names the setting and the variable, for example `upstreams.providers[0].https_url: the environment variable ALCHEMY_KEY is not set`. If a setting has the wrong type, the error has `${NAME}` instead of the value
+- `mask_url` returns a URL from the file with `${NAME}` instead of the value, so logs, the admin API and `prism-cli config show` do not contain it. An export with `includeSecrets=true` contains the value, and `$${` for every `${` in a value
+
+**Unknown Settings:**
+Settings in the file that Prism does not know, for example because of a typing error, do not stop it. Their full paths, such as `upstreams.providers[0].wieght`, are in `AppConfig::unknown_settings`, and `validate()` logs a warning for each. This also applies to settings of older versions that were removed. The warning then says what to use instead.
+
+Environment variables are not checked, because names that start with `PRISM_` can come from somewhere else. Kubernetes sets some for a service called `prism`.
+
+`prism-cli config validate` shows the same warnings. With `--strict` it fails if there are unknown settings, for example in a CI job. Settings that Prism knows but does not use, `cache.cache_ttl_seconds` and `metrics.prometheus_port`, only cause a warning.
 
 **TOML File Optional:**
 The configuration file is marked as `required(false)` (line 338), meaning missing files fall back to defaults rather than erroring. This enables pure environment variable or programmatic configuration.
@@ -669,7 +691,7 @@ PRISM__ENVIRONMENT=production
 ```
 
 **Lists:**
-Lists such as `upstreams.providers` and `consensus.methods` can only be set in the file. Prism does not start if a variable names one of them. To keep API keys in provider URLs out of your repository, mount the whole file as a secret and set `PRISM_CONFIG` to its path.
+Lists such as `upstreams.providers` and `consensus.methods` can only be set in the file. Prism does not start if a variable names one of them. To keep API keys in provider URLs out of the file, write `${NAME}` in it, see [from_file()](#from_file).
 
 **Precedence:**
 Environment variables have the highest precedence and override both defaults and TOML file values.
@@ -694,6 +716,7 @@ pub fn validate(&self) -> Result<(), String>
    - All providers have non-empty HTTPS URLs
    - HTTPS URLs start with "http" or "https"
    - WebSocket URLs (if present) start with "ws" or "wss"
+   - `max_response_size_mb` must be greater than 0
 
 2. **Cache Configuration (Lines 452-454):**
    - No checks. A `cache_ttl_seconds` from older configurations only causes a warning
@@ -1258,6 +1281,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 | `server.bind_port` | 3030 | u16 |
 | `server.max_concurrent_requests` | 100 | usize |
 | `server.request_timeout_seconds` | 90 | u64 |
+| `upstreams.max_response_size_mb` | 512 | usize |
 | `upstreams.providers[].weight` | 1 | u32 |
 | `upstreams.providers[].timeout_seconds` | 30 | u64 |
 | `upstreams.providers[].circuit_breaker_threshold` | 2 | u32 |

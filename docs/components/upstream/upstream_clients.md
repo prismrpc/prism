@@ -40,6 +40,7 @@ pub struct HttpClientConfig {
     pub permit_timeout_ms: u64,
     pub permit_timeout_scarce_ms: u64,
     pub scarce_permit_threshold: usize,
+    pub max_response_size: usize,
 }
 ```
 
@@ -61,6 +62,11 @@ pub struct HttpClientConfig {
   - Default: 100
   - When `available_permits() < 100`, use shorter timeout
 
+- **`max_response_size`**: Largest answer that is read, in bytes
+  - Default: 512 MB
+  - Compressed answers count with their unpacked size
+  - Set by `max_response_size_mb` in `[upstreams]`
+
 **Default Configuration** (lines 20-30):
 ```rust
 impl Default for HttpClientConfig {
@@ -70,6 +76,7 @@ impl Default for HttpClientConfig {
             permit_timeout_ms: 10_000,
             permit_timeout_scarce_ms: 10_000,
             scarce_permit_threshold: 100,
+            max_response_size: 512 * 1024 * 1024,
         }
     }
 }
@@ -177,6 +184,7 @@ let config = HttpClientConfig {
     permit_timeout_ms: 1000,
     permit_timeout_scarce_ms: 300,
     scarce_permit_threshold: 200,
+    ..Default::default()
 };
 let client = HttpClient::with_config(config)?;
 ```
@@ -187,6 +195,7 @@ let client = HttpClient::with_config(config)?;
 - **Connect timeout**: 5 seconds
 - **Overall request timeout**: 45 seconds
 - **HTTP/2 adaptive window**: Enabled for better flow control
+- **Compression**: Requests ask for gzip (`Accept-Encoding: gzip`), and answers are unpacked while they are read. Answers without compression work as well
 - **TLS**: Rustls (memory-safe, no OpenSSL)
 - **Redirect policy**: None (don't follow redirects)
 - **User agent**: `rpc-aggregator/0.1.0`
@@ -223,9 +232,10 @@ let response_bytes = http_client.send_request(
 - `UpstreamError::Timeout`: The upstream did not answer in time
 - `UpstreamError::ConcurrencyLimit`: Too many concurrent requests, no permit in time
 - `UpstreamError::HttpError(status, text)`: Non-success HTTP status
-- `UpstreamError::ConnectionFailed`: Network or protocol error
+- `UpstreamError::ResponseTooLarge`: A successful answer is larger than `max_response_size`. It is not read to the end, and not requested again
+- `UpstreamError::ConnectionFailed`: Network or protocol error, or an answer that cannot be unpacked
 
-If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one.
+If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one. With HTTP 403 and 404, this only applies to errors that say that the method is not offered. Others can mean a wrong API key or URL.
 
 **Retry Logic** (lines 133, 175-227):
 - **Max retries**: 2
@@ -672,54 +682,11 @@ Caches block header, body, and transactions.
    }
    ```
 
-##### `fetch_receipts_for_block(...)` and `cache_receipts(...)`
+##### `fetch_receipts_for_block(...)`
 
-Fetch the receipts of a block with `eth_getBlockReceipts`, and cache them with their logs. Receipts of another block at the same height are not cached.
+Fetches the receipts of a block with `eth_getBlockReceipts`. Receipts of another block at the same height are dropped.
 
-**Processing Receipts** (lines 677-703):
-
-1. **Extract Logs and Receipts** (lines 679-695):
-   ```rust
-   let mut log_records = Vec::new();
-   let mut receipts_vec = Vec::new();
-
-   for receipt_json in receipts_array {
-       // Extract logs from each receipt
-       if let Some(logs) = receipt_json.get("logs").and_then(|v| v.as_array()) {
-           for log in logs {
-               if let Some((log_id, log_record)) = json_log_to_log_record(log) {
-                   log_records.push((log_id, log_record));
-               }
-           }
-       }
-
-       // Convert receipt
-       if let Some(receipt) = json_receipt_to_receipt_record(receipt_json) {
-           receipts_vec.push(receipt);
-       }
-   }
-   ```
-
-2. **Parallel Caching** (lines 711-762):
-   ```rust
-   let logs_fut = async {
-       cache_manager.insert_logs_bulk_no_stats(log_records).await;
-       cache_manager.update_stats_on_demand().await;
-   };
-
-   let receipts_fut = async {
-       cache_manager.insert_receipts_bulk_no_stats(receipts_vec).await;
-       cache_manager.transaction_cache.update_stats_on_demand().await;
-   };
-
-   tokio::join!(logs_fut, receipts_fut);
-   ```
-
-**Performance Optimization**:
-- Uses `*_no_stats()` methods for faster insertion
-- Updates stats separately (on-demand)
-- Parallel insertion of logs and receipts via `tokio::join!`
-- Logs detailed timing information for conversion and insertion
+`CacheManager::insert_block_receipts()` in `cache/block_receipts.rs` then caches them with their logs. The handler of `eth_getBlockReceipts` uses the same function. The logs only count as all logs of the block if each of them could be read, and if there is a receipt for every transaction of the block. The handler only caches the logs of blocks that are deep enough below the tip, see [Marking Coverage](../cache/log_cache.md#marking-coverage).
 
 ---
 
@@ -751,6 +718,9 @@ pub enum UpstreamError {
 
     #[error("Invalid response: {0}")]
     InvalidResponse(String),
+
+    #[error("Response size exceeded: ...")]
+    ResponseTooLarge,
 
     #[error("No healthy upstreams available")]
     NoHealthyUpstreams,
@@ -802,6 +772,9 @@ pub enum UpstreamError {
 
 10. **`ConcurrencyLimit(String)`**: Concurrency limit reached
     - HTTP: No permit in time
+
+11. **`ResponseTooLarge`**: The answer is larger than `max_response_size`
+    - The client has to ask for less. Another upstream is only tried if the result of the method is always small, and the upstream is not penalized
 
 ### Error Context
 
@@ -899,6 +872,7 @@ let config = HttpClientConfig {
     permit_timeout_ms: 1000,          // 1 second normal timeout
     permit_timeout_scarce_ms: 500,    // 500ms when scarce
     scarce_permit_threshold: 200,     // <200 permits = scarce
+    ..Default::default()
 };
 
 let client = HttpClient::with_config(config)?;
@@ -1116,6 +1090,7 @@ HttpClientConfig {
     permit_timeout_ms: 300,           // Fast timeout
     permit_timeout_scarce_ms: 100,    // Very fast when scarce
     scarce_permit_threshold: 200,
+    ..Default::default()
 }
 ```
 
@@ -1126,6 +1101,7 @@ HttpClientConfig {
     permit_timeout_ms: 2000,          // Longer timeout
     permit_timeout_scarce_ms: 1000,   // Still reasonable when scarce
     scarce_permit_threshold: 50,
+    ..Default::default()
 }
 ```
 
@@ -1136,6 +1112,7 @@ HttpClientConfig {
     permit_timeout_ms: 5000,          // Long timeout
     permit_timeout_scarce_ms: 2000,
     scarce_permit_threshold: 20,
+    ..Default::default()
 }
 ```
 

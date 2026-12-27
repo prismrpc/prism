@@ -1,3 +1,4 @@
+use prism_core::upstream::http_client::read_limited;
 use std::fmt;
 
 #[derive(Debug)]
@@ -45,6 +46,10 @@ impl From<serde_json::Error> for CliError {
 
 pub type CliResult<T> = Result<T, CliError>;
 
+/// Largest answer that is read, in bytes. The answers to these requests are tiny, and the providers
+/// can be unknown ones from a public list.
+const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
+
 /// Calls a method without parameters whose result is a hex number, such as `eth_blockNumber`.
 ///
 /// # Errors
@@ -60,7 +65,7 @@ pub async fn call_rpc(client: &reqwest::Client, url: &str, method: &str) -> Resu
         .map_err(|e| e.without_url().to_string())?;
 
     let status = response.status();
-    let body = response.bytes().await.map_err(|e| e.without_url().to_string())?;
+    let body = read_limited(response, MAX_RESPONSE_SIZE).await.map_err(|e| e.to_string())?;
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     if let Some(error) = body.get("error").filter(|error| !error.is_null()) {
         let message = error["message"].as_str().map_or_else(|| error.to_string(), String::from);
