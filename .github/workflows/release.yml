@@ -236,7 +236,9 @@ jobs:
         run: test -f ui/dist/index.html
 
       - name: Build release binaries
-        run: cargo build --release --target ${{ matrix.target }} --bin server --bin cli
+        env:
+          GIT_COMMIT: ${{ github.sha }}
+        run: BUILD_DATE=$(date -u +%F) cargo build --release --target ${{ matrix.target }} --bin server --bin cli
 
       - name: Create archive
         shell: bash
@@ -308,12 +310,19 @@ jobs:
         id: platform
         run: echo "name=$(echo '${{ matrix.platform }}' | tr '/' '-')" >> $GITHUB_OUTPUT
 
+      - name: Get build date
+        id: date
+        run: echo "date=$(date -u +%F)" >> $GITHUB_OUTPUT
+
       - name: Build and push by digest
         id: build
         uses: docker/build-push-action@v6
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          build-args: |
+            GIT_COMMIT=${{ github.sha }}
+            BUILD_DATE=${{ steps.date.outputs.date }}
           outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=${{ needs.get-version.outputs.dry_run != 'true' }},name-canonical=true,push=${{ needs.get-version.outputs.dry_run != 'true' }}
           cache-from: type=gha,scope=${{ steps.platform.outputs.name }}
           cache-to: type=gha,mode=max,scope=${{ steps.platform.outputs.name }}

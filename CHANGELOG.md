@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 * The admin server tells browsers not to show it inside other websites
 
+### Fixed
+* The binaries and the Docker image contain the commit and the date of their build. `/admin/system/info` always answered `unknown` before
+
 ## [Released]
 
 ## [Version 0.2.1](https://github.com/prismrpc/prism/releases/tag/v0.2.1)
