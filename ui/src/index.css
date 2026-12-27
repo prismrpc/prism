@@ -9,6 +9,7 @@
   --foreground: #1b1035;
   --muted-foreground: #514a63;
   --border: #b3b3bd;
+  --scrollbar: #77718a;
   --link: #2b45d4;
 
   /* States. Always next to a shape and a word, never alone. */
@@ -68,6 +69,33 @@
   ::selection {
     background: var(--foreground);
     color: var(--surface);
+  }
+  /* A slim bar without arrows. The transparent border keeps the area to grab wide. */
+  ::-webkit-scrollbar {
+    width: 14px;
+    height: 14px;
+  }
+  ::-webkit-scrollbar-track,
+  ::-webkit-scrollbar-corner {
+    background: transparent;
+  }
+  ::-webkit-scrollbar-thumb {
+    min-width: 3rem;
+    min-height: 3rem;
+    border: 4px solid transparent;
+    border-radius: 6px;
+    background: var(--scrollbar) padding-box;
+  }
+  ::-webkit-scrollbar-thumb:is(:hover, :active) {
+    border-width: 3px;
+    background-color: var(--foreground);
+  }
+  /* Firefox. In Chrome, these two would switch off the rules above. */
+  @supports not selector(::-webkit-scrollbar) {
+    * {
+      scrollbar-width: thin;
+      scrollbar-color: var(--scrollbar) transparent;
+    }
   }
   button:not(:disabled),
   summary,

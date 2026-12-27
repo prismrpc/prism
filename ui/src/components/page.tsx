@@ -83,10 +83,13 @@ export function Facts({ items }: { items: [name: string, value: ReactNode][] }) 
   )
 }
 
-/** Wide tables scroll on their own, so that the page itself never does. */
+/**
+ * Wide tables scroll on their own, so that the page itself never does. The space at the sides is
+ * at least as wide as the padding of a row action, which would cause a scrollbar otherwise.
+ */
 export function TableScroll({ children, label }: { children: ReactNode; label: string }) {
   return (
-    <div role="region" aria-label={label} tabIndex={0} className="relative -mx-gutter overflow-x-auto px-gutter pb-1">
+    <div role="region" aria-label={label} tabIndex={0} className="relative -mx-[max(var(--gutter),0.5rem)] overflow-x-auto px-[max(var(--gutter),0.5rem)] pb-1">
       {children}
     </div>
   )
