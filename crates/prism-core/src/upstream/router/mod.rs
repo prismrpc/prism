@@ -19,7 +19,6 @@ use crate::{
         load_balancer::LoadBalancer,
         scoring::ScoringEngine,
     },
-    utils::hex_buffer::format_hex_u64,
 };
 use futures::{future::join_all, stream::FuturesUnordered, StreamExt};
 use std::sync::Arc;
@@ -230,32 +229,29 @@ impl RoutingContext {
         heights.into_iter().max().unwrap_or(0).min(self.chain_state.current_tip())
     }
 
-    /// Raises the answer to `eth_blockNumber` to the newest block that a healthy upstream has.
-    ///
-    /// Otherwise clients would see new blocks late if the upstream that answers lags behind, and
-    /// the number would go back and forth between upstreams of different height. Requests for the
-    /// block go to an upstream that has it, see [`Self::get_capable_upstreams`].
-    pub(super) async fn raise_block_number(
+    /// Returns the newest block that a healthy upstream has, if this response is about the newest
+    /// block and contains an older one because the upstream that answered lags behind.
+    pub(super) async fn newer_block(
         &self,
         request: &JsonRpcRequest,
-        response: &mut JsonRpcResponse,
-    ) {
-        if request.method != "eth_blockNumber" {
-            return;
+        response: &JsonRpcResponse,
+    ) -> Option<u64> {
+        if !asks_for_head(request) {
+            return None;
         }
-        let Some(answer) = extract_block_number(request, response) else {
-            return;
-        };
+        let answer = extract_block_number(request, response)?;
         let newest = self.newest_available_block().await;
-        if newest > answer {
-            tracing::debug!(
-                upstream = response.serving_upstream.as_deref().unwrap_or("unknown"),
-                answer,
-                newest,
-                "upstream lags behind, answering with the newest block"
-            );
-            response.result = Some(serde_json::Value::String(format_hex_u64(newest)));
+        if newest <= answer {
+            return None;
         }
+        tracing::debug!(
+            upstream = response.serving_upstream.as_deref().unwrap_or("unknown"),
+            method = %request.method,
+            answer,
+            newest,
+            "upstream lags behind, another one has a newer block"
+        );
+        Some(newest)
     }
 
     /// Checks if any healthy upstreams are available.

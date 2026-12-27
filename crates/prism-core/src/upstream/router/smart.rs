@@ -4,6 +4,7 @@ use super::{asks_for_head, extract_block_number, may_exist_elsewhere, RoutingCon
 use crate::{
     types::{JsonRpcRequest, JsonRpcResponse},
     upstream::{endpoint::UpstreamEndpoint, errors::UpstreamError},
+    utils::hex_buffer::format_hex_u64,
 };
 use std::{
     sync::Arc,
@@ -29,8 +30,8 @@ const SECOND_OPINION_TIMEOUT: Duration = Duration::from_secs(5);
 /// 4. Response-time-aware selection (fallback)
 ///
 /// Without consensus, a request that fails because of the upstream is sent to the next one, and one
-/// more upstream is asked if the first one does not have the block, transaction or receipt. The
-/// answer to `eth_blockNumber` is raised if another upstream has a newer block.
+/// more upstream is asked if the first one does not have the block, transaction or receipt. If the
+/// newest block was requested and another upstream has a newer one, that is the answer.
 ///
 /// Transactions and the number of pending transactions are special, see
 /// `send_transaction` and `highest_transaction_count`.
@@ -298,23 +299,65 @@ impl SmartRouter {
         if others.is_empty() {
             others = ctx.find_other_upstreams(request, response.serving_upstream.as_slice()).await;
         }
-        let Some(other) = Self::select_upstream(&others, ctx).await else {
+        let Some(second) = Self::ask_other(request, &others, ctx).await else {
             return response;
         };
+        debug!(
+            missing_at = response.serving_upstream.as_deref().unwrap_or("unknown"),
+            found_at = second.serving_upstream.as_deref().unwrap_or("unknown"),
+            method = %request.method,
+            "another upstream has the requested data"
+        );
+        second
+    }
 
-        let second = Self::send_to_upstream(&other, request, ctx);
-        match tokio::time::timeout(SECOND_OPINION_TIMEOUT, second).await {
-            Ok(Ok(second)) if second.result.as_ref().is_some_and(|r| !r.is_null()) => {
-                debug!(
-                    missing_at = response.serving_upstream.as_deref().unwrap_or("unknown"),
-                    found_at = %other.config().name,
-                    method = %request.method,
-                    "another upstream has the requested data"
-                );
-                second
-            }
-            _ => response,
+    /// Sends the request to the best of these upstreams, and returns its response if it has what
+    /// was requested. Returns `None` if it does not, fails or is too slow.
+    async fn ask_other(
+        request: &JsonRpcRequest,
+        others: &[Arc<UpstreamEndpoint>],
+        ctx: &RoutingContext,
+    ) -> Option<JsonRpcResponse> {
+        let other = Self::select_upstream(others, ctx).await?;
+        let response = Self::send_to_upstream(&other, request, ctx);
+        let response = tokio::time::timeout(SECOND_OPINION_TIMEOUT, response).await.ok()?.ok()?;
+        response
+            .result
+            .as_ref()
+            .is_some_and(|result| !result.is_null())
+            .then_some(response)
+    }
+
+    /// Replaces the answer to `eth_blockNumber` or to a request for the block `latest` if another
+    /// upstream has a newer block.
+    ///
+    /// Otherwise clients would see new blocks late if the upstream that answers lags behind, and
+    /// the chain would go back and forth between upstreams of different height.
+    ///
+    /// The number is known. The block is requested by its number from an upstream that has it, and
+    /// the first response is kept if that fails or is too slow.
+    async fn with_newest_block(
+        request: &JsonRpcRequest,
+        mut response: JsonRpcResponse,
+        ctx: &RoutingContext,
+    ) -> JsonRpcResponse {
+        let Some(newest) = ctx.newer_block(request, &response).await else {
+            return response;
+        };
+        let newest = serde_json::Value::String(format_hex_u64(newest));
+        if request.method == "eth_blockNumber" {
+            response.result = Some(newest);
+            return response;
         }
+
+        let mut by_number = request.clone();
+        let Some(block) = by_number.params.as_mut().and_then(|params| params.get_mut(0)) else {
+            return response;
+        };
+        *block = newest;
+        let mut others = ctx.get_capable_upstreams(&by_number).await;
+        others.retain(|other| Some(&other.config().name) != response.serving_upstream.as_ref());
+        Self::ask_other(&by_number, &others, ctx).await.unwrap_or(response)
     }
 
     /// Routes a request to the appropriate upstream(s) and returns the response.
@@ -353,12 +396,12 @@ impl SmartRouter {
         // Priority 2 and 4: By score if scoring is enabled, or else by response time.
         // Priority 3: Hedging, which is not used together with scoring.
         let hedge = !ctx.scoring_engine.is_enabled() && ctx.hedger.get_config().enabled;
-        let mut response = if hedge {
+        let response = if hedge {
             Self::route_with_hedge(request, ctx).await?
         } else {
             Self::route_with_failover(request, ctx).await?
         };
-        ctx.raise_block_number(request, &mut response).await;
+        let response = Self::with_newest_block(request, response, ctx).await;
         Ok(Self::with_second_opinion(request, response, ctx).await)
     }
 }

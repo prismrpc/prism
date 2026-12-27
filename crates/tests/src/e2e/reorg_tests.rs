@@ -586,7 +586,7 @@ async fn test_reorg_within_safety_depth() {
 
 #[tokio::test]
 #[serial]
-async fn test_block_number_does_not_follow_a_node_that_is_behind() {
+async fn test_newest_block_does_not_follow_a_node_that_is_behind() {
     let (client, _fixtures) = setup().await;
     // The node with the highest weight, so it answers the requests
     let node = &client.config().geth_rpc_1_url;
@@ -602,6 +602,13 @@ async fn test_block_number_does_not_follow_a_node_that_is_behind() {
     for _ in 0..10 {
         let block = client.get_block_number().await.expect("Failed to get block number");
         assert!(block >= current_block, "{block} is older than block {current_block}");
+
+        let latest =
+            client.get_block_by_number("latest", false).await.expect("Failed to get block");
+        let latest = latest.response.result.expect("No latest block");
+        let latest = latest["number"].as_str().expect("No block number");
+        let latest = parse_hex_u64(latest).expect("Invalid block number");
+        assert!(latest >= current_block, "latest: {latest} is older than block {current_block}");
     }
     let behind = node_block_number(&client, node).await;
     assert!(behind < current_block, "the node was at block {behind} already, nothing was tested");
