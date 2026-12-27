@@ -213,6 +213,86 @@ async fn a_reset_brings_a_recovered_upstream_back_at_once() {
 }
 
 #[tokio::test]
+async fn calls_are_shown_next_to_the_requests() {
+    let provider = Router::new().route(
+        "/",
+        post(|| async { json!({"jsonrpc": "2.0", "id": 1, "result": "0x1"}).to_string() }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("free port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move { axum::serve(listener, provider).await });
+
+    let servers = start("http://127.0.0.1:1").await;
+    let mut added = upstream("added");
+    added["url"] = json!(url);
+    let (_, created) = request(&servers, Method::POST, "", Some(&added)).await;
+    let path = format!("/{}", created["id"].as_str().expect("upstreams have an ID"));
+
+    let upstreams = servers.engine.get_upstream_manager().get_all_upstreams();
+    let call = prism_core::types::JsonRpcRequest::new("eth_chainId", None, json!(1));
+    upstreams[1].send_request(&call).await.expect("an answer");
+    // Asks for the latest and for the finalized block
+    assert!(upstreams[1].health_check().await);
+    servers
+        .engine
+        .get_metrics_collector()
+        .record_request("eth_chainId", "added", true, 5)
+        .await;
+
+    let kpis = || async {
+        let (_, kpis) = servers.admin(Method::GET, "/admin/metrics/kpis", AUTH, None).await;
+        let value = |id: &str| {
+            let kpi = kpis.as_array().expect("a list").iter().find(|kpi| kpi["id"] == id);
+            kpi.expect("exists")["value"].as_u64().expect("a number")
+        };
+        [
+            value("total-requests"),
+            value("upstream-calls"),
+            value("upstream-calls-client"),
+            value("upstream-calls-internal"),
+        ]
+    };
+    assert_eq!(kpis().await, [1, 3, 1, 2]);
+
+    let (_, list) = request(&servers, Method::GET, "", None).await;
+    assert_eq!(list[0]["calls"], json!({"client": 0, "internal": 0}));
+    assert_eq!(list[1]["calls"], json!({"client": 1, "internal": 2}));
+
+    // A changed or disabled upstream keeps its calls, and a deleted one still counts in the total
+    let change = json!({"weight": 3, "enabled": false});
+    let (_, changed) = request(&servers, Method::PUT, &path, Some(&change)).await;
+    assert_eq!(changed["enabled"], false);
+    let (_, disabled) = request(&servers, Method::GET, &path, None).await;
+    assert_eq!(disabled["calls"], json!({"client": 1, "internal": 2}));
+    let (status, _) = request(&servers, Method::DELETE, &path, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(kpis().await, [1, 3, 1, 2]);
+}
+
+#[tokio::test]
+async fn the_total_of_requests_is_complete_under_load() {
+    let servers = start("http://127.0.0.1:1").await;
+    let metrics = servers.engine.get_metrics_collector();
+    metrics.record_request("eth_chainId", "alchemy", true, 5).await;
+    let blocked = metrics.block_summary().await;
+    metrics.record_request("eth_chainId", "alchemy", true, 5).await;
+    drop(blocked);
+    assert_eq!(metrics.get_metrics_summary().await.total_requests, 1);
+
+    let (_, kpis) = servers.admin(Method::GET, "/admin/metrics/kpis", AUTH, None).await;
+    let total = kpis
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|kpi| kpi["id"] == "total-requests");
+    assert_eq!(total.expect("exists")["value"], 2);
+
+    let path = "/admin/metrics/request-volume";
+    let (_, volume) = servers.admin(Method::GET, path, AUTH, None).await;
+    assert_eq!(volume["data"][0]["value"], 2.0);
+}
+
+#[tokio::test]
 async fn added_upstreams_are_restored_after_a_restart() {
     let directory = tempfile::tempdir().expect("temporary directory");
     let file = directory.path().join("dynamic_upstreams.json");

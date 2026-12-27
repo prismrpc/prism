@@ -1,5 +1,5 @@
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 rust-version = "1.102.0"
 authors = ["Redisun <anon@anon.anon>"]
@@ -23,8 +23,9 @@ tower = { version = "0.5.2", features = ["limit", "timeout"] }
 tower-http = { version = "0.6.6", features = ["trace", "cors", "limit", "compression-gzip", "compression-br", "compression-zstd", "request-id"] }
 tokio = { version = "1", features = ["full"] }
 async-trait = "0.1.89"
-reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls", "http2"] }
+reqwest = { version = "0.12.23", default-features = false, features = ["json", "rustls-tls", "http2", "gzip"] }
 serde = { version = "1.0", features = ["derive"] }
+serde_ignored = "0.1.14"
 serde_json = "1.0.143"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json", "fmt"] }
@@ -53,6 +54,10 @@ rand = "0.9.2"
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "chrono"] }
 sha2 = "0.10.9"
 sha3 = "0.10.8"
+alloy-consensus = { version = "2.9.1", default-features = false, features = ["std"] }
+alloy-eips = { version = "2.9.1", default-features = false, features = ["std"] }
+alloy-primitives = { version = "1.8.1", default-features = false, features = ["std", "secp256k1"] }
+alloy-trie = { version = "0.9.9", default-features = false, features = ["std"] }
 argon2 = "0.5"
 ring = "0.17.8"
 ahash = "0.8.12"

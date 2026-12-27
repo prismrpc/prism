@@ -6,6 +6,7 @@
 mod smart;
 mod transactions;
 
+use smart::Selected;
 pub use smart::SmartRouter;
 
 use crate::{
@@ -21,7 +22,11 @@ use crate::{
     },
 };
 use futures::{future::join_all, stream::FuturesUnordered, StreamExt};
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc, time::Duration};
+use tokio::time::{timeout_at, Instant};
+
+/// How long to look for further upstreams with a block if there are enough for a consensus.
+const FURTHER_UPSTREAMS_WAIT: Duration = Duration::from_millis(500);
 
 /// Shared context required by request routers.
 ///
@@ -219,6 +224,69 @@ impl RoutingContext {
             .collect()
     }
 
+    /// Returns healthy upstreams that can answer a request which needs consensus.
+    ///
+    /// These are the ones of [`Self::get_capable_upstreams`]. One of them that has the block is not
+    /// enough here. So if fewer than `max_count` can take part, the others are asked if they have
+    /// it, until there are enough. Once there are `min_count`, this does not take longer than
+    /// [`FURTHER_UPSTREAMS_WAIT`].
+    ///
+    /// The second list contains the healthy upstreams that may have the block as well, but that did
+    /// not have to be asked, or have not answered yet.
+    pub(super) async fn get_upstreams_for_consensus(
+        &self,
+        request: &JsonRpcRequest,
+    ) -> (Vec<Arc<UpstreamEndpoint>>, Vec<Arc<UpstreamEndpoint>>) {
+        let mut upstreams = self.get_capable_upstreams(request).await;
+        let Some(block) = extract_requested_block(request) else {
+            return (upstreams, Vec::new());
+        };
+        let engine = &self.consensus_engine;
+        let config = engine.get_config().await;
+        let known = engine.filter_available_upstreams(upstreams.clone()).await.len();
+        let mut others = self.load_balancer.get_healthy_upstreams().await;
+        others.retain(|other| !upstreams.iter().any(|upstream| Arc::ptr_eq(upstream, other)));
+        let others = engine.filter_available_upstreams(others).await;
+        if known >= config.max_count {
+            return (upstreams, others);
+        }
+
+        // In tasks, so that the answers after that are recorded as well
+        let mut checks: FuturesUnordered<_> = others
+            .iter()
+            .enumerate()
+            .map(|(index, upstream)| {
+                let upstream = Arc::clone(upstream);
+                tokio::spawn(async move { (index, upstream.has_block(block).await) })
+            })
+            .collect();
+
+        let deadline = Instant::now() + FURTHER_UPSTREAMS_WAIT;
+        let (mut found, mut without_block) = (Vec::new(), Vec::new());
+        while known + found.len() < config.max_count {
+            let check = if known + found.len() < config.min_count {
+                checks.next().await
+            } else {
+                timeout_at(deadline, checks.next()).await.ok().flatten()
+            };
+            match check {
+                Some(Ok((index, true))) => found.push(index),
+                Some(Ok((index, false))) => without_block.push(index),
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
+        let mut unchecked = Vec::new();
+        for (index, upstream) in others.into_iter().enumerate() {
+            if found.contains(&index) {
+                upstreams.push(upstream);
+            } else if !without_block.contains(&index) {
+                unchecked.push(upstream);
+            }
+        }
+        (upstreams, unchecked)
+    }
+
     /// Returns the newest block that a healthy upstream is known to have.
     ///
     /// It is never above the chain tip: a reorg lowers the tip at once, but the known heights only
@@ -254,6 +322,69 @@ impl RoutingContext {
         Some(newest)
     }
 
+    /// Returns the newest block that `min_count` upstreams have, if this request is about the
+    /// newest block and the selected answer is not about that one, or nobody confirms it. The
+    /// second value are the upstreams that answered with an older one.
+    ///
+    /// The answers to this request show the heights of the upstreams that were asked. For the
+    /// others, it is the known height, but not above the chain tip, see
+    /// [`Self::newest_available_block`].
+    async fn newest_agreed_block(
+        &self,
+        request: &JsonRpcRequest,
+        selected: &Selected,
+    ) -> Option<(u64, Vec<Arc<str>>)> {
+        if !asks_for_head(request) {
+            return None;
+        }
+        let answers: HashMap<_, _> = selected
+            .groups
+            .iter()
+            .filter_map(|group| Some((group, extract_block_number(request, &group.response)?)))
+            .flat_map(|(group, block)| group.upstreams.iter().map(move |name| (name, block)))
+            .collect();
+        // Also `None` for the pending block, and for an empty list of receipts
+        let answer = selected
+            .groups
+            .first()
+            .and_then(|group| extract_block_number(request, &group.response));
+        if answers.is_empty() || (answer.is_none() && selected.is_agreed) {
+            return None;
+        }
+
+        let min_count = self.consensus_engine.get_config().await.min_count;
+        let tip = self.chain_state.current_tip();
+        let upstreams = self.load_balancer.get_healthy_upstreams().await;
+        let mut heights = Vec::with_capacity(upstreams.len());
+        for upstream in self.consensus_engine.filter_available_upstreams(upstreams).await {
+            heights.push(match answers.get(&upstream.config().name) {
+                Some(block) => *block,
+                None => upstream.known_height().await.min(tip),
+            });
+        }
+        heights.sort_unstable_by(|a, b| b.cmp(a));
+        let newest = *heights.get(min_count.saturating_sub(1)).filter(|block| **block > 0)?;
+
+        let is_newest = if selected.is_agreed {
+            answer.is_some_and(|answer| newest <= answer)
+        } else {
+            // Enough upstreams have a block with this number, but not the same one
+            answer == Some(newest) &&
+                answers.values().filter(|block| **block == newest).count() >= min_count
+        };
+        if is_newest {
+            return None;
+        }
+        tracing::debug!(
+            method = %request.method,
+            ?answer,
+            newest,
+            "another block is the newest that enough upstreams have"
+        );
+        let behind = answers.into_iter().filter(|(_, block)| *block < newest);
+        Some((newest, behind.map(|(name, _)| Arc::clone(name)).collect()))
+    }
+
     /// Checks if any healthy upstreams are available.
     pub async fn has_healthy_upstreams(&self) -> bool {
         !self.load_balancer.get_healthy_upstreams().await.is_empty()
@@ -267,9 +398,10 @@ impl RoutingContext {
 ///
 /// Supports extracting block numbers from:
 /// - `eth_getBlockByNumber`: first param is block number/tag
-/// - `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`:
-///   second param is block number/tag, or an object with `blockNumber`
-/// - `eth_getStorageAt`: the same as third param
+/// - `eth_getBlockReceipts`: first param is block number/tag/hash, or an object with `blockNumber`
+/// - `eth_getBalance`, `eth_getCode`, `eth_getTransactionCount`, `eth_call`, `eth_estimateGas`,
+///   `eth_createAccessList`, `eth_simulateV1`: the same as second param
+/// - `eth_getStorageAt`, `eth_getProof`: the same as third param
 /// - `eth_feeHistory`: second param is the newest block of the range
 /// - `eth_getLogs`: `toBlock` from filter object (uses the higher bound)
 /// - `eth_getTransactionReceipt`, `eth_getTransactionByHash`: returns None (no block param)
@@ -278,7 +410,7 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
     let params = request.params.as_ref()?;
 
     match request.method.as_str() {
-        "eth_getBlockByNumber" => {
+        "eth_getBlockByNumber" | "eth_getBlockReceipts" => {
             let block_param = params.get(0).or_else(|| params.as_array()?.first())?;
             parse_block_param(block_param)
         }
@@ -287,11 +419,13 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
         "eth_getTransactionCount" |
         "eth_call" |
         "eth_estimateGas" |
+        "eth_createAccessList" |
+        "eth_simulateV1" |
         "eth_feeHistory" => {
             let block_param = params.get(1).or_else(|| params.as_array()?.get(1))?;
             parse_block_param(block_param)
         }
-        "eth_getStorageAt" => parse_block_param(params.get(2)?),
+        "eth_getStorageAt" | "eth_getProof" => parse_block_param(params.get(2)?),
         "eth_getLogs" => {
             let filter = params.get(0).or_else(|| params.as_array()?.first())?;
             if let Some(to_block) = filter.get("toBlock") {
@@ -306,15 +440,28 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
     }
 }
 
+/// Length of a block hash as a hex string with `0x`.
+const BLOCK_HASH_LENGTH: usize = 66;
+
+/// Returns the text of a block parameter: a number, a tag or a hash, or the `blockNumber` in an
+/// object as in EIP-1898.
+fn block_param_text(value: &serde_json::Value) -> Option<&str> {
+    value.get("blockNumber").unwrap_or(value).as_str()
+}
+
 /// Parses a block parameter value (hex string or tag, or an object with `blockNumber` as in
 /// EIP-1898) into a block number.
 ///
 /// Returns None for special tags like "latest", "pending", "earliest" since
-/// these don't require a specific block number from the upstream.
+/// these don't require a specific block number from the upstream, and for block hashes.
 fn parse_block_param(value: &serde_json::Value) -> Option<u64> {
     use crate::utils::BlockParameter;
 
-    let s = value.get("blockNumber").unwrap_or(value).as_str()?;
+    let s = block_param_text(value)?;
+    // With many leading zeros, a hash would look like a small number
+    if s.len() == BLOCK_HASH_LENGTH {
+        return None;
+    }
     BlockParameter::parse_number(s)
 }
 
@@ -323,11 +470,11 @@ fn parse_block_param(value: &serde_json::Value) -> Option<u64> {
 pub fn asks_for_head(request: &JsonRpcRequest) -> bool {
     match request.method.as_str() {
         "eth_blockNumber" => true,
-        "eth_getBlockByNumber" => request
+        "eth_getBlockByNumber" | "eth_getBlockReceipts" => request
             .params
             .as_ref()
             .and_then(|params| params.get(0))
-            .and_then(serde_json::Value::as_str)
+            .and_then(block_param_text)
             .is_some_and(|block| matches!(block, "latest" | "pending")),
         _ => false,
     }
@@ -339,6 +486,7 @@ pub fn asks_for_head(request: &JsonRpcRequest) -> bool {
 /// - `eth_blockNumber` responses
 /// - `eth_getBlockByNumber` responses (block.number field)
 /// - `eth_getBlockByHash` responses (block.number field)
+/// - `eth_getBlockReceipts` responses (blockNumber field of the first receipt)
 ///
 /// The pending block does not exist yet, so it does not count.
 #[must_use]
@@ -346,7 +494,7 @@ pub fn extract_block_number(request: &JsonRpcRequest, response: &JsonRpcResponse
     use crate::utils::BlockParameter;
 
     let first_param = request.params.as_ref().and_then(|params| params.get(0));
-    if first_param.is_some_and(|block| block == "pending") {
+    if first_param.and_then(block_param_text) == Some("pending") {
         return None;
     }
 
@@ -356,6 +504,11 @@ pub fn extract_block_number(request: &JsonRpcRequest, response: &JsonRpcResponse
             .result
             .as_ref()
             .and_then(|result| result.get("number").and_then(BlockParameter::from_json_value)),
+        "eth_getBlockReceipts" => response
+            .result
+            .as_ref()
+            .and_then(|receipts| receipts.get(0)?.get("blockNumber"))
+            .and_then(BlockParameter::from_json_value),
         _ => None,
     }
 }
@@ -375,6 +528,10 @@ pub fn may_exist_elsewhere(request: &JsonRpcRequest, response: &JsonRpcResponse,
         "eth_getBlockByNumber" => {
             extract_requested_block(request).is_some_and(|number| number <= tip)
         }
+        // Blocks that are named by a hash or a tag are expected to exist
+        "eth_getBlockReceipts" => {
+            extract_requested_block(request).is_none_or(|number| number <= tip)
+        }
         _ => false,
     }
 }
@@ -393,7 +550,14 @@ mod tests {
                 json!(1),
             ))
         };
-        for method in ["eth_getBalance", "eth_getTransactionCount", "eth_call", "eth_estimateGas"] {
+        for method in [
+            "eth_getBalance",
+            "eth_getTransactionCount",
+            "eth_call",
+            "eth_estimateGas",
+            "eth_createAccessList",
+            "eth_simulateV1",
+        ] {
             assert_eq!(requested(method, json!("0x10")), Some(16), "{method}");
             assert_eq!(requested(method, json!({"blockNumber": "0x10"})), Some(16), "{method}");
             assert_eq!(requested(method, json!({"blockHash": "0x10"})), None, "{method}");
@@ -403,18 +567,81 @@ mod tests {
         assert_eq!(requested("eth_feeHistory", json!("0x10")), Some(16));
         assert_eq!(requested("eth_sendRawTransaction", json!("0x10")), None);
         assert_eq!(requested("eth_maxPriorityFeePerGas", json!("0x10")), None);
+        assert_eq!(requested("eth_blobBaseFee", json!("0x10")), None);
     }
 
     #[test]
-    fn test_requested_block_of_storage_is_the_third_parameter() {
-        let requested = |params| {
-            extract_requested_block(&JsonRpcRequest::new("eth_getStorageAt", params, json!(1)))
-        };
+    fn test_requested_block_of_storage_and_proofs_is_the_third_parameter() {
         // The slot must not be taken for the block
-        assert_eq!(requested(Some(json!(["0xaa", "0x5", "0x10"]))), Some(16));
-        assert_eq!(requested(Some(json!(["0xaa", "0x5", {"blockNumber": "0x10"}]))), Some(16));
-        assert_eq!(requested(Some(json!(["0xaa", "0x5", "latest"]))), None);
-        assert_eq!(requested(Some(json!(["0xaa", "0x5"]))), None);
-        assert_eq!(requested(None), None);
+        for (method, slot) in [("eth_getStorageAt", json!("0x5")), ("eth_getProof", json!(["0x5"]))]
+        {
+            let requested = |block: Option<serde_json::Value>| {
+                let mut params = vec![json!("0xaa"), slot.clone()];
+                params.extend(block);
+                extract_requested_block(&JsonRpcRequest::new(method, Some(params.into()), json!(1)))
+            };
+            assert_eq!(requested(Some(json!("0x10"))), Some(16), "{method}");
+            assert_eq!(requested(Some(json!({"blockNumber": "0x10"}))), Some(16), "{method}");
+            assert_eq!(requested(Some(json!("latest"))), None, "{method}");
+            assert_eq!(requested(None), None, "{method}");
+            assert_eq!(extract_requested_block(&JsonRpcRequest::new(method, None, json!(1))), None);
+        }
+    }
+
+    /// A hash that would be 255 as a number.
+    const HASH: &str = "0x00000000000000000000000000000000000000000000000000000000000000ff";
+
+    fn block_receipts(block: &serde_json::Value) -> JsonRpcRequest {
+        JsonRpcRequest::new("eth_getBlockReceipts", Some(json!([block])), json!(1))
+    }
+
+    #[test]
+    fn test_requested_block_of_receipts() {
+        let requested = |block| extract_requested_block(&block_receipts(&block));
+        assert_eq!(requested(json!("0x10")), Some(16));
+        assert_eq!(requested(json!({"blockNumber": "0x10"})), Some(16));
+        for other in [json!("latest"), json!(HASH), json!({"blockHash": HASH}), json!(null)] {
+            assert_eq!(requested(other.clone()), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn test_tags_count_in_an_object_as_well() {
+        let answer = JsonRpcResponse::success(
+            json!([{"blockNumber": "0x65"}]),
+            std::sync::Arc::new(json!(1)),
+        );
+        for (tag, is_head, number) in [
+            ("latest", true, Some(0x65)),
+            ("pending", true, None),
+            ("finalized", false, Some(0x65)),
+            ("0x65", false, Some(0x65)),
+        ] {
+            for block in [json!(tag), json!({"blockNumber": tag})] {
+                let request = block_receipts(&block);
+                assert_eq!(asks_for_head(&request), is_head, "{block}");
+                assert_eq!(extract_block_number(&request, &answer), number, "{block}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_missing_receipts_of_a_block_may_exist_elsewhere() {
+        let answer = |result| JsonRpcResponse::success(result, std::sync::Arc::new(json!(1)));
+        let missing =
+            |block| may_exist_elsewhere(&block_receipts(&block), &answer(json!(null)), 100);
+        for block in [
+            json!("0x64"),
+            json!({"blockNumber": "0x64"}),
+            json!(HASH),
+            json!({"blockHash": HASH}),
+            json!("latest"),
+        ] {
+            assert!(missing(block.clone()), "{block}");
+        }
+        assert!(!missing(json!("0x65")));
+        assert!(!missing(json!({"blockNumber": "0x65"})));
+        // A block without transactions
+        assert!(!may_exist_elsewhere(&block_receipts(&json!("0x64")), &answer(json!([])), 100));
     }
 }

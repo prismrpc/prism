@@ -21,6 +21,7 @@ AppConfig (Root)
 │   ├── max_concurrent_requests
 │   └── request_timeout_seconds
 ├── upstreams: UpstreamsConfig
+│   ├── max_response_size_mb
 │   └── providers: Vec<UpstreamProvider>
 │       ├── name
 │       ├── chain_id
@@ -69,16 +70,19 @@ AppConfig (Root)
 │       ├── throttle_rate
 │       ├── block_head_lag
 │       └── total_requests
-└── consensus: ConsensusConfig
+├── consensus: ConsensusConfig
+│   ├── enabled
+│   ├── max_count
+│   ├── min_count
+│   ├── dispute_behavior
+│   ├── failure_behavior
+│   ├── low_participants_behavior
+│   ├── methods: Vec<String>
+│   ├── disagreement_penalty
+│   └── timeout_seconds
+└── verification: VerificationConfig
     ├── enabled
-    ├── max_count
-    ├── min_count
-    ├── dispute_behavior
-    ├── failure_behavior
-    ├── low_participants_behavior
-    ├── methods: Vec<String>
-    ├── disagreement_penalty
-    └── timeout_seconds
+    └── strict
 ```
 
 ## Configuration Structs
@@ -101,6 +105,7 @@ The root configuration container that holds all application settings.
 - `hedging: HedgeConfig` - Request hedging configuration for tail latency improvement
 - `scoring: ScoringConfig` - Multi-factor scoring configuration for upstream selection
 - `consensus: ConsensusConfig` - Consensus and data validation configuration
+- `verification: VerificationConfig` - Check of answers against the block hash
 
 **Default Implementation (Lines 299-312 in `crates/prism-core/src/config/mod.rs`):**
 Creates a fully functional default configuration suitable for development environments with two example upstream providers (Infura and Alchemy).
@@ -162,6 +167,7 @@ Each provider represents a distinct RPC endpoint. With `weight = 2`, a provider 
 Container for all upstream provider configurations.
 
 **Fields:**
+- `max_response_size_mb: usize` - Largest answer that is read from a provider, in MB (default: 512)
 - `providers: Vec<UpstreamProvider>` - List of configured RPC providers
 
 **Default Implementation (Lines 231-258 in `crates/prism-core/src/config/mod.rs`):**
@@ -171,6 +177,10 @@ Includes two example providers:
 
 **Functionality:**
 Aggregates multiple upstream providers. The proxy engine uses this list for load balancing and failover. At least one provider must be configured; validation enforces this requirement.
+
+`max_response_size_mb` keeps very large answers out of the memory of the server. Prism stops reading an answer as soon as it is larger, and compressed answers count with their unpacked size. The client then gets an error with code -32602 that tells it to ask for less, for example for a smaller block range. The provider stays in use. The request is not sent to another one, because its answer would be just as large. Only methods whose result is always small, such as `eth_getBalance` or `eth_sendRawTransaction`, go to the next provider. The warning `answer is too large` in the log shows when this happens.
+
+The default is far above what providers send: the receipts of a block of 200 million gas are smaller than 200 MB, even if it contains nothing but the cheapest logs. The logs of 10,000 blocks, the longest range that Prism accepts, fit with about 80 token transfers per block. Set a lower limit on servers with little memory. The limit only counts the answer itself. Parsing it takes several times as much: with logs, the answer and its parsed form together took about 4 times the size in a measurement. An answer that consists of nothing but tiny values takes far more, up to about 100 times its size. So the limit is no complete protection from a provider that sends harmful answers on purpose. Several large answers can also arrive at the same time. `config/docker.toml` sets 128 MB for a container with 2 GB of memory.
 
 ### CacheConfig
 
@@ -447,20 +457,22 @@ Configuration for consensus validation across multiple upstreams.
 
 **Fields:**
 - `enabled: bool` - Enable consensus validation globally (default: false)
-- `max_count: usize` - Maximum upstreams to query in parallel (default: 3)
+- `max_count: usize` - Upstreams to query in parallel at first. Others are asked if these fail or do not agree (default: 3)
 - `min_count: usize` - Minimum upstreams that must agree for consensus (default: 2)
-- `dispute_behavior: DisputeBehavior` - How to handle disagreements (default: PreferBlockHeadLeader)
+- `dispute_behavior: DisputeBehavior` - How to handle disagreements (default: RejectConflicts)
 - `failure_behavior: FailureBehavior` - How to handle upstream failures (default: AcceptAnyValid)
 - `low_participants_behavior: LowParticipantsBehavior` - Behavior when insufficient upstreams (default: AcceptAvailable)
 - `methods: Vec<String>` - RPC methods requiring consensus validation
 - `disagreement_penalty: f64` - Score penalty for disagreeing upstreams (default: 10.0)
 - `timeout_seconds: u64` - Consensus operation timeout (default: 10)
+- `ignore_fields: HashMap<String, Vec<String>>` - Fields of the result that are not compared, for each method (default: empty). Prism always ignores a few fields that only some client software returns, such as `blockTimestamp` in logs
 
 **Default Methods List** (Lines 83-91 in `crates/prism-core/src/upstream/consensus/config.rs`):
 ```rust
 vec![
     "eth_getBlockByNumber".to_string(),
     "eth_getBlockByHash".to_string(),
+    "eth_getBlockReceipts".to_string(),
     "eth_getTransactionByHash".to_string(),
     "eth_getTransactionReceipt".to_string(),
     "eth_getLogs".to_string(),
@@ -468,8 +480,9 @@ vec![
 ```
 
 **DisputeBehavior Enum:**
-- `PreferBlockHeadLeader` - Use response from most synced upstream (default)
-- `ReturnError` - Return error when consensus cannot be reached
+- `RejectConflicts` - Return error if the answers contradict each other. If one upstream may just not have new data yet, use the response from the most synced one (default)
+- `PreferBlockHeadLeader` - Use response from most synced upstream
+- `ReturnError` - Return error when consensus cannot be reached, whatever the reason
 - `AcceptAnyValid` - Accept any valid response without consensus
 - `PreferHighestScore` - Use response from highest-scoring upstream
 
@@ -489,12 +502,13 @@ ConsensusConfig {
     enabled: false,
     max_count: 3,
     min_count: 2,
-    dispute_behavior: DisputeBehavior::PreferBlockHeadLeader,
+    dispute_behavior: DisputeBehavior::RejectConflicts,
     failure_behavior: FailureBehavior::AcceptAnyValid,
     low_participants_behavior: LowParticipantsBehavior::AcceptAvailable,
     methods: vec![
         "eth_getBlockByNumber".to_string(),
         "eth_getBlockByHash".to_string(),
+        "eth_getBlockReceipts".to_string(),
         "eth_getTransactionByHash".to_string(),
         "eth_getTransactionReceipt".to_string(),
         "eth_getLogs".to_string(),
@@ -510,9 +524,10 @@ Controls the consensus validation system that queries multiple upstreams in para
 When `enabled` is true and a request method is in the `methods` list, the system:
 1. Queries `max_count` upstreams in parallel
 2. Groups responses by hash
-3. Checks if at least `min_count` upstreams agree
+3. Checks if at least `min_count` upstreams agree, and asks further ones if they do not
 4. Returns consensus response or handles disputes based on `dispute_behavior`
 5. Penalizes disagreeing upstreams via `disagreement_penalty`
+6. Caches the response only if enough upstreams agreed. See [Consensus and the Cache](../consensus/configuration.md#consensus-and-the-cache)
 
 The `timeout_seconds` caps the entire consensus operation, preventing indefinite waits for slow upstreams.
 
@@ -522,7 +537,7 @@ The `timeout_seconds` caps the entire consensus operation, preventing indefinite
 enabled = true
 max_count = 3
 min_count = 2
-dispute_behavior = "PreferBlockHeadLeader"
+dispute_behavior = "RejectConflicts"
 failure_behavior = "AcceptAnyValid"
 low_participants_behavior = "AcceptAvailable"
 disagreement_penalty = 10.0
@@ -531,6 +546,7 @@ timeout_seconds = 10
 methods = [
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
+    "eth_getBlockReceipts",
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getLogs"
@@ -542,7 +558,7 @@ methods = [
 PRISM__CONSENSUS__ENABLED=true
 PRISM__CONSENSUS__MAX_COUNT=3
 PRISM__CONSENSUS__MIN_COUNT=2
-PRISM__CONSENSUS__DISPUTE_BEHAVIOR=PreferBlockHeadLeader
+PRISM__CONSENSUS__DISPUTE_BEHAVIOR=RejectConflicts
 PRISM__CONSENSUS__FAILURE_BEHAVIOR=AcceptAnyValid
 PRISM__CONSENSUS__LOW_PARTICIPANTS_BEHAVIOR=AcceptAvailable
 PRISM__CONSENSUS__DISAGREEMENT_PENALTY=10.0
@@ -563,13 +579,29 @@ PRISM__CONSENSUS__TIMEOUT_SECONDS=10
 
 **Important Notes:**
 - **Consensus does not work for `eth_sendRawTransaction`**: Prism does not start with it in `methods`, because a transaction is sent to one provider
-- **Consider load impact**: Consensus multiplies upstream load by `max_count`
+- **Consider load impact**: Consensus multiplies upstream load by `max_count`, and new blocks are not in the cache before the first request
 - **Balance safety vs availability**: Conservative settings may reduce availability during outages
 
 **Related Documentation:**
 - [Consensus Engine](../consensus/architecture.md) - Detailed consensus implementation
 - [Consensus Configuration Guide](../consensus/configuration.md) - Comprehensive configuration reference with presets
 - [Upstream Router](../upstream/upstream_router.md) - Router integration with consensus
+
+### VerificationConfig
+
+(`crates/prism-core/src/verification/mod.rs`)
+
+**Fields:**
+- `enabled: bool` - Check blocks, transactions and the receipts of a block against the block hash (default: true)
+- `strict: bool` - Return an error if no provider has an answer that matches. Only for chains that calculate their hashes like Ethereum (default: false)
+
+If an answer does not match, up to two other providers are asked. If none of them has one that matches, the client gets one that does not, which is not cached. The exception is content that is certainly wrong, because another provider had content that matches the same hash: this is an error. With `strict`, the client gets an error instead of any answer that does not match, also if there is only one provider. Answers that Prism cannot check are still used. See [Verification](../verification/README.md) for what is covered and what is not.
+
+```toml
+[verification]
+enabled = true
+strict = false
+```
 
 ## Loading Configuration
 
@@ -600,7 +632,23 @@ The method uses `Environment::with_prefix("PRISM").separator("__")` which means:
 Returns `ConfigError` if:
 - File parsing fails (invalid TOML syntax)
 - Type conversion fails (e.g., string where number expected)
-- Deserialization fails (unknown fields with strict mode)
+- A required setting is missing, for example the `name` of a provider
+- An environment variable in the file is missing or empty, see below
+
+**Variables in the File:**
+`${NAME}` in a text value of the file is replaced with the environment variable `NAME`, also in lists and nested sections. A name consists of ASCII letters, digits and `_`, and does not start with a digit. This happens after the file is parsed and before the other sources are added, so it applies neither to `PRISM_` variables nor to `dynamic_upstreams.json`, and a value cannot change the structure of the file. A number or a boolean can be written as text, for example `bind_port = "${PORT}"`.
+
+- `$${` is a literal `${`
+- Values are not searched for further variables
+- The error for a missing or empty variable names the setting and the variable, for example `upstreams.providers[0].https_url: the environment variable ALCHEMY_KEY is not set`. If a setting has the wrong type, the error has `${NAME}` instead of the value
+- `mask_url` returns a URL from the file with `${NAME}` instead of the value, so logs, the admin API and `prism-cli config show` do not contain it. An export with `includeSecrets=true` contains the value, and `$${` for every `${` in a value
+
+**Unknown Settings:**
+Settings in the file that Prism does not know, for example because of a typing error, do not stop it. Their full paths, such as `upstreams.providers[0].wieght`, are in `AppConfig::unknown_settings`, and `validate()` logs a warning for each. This also applies to settings of older versions that were removed. The warning then says what to use instead.
+
+Environment variables are not checked, because names that start with `PRISM_` can come from somewhere else. Kubernetes sets some for a service called `prism`.
+
+`prism-cli config validate` shows the same warnings. With `--strict` it fails if there are unknown settings, for example in a CI job. Settings that Prism knows but does not use, `cache.cache_ttl_seconds` and `metrics.prometheus_port`, only cause a warning.
 
 **TOML File Optional:**
 The configuration file is marked as `required(false)` (line 338), meaning missing files fall back to defaults rather than erroring. This enables pure environment variable or programmatic configuration.
@@ -669,7 +717,7 @@ PRISM__ENVIRONMENT=production
 ```
 
 **Lists:**
-Lists such as `upstreams.providers` and `consensus.methods` can only be set in the file. Prism does not start if a variable names one of them. To keep API keys in provider URLs out of your repository, mount the whole file as a secret and set `PRISM_CONFIG` to its path.
+Lists such as `upstreams.providers` and `consensus.methods` can only be set in the file. Prism does not start if a variable names one of them. To keep API keys in provider URLs out of the file, write `${NAME}` in it, see [from_file()](#from_file).
 
 **Precedence:**
 Environment variables have the highest precedence and override both defaults and TOML file values.
@@ -694,6 +742,7 @@ pub fn validate(&self) -> Result<(), String>
    - All providers have non-empty HTTPS URLs
    - HTTPS URLs start with "http" or "https"
    - WebSocket URLs (if present) start with "ws" or "wss"
+   - `max_response_size_mb` must be greater than 0
 
 2. **Cache Configuration (Lines 452-454):**
    - No checks. A `cache_ttl_seconds` from older configurations only causes a warning
@@ -1258,6 +1307,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 | `server.bind_port` | 3030 | u16 |
 | `server.max_concurrent_requests` | 100 | usize |
 | `server.request_timeout_seconds` | 90 | u64 |
+| `upstreams.max_response_size_mb` | 512 | usize |
 | `upstreams.providers[].weight` | 1 | u32 |
 | `upstreams.providers[].timeout_seconds` | 30 | u64 |
 | `upstreams.providers[].circuit_breaker_threshold` | 2 | u32 |

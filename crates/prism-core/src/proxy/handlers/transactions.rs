@@ -11,7 +11,8 @@ use crate::{
         validation::validate_receipt_response,
     },
     proxy::engine::SharedContext,
-    types::{CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
+    types::{Agreement, CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
+    upstream::consensus::CachedData,
 };
 
 use super::super::{errors::ProxyError, utils::parse_hash};
@@ -69,6 +70,7 @@ impl TransactionsHandler {
                 id: request.id,
                 cache_status: Some(CacheStatus::Full),
                 serving_upstream: None,
+                agreement: None,
             });
         }
 
@@ -79,7 +81,7 @@ impl TransactionsHandler {
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_transaction_from_response(result, snapshot).await;
+            self.cache_transaction_from_response(result, response.agreement, snapshot).await;
         }
 
         Ok(response)
@@ -124,6 +126,7 @@ impl TransactionsHandler {
                 id: request.id,
                 cache_status: Some(CacheStatus::Full),
                 serving_upstream: None,
+                agreement: None,
             });
         }
 
@@ -134,7 +137,8 @@ impl TransactionsHandler {
         let response = self.ctx.forward_to_upstream(&request).await?;
 
         if let Some(result) = response.result.as_ref() {
-            self.cache_receipt_from_response(result, &tx_hash_array, snapshot).await;
+            self.cache_receipt_from_response(result, response.agreement, &tx_hash_array, snapshot)
+                .await;
         }
 
         Ok(response)
@@ -144,9 +148,10 @@ impl TransactionsHandler {
     async fn cache_transaction_from_response(
         &self,
         tx_json: &serde_json::Value,
+        agreement: Option<Agreement>,
         snapshot: CacheSnapshot,
     ) {
-        if tx_json.is_null() {
+        if tx_json.is_null() || !self.ctx.may_cache(agreement, CachedData::Transactions).await {
             return;
         }
         let Some(transaction) = json_transaction_to_transaction_record(tx_json) else {
@@ -162,14 +167,15 @@ impl TransactionsHandler {
         cache_manager.store_if_current(snapshot, block_number, &block_hash, store).await;
     }
 
-    /// Caches a receipt and adds its logs to the log cache.
+    /// Caches a receipt and adds its logs to the log cache, as far as consensus allows it.
     async fn cache_receipt_from_response(
         &self,
         receipt_json: &serde_json::Value,
+        agreement: Option<Agreement>,
         tx_hash: &[u8; 32],
         snapshot: CacheSnapshot,
     ) {
-        if receipt_json.is_null() {
+        if receipt_json.is_null() || !self.ctx.may_cache(agreement, CachedData::Receipts).await {
             return;
         }
         if !validate_receipt_response(receipt_json, tx_hash) {
@@ -183,8 +189,9 @@ impl TransactionsHandler {
 
         let cache_manager = &self.ctx.cache_manager;
         let (block_number, block_hash) = (receipt.block_number, receipt.block_hash);
+        let with_logs = self.ctx.may_cache(agreement, CachedData::Logs).await;
         let store = async {
-            if !receipt.logs.is_empty() {
+            if with_logs && !receipt.logs.is_empty() {
                 cache_manager.insert_logs_bulk_no_stats(receipt.logs.clone()).await;
                 if cache_manager.should_update_stats().await {
                     cache_manager.update_stats_on_demand().await;

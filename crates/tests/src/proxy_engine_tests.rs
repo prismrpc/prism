@@ -45,6 +45,15 @@ fn create_test_proxy_engine_with_chain_state(
     upstream_url: &str,
     chain_state: Arc<ChainState>,
 ) -> ProxyEngine {
+    create_test_proxy_engine_with(upstream_url, chain_state, UpstreamManagerBuilder::new())
+}
+
+/// Same as [`create_test_proxy_engine_with_chain_state`], with these settings for the upstreams.
+fn create_test_proxy_engine_with(
+    upstream_url: &str,
+    chain_state: Arc<ChainState>,
+    upstreams: UpstreamManagerBuilder,
+) -> ProxyEngine {
     // Create cache manager with default config
     let cache_config = CacheManagerConfig::default();
     let cache_manager = Arc::new(
@@ -54,7 +63,7 @@ fn create_test_proxy_engine_with_chain_state(
 
     // Create upstream manager
     let upstream_manager = Arc::new(
-        UpstreamManagerBuilder::new()
+        upstreams
             .chain_state(chain_state)
             .concurrency_limit(100)
             .build()
@@ -186,6 +195,24 @@ async fn test_valid_request_passes_validation() {
     let result = engine.process_request(request).await;
 
     assert!(result.is_ok(), "Valid request should pass validation: {result:?}");
+}
+
+#[tokio::test]
+async fn test_client_is_told_that_an_answer_is_too_large() {
+    let mut mock = RpcMockBuilder::new().await;
+    mock.mock_get_logs(&create_test_logs(100, 102, 2));
+    let engine = create_test_proxy_engine_with(
+        &mock.url(),
+        Arc::new(ChainState::new()),
+        UpstreamManagerBuilder::new().max_response_size(1000),
+    );
+
+    let request =
+        JsonRpcRequest::new("eth_getLogs", Some(json!([create_log_filter(100, 102)])), json!(1));
+    let error = engine.process_request(request).await.unwrap_err();
+
+    assert_eq!(error.json_rpc_code(), -32602);
+    assert!(error.to_string().contains("smaller block range"), "{error}");
 }
 
 #[tokio::test]
@@ -613,6 +640,88 @@ async fn test_only_an_outdated_latest_block_is_requested_twice() {
     let answer = block_by_tag(&engine, "finalized").await;
     assert_eq!(answer, (json!("0x384"), "mock-upstream".to_string()));
     second.assert();
+}
+
+#[tokio::test]
+#[serial]
+async fn test_receipts_of_the_latest_block_do_not_lag_behind_another_provider() {
+    let (engine, chain_state, mut lagging, mut current) =
+        create_engine_with_lagging_upstream().await;
+    let _ = chain_state.update_tip_simple(1000).await;
+    let mut mock_receipts = |lags: bool, tag: Value, number: &str| {
+        let upstream = if lags { &mut lagging } else { &mut current };
+        let request = json!({"id": 7, "method": "eth_getBlockReceipts", "params": [tag]});
+        let answer = json!({"jsonrpc": "2.0", "id": 7, "result": [{"blockNumber": number}]});
+        upstream
+            .get_server()
+            .mock("POST", "/")
+            .match_body(Matcher::PartialJson(request))
+            .with_body(answer.to_string())
+            .create()
+    };
+    let _mocks = [
+        mock_receipts(true, json!("latest"), "0x384"),
+        mock_receipts(true, json!({"blockNumber": "latest"}), "0x384"),
+        mock_receipts(true, json!("finalized"), "0x320"),
+        mock_receipts(false, json!("0x3e8"), "0x3e8"),
+    ];
+
+    for (tag, number, upstream) in [
+        (json!("latest"), "0x3e8", "current"),
+        (json!({"blockNumber": "latest"}), "0x3e8", "current"),
+        (json!("finalized"), "0x320", "mock-upstream"),
+    ] {
+        let request = JsonRpcRequest::new("eth_getBlockReceipts", Some(json!([tag])), json!(7));
+        let response = engine.process_request(request).await.expect("Request should succeed");
+        assert_eq!(response.result, Some(json!([{"blockNumber": number}])), "{tag}");
+        assert_eq!(response.serving_upstream.as_deref(), Some(upstream), "{tag}");
+        assert_eq!(response.cache_status, Some(CacheStatus::Miss), "{tag}");
+    }
+}
+
+/// Lets the upstream answer every `eth_getBlockReceipts` request with this list.
+fn mock_block_receipts(upstream: &mut RpcMockBuilder, receipts: &Value) -> mockito::Mock {
+    upstream
+        .get_server()
+        .mock("POST", "/")
+        .match_body(Matcher::PartialJson(json!({"id": 7, "method": "eth_getBlockReceipts"})))
+        .with_body(json!({"jsonrpc": "2.0", "id": 7, "result": receipts}).to_string())
+        .create()
+}
+
+/// An empty list does not show which block it is about.
+#[tokio::test]
+#[serial]
+async fn test_empty_receipts_of_the_latest_block_are_returned_as_they_are() {
+    let (engine, chain_state, mut lagging, mut current) =
+        create_engine_with_lagging_upstream().await;
+    let _ = chain_state.update_tip_simple(1000).await;
+    let _old = mock_block_receipts(&mut lagging, &json!([]));
+    let new = mock_block_receipts(&mut current, &json!([{"blockNumber": "0x3e8"}])).expect(0);
+
+    let request = JsonRpcRequest::new("eth_getBlockReceipts", Some(json!(["latest"])), json!(7));
+    let response = engine.process_request(request).await.expect("Request should succeed");
+    assert_eq!(response.result, Some(json!([])));
+    new.assert();
+}
+
+#[tokio::test]
+#[serial]
+async fn test_receipts_of_the_pending_block_do_not_change_the_newest_block() {
+    let mut mock = RpcMockBuilder::new().await;
+    let (engine, chain_state) = create_engine_at_tip(&mut mock, 900).await;
+    let _pending = mock_block_receipts(&mut mock, &json!([{"blockNumber": "0x385"}]));
+
+    for block in [json!("pending"), json!({"blockNumber": "pending"})] {
+        let request = JsonRpcRequest::new("eth_getBlockReceipts", Some(json!([block])), json!(7));
+        let response = engine.process_request(request).await.expect("Request should succeed");
+        assert_eq!(response.result, Some(json!([{"blockNumber": "0x385"}])), "{block}");
+        assert_eq!(chain_state.current_tip(), 900, "{block}");
+        assert_eq!(block_number(&engine).await, 900, "{block}");
+    }
+    // The provider must not count as having this block once it exists
+    let _ = chain_state.update_tip_simple(901).await;
+    assert_eq!(block_number(&engine).await, 900);
 }
 
 #[tokio::test]

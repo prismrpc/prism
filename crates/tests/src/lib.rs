@@ -2,10 +2,13 @@
 //!
 //! This crate contains various test modules:
 //!
+//! - `block_receipts_tests`: Tests for block receipts from the cache
 //! - `cache_cleanup_tests`: Tests for cache background cleanup and tip-triggered invalidation
 //! - `hedging_tests`: Integration tests for request hedging functionality
 //! - `scoring_tests`: Integration tests for multi-factor upstream scoring
 //! - `consensus_tests`: Integration tests for consensus-based data validation
+//! - `consensus_cache_tests`: Tests that only agreed answers are cached with consensus
+//! - `consensus_latest_tests`: Tests for consensus about the newest block
 //! - `feature_integration_tests`: End-to-end tests with all features working together
 //! - `misbehavior_tests`: Tests for upstream misbehavior tracking and penalties
 //! - `websocket_tests`: Tests for WebSocket subscription functionality
@@ -14,6 +17,7 @@
 //! - `adversarial_tests`: Tests for adversarial scenarios and edge cases
 //! - `failover_tests`: Tests for failover between providers
 //! - `reorg_tests`: Tests for reorganizations and the chain tip
+//! - `upstream_calls_tests`: Tests for the count of calls that are sent to providers
 //! - `middleware_chain_tests`: Tests for middleware composition and ordering
 //! - `mock_infrastructure`: Reusable mock types for testing (WebSocket, RPC)
 //! - `e2e`: End-to-end tests against live devnet (requires `e2e` feature)
@@ -58,6 +62,9 @@
 #![allow(clippy::assert_is_empty)]
 
 #[cfg(test)]
+mod block_receipts_tests;
+
+#[cfg(test)]
 mod cache_cleanup_tests;
 
 #[cfg(test)]
@@ -70,7 +77,12 @@ mod scoring_tests;
 mod consensus_tests;
 
 #[cfg(test)]
+mod consensus_cache_tests;
+
+#[cfg(test)]
 mod consensus_dispute_tests;
+#[cfg(test)]
+mod consensus_latest_tests;
 
 #[cfg(test)]
 mod failsafe_integration_tests;
@@ -103,6 +115,12 @@ mod replaced_block_tests;
 
 #[cfg(test)]
 mod subscription_tests;
+
+#[cfg(test)]
+mod upstream_calls_tests;
+
+#[cfg(test)]
+mod verification_tests;
 
 #[cfg(test)]
 mod runtime_tests;

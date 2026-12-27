@@ -8,7 +8,14 @@ bind_port = 3030
 max_concurrent_requests = 100
 request_timeout_seconds = 90
 
+# Keep API keys out of this file with environment variables, for example
+# https_url = "https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"
+# This works in every text value. Prism does not start if the variable is missing or empty.
 [upstreams]
+# Largest answer that is read from a provider, after unpacking. Clients get an error for larger ones.
+# Processing an answer takes several times its size, so set less if the server has little memory.
+# max_response_size_mb = 512
+
 [[upstreams.providers]]
 name = "mevblocker"
 chain_id = 1
@@ -77,17 +84,20 @@ max_reorg_depth = 256
 interval_seconds = 60
 
 # Asks several providers for the same data and compares their answers. Every request for these
-# methods that the cache cannot answer goes to max_count providers.
+# methods that the cache cannot answer goes to max_count providers, and to others if they do not
+# agree. The cache only keeps what min_count providers agreed on.
 [consensus]
 enabled = false
-max_count = 3   # Providers to ask
+max_count = 3   # Providers to ask at first
 min_count = 2   # How many have to agree
 timeout_seconds = 10
-# Without agreement: PreferBlockHeadLeader, PreferHighestScore, AcceptAnyValid or ReturnError
-dispute_behavior = "PreferBlockHeadLeader"
+# Without agreement: RejectConflicts returns an error if the answers contradict each other. The
+# others are ReturnError, PreferBlockHeadLeader, PreferHighestScore and AcceptAnyValid
+dispute_behavior = "RejectConflicts"
 methods = [
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
+    "eth_getBlockReceipts",
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getLogs",
@@ -95,6 +105,18 @@ methods = [
 # dispute_threshold = 10        # Exclude a provider that disagrees this often within the window
 # dispute_window_seconds = 300
 # sit_out_penalty_seconds = 60
+# Fields that are not compared. In this example, single receipts are not cached anymore, because
+# other methods use the same data
+# ignore_fields = { eth_getTransactionReceipt = ["l1Fee"] }
+
+# Checks blocks, transactions and the receipts of a block against the block hash. If an answer does
+# not match, up to two other providers are asked. This does not show that the block is part of the
+# chain, and it does not cover eth_getLogs, eth_call, balances or single receipts.
+[verification]
+enabled = true
+# With true, clients get an error if no answer matches. Otherwise they get one that does not, unless
+# it is certainly wrong, and it is not cached. Only for chains that calculate hashes like Ethereum
+strict = false
 
 # Selects providers by latency, errors, rate limits and how far they are behind the chain tip,
 # instead of only by response time. `weight` of a provider applies in both cases.

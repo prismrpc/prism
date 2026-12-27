@@ -126,3 +126,10 @@ pub struct ResponseGroup {
     /// Size of the response body in bytes (for `prefer_larger_responses` config).
     pub response_size: usize,
 }
+
+impl ResponseGroup {
+    /// Returns `true` if the upstreams answered with an error, like a revert.
+    pub(super) fn is_error(&self) -> bool {
+        self.response.error.is_some()
+    }
+}

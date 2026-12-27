@@ -22,7 +22,8 @@ Prism sits between your services and one or more Ethereum RPC providers. Your ap
 | **Caching** | Blocks, transactions, receipts and logs are shared between all clients. If a part of an `eth_getLogs` range is cached, only the rest is requested |
 | **Routing and failover** | Requests go to the fastest working provider, and to another one if it fails. Optionally, providers are scored by latency, errors, rate limits and how far they are behind |
 | **Reorgs** | Prism follows the chain tip and removes replaced blocks from the cache |
-| **Consensus** | Optionally asks several providers and compares their answers |
+| **Consensus** | Optionally asks several providers, compares their answers, and caches only what enough of them agree on. If they contradict each other, the client gets an error |
+| **Checked answers** | Blocks, transactions and the receipts of a block are checked against the block hash. If an answer does not match, other providers are asked. [What this covers](docs/components/verification/README.md) |
 | **Hedging** | Optionally asks a second provider if the first one takes longer than usual |
 | **API keys** | Optional, with allowed methods, rate limits and daily limits |
 | **Metrics** | For Prometheus |
@@ -101,6 +102,14 @@ weight = 1
 
 Environment variables override the file, with two underscores between section and setting, for example `PRISM_SERVER__BIND_PORT=8545`.
 
+Text values in the file can contain environment variables, so that API keys do not have to be in it:
+
+```toml
+https_url = "https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"
+```
+
+Prism does not start if the variable is missing or empty. Write `$${` for a literal `${`.
+
 [config/example.toml](config/example.toml) contains the settings for consensus, hedging, scoring and the rest, and the [configuration reference](https://docs.prismrpc.dev/configuration-reference) explains them all.
 
 ## Endpoints
@@ -115,8 +124,8 @@ Environment variables override the file, with two underscores between section an
 
 | | Methods |
 |---|---|
-| **Cached** | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getLogs` |
-| **Sent to a provider** | `eth_blockNumber`, `eth_call`, `eth_chainId`, `eth_estimateGas`, `eth_feeHistory`, `eth_gasPrice`, `eth_getBalance`, `eth_getCode`, `eth_getStorageAt`, `eth_getTransactionCount`, `eth_maxPriorityFeePerGas`, `eth_sendRawTransaction`, `net_version`, `web3_clientVersion` |
+| **Cached** | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getTransactionByHash`, `eth_getTransactionReceipt`, `eth_getBlockReceipts`, `eth_getLogs` |
+| **Sent to a provider** | `eth_blobBaseFee`, `eth_blockNumber`, `eth_call`, `eth_chainId`, `eth_createAccessList`, `eth_estimateGas`, `eth_feeHistory`, `eth_gasPrice`, `eth_getBalance`, `eth_getCode`, `eth_getProof`, `eth_getStorageAt`, `eth_getTransactionCount`, `eth_maxPriorityFeePerGas`, `eth_sendRawTransaction`, `eth_simulateV1`, `net_version`, `web3_clientVersion` |
 
 Other methods get the JSON-RPC error `-32601`. `eth_getLogs` can cover up to 10,000 blocks per request.
 
@@ -136,7 +145,8 @@ The header `X-Cache-Status` tells where an answer came from:
 `prism-cli` checks the configuration and manages API keys. In a clone of the repository, use `cargo run --bin cli --` instead of `prism-cli`.
 
 ```bash
-prism-cli config validate         # Check the configuration
+prism-cli config generate         # Write an example to config/config.toml, if there is no such file
+prism-cli config validate         # Check the configuration. --strict makes unknown settings an error
 prism-cli config show             # Print it, with API keys in URLs hidden
 prism-cli config test-upstreams   # Try to connect to all providers
 ```
@@ -186,7 +196,7 @@ enabled = true
 admin_token = "your-secure-token"  # At least 16 characters
 ```
 
-Then open `http://localhost:3031/ui/` in a browser and sign in with the `admin_token`, or with an API key with the scope `admin` or `full`. The UI shows how the providers and the cache are doing, and manages providers, alert rules and API keys.
+Then open `http://localhost:3031/ui/` in a browser and sign in with the `admin_token`, or with an API key with the scope `admin` or `full`. The UI shows how the providers and the cache are doing, and manages providers, alert rules and API keys. The [documentation](https://docs.prismrpc.dev/admin-ui) explains every page.
 
 The released binaries and the Docker image contain it. For your own builds, see [ui/README.md](ui/README.md). To leave the API on without the UI, set `ui_enabled = false`.
 
@@ -215,9 +225,9 @@ curl -H "X-Admin-Token: your-secure-token" http://localhost:3031/admin/system/st
 | Group | Endpoints | Description |
 |-------|-----------|-------------|
 | **System** | `/admin/system/*` | Health checks, version info, uptime, settings |
-| **Upstreams** | `/admin/upstreams/*` | List, create, update, delete upstreams; health checks; circuit breaker control. Upstreams that were added are still there after a restart |
+| **Upstreams** | `/admin/upstreams/*` | List, create, update, delete upstreams; calls sent to each one; health checks; circuit breaker control. Upstreams that were added are still there after a restart |
 | **Cache** | `/admin/cache/*` | Statistics, hit rates, memory usage, cache invalidation |
-| **Metrics** | `/admin/metrics/*` | KPIs, latency percentiles, request volume, error distribution |
+| **Metrics** | `/admin/metrics/*` | KPIs such as received requests and calls sent to upstreams, latency percentiles, request volume, error distribution |
 | **Alerts** | `/admin/alerts/*` | Alert management, rule configuration, acknowledgment. Rules are still there after a restart, alerts are not |
 | **API Keys** | `/admin/apikeys/*` | Key management (when auth is enabled) |
 | **Logs** | `/admin/logs/*` | Log querying and export |

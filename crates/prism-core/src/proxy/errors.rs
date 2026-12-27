@@ -28,7 +28,8 @@ impl ProxyError {
     #[must_use]
     pub fn json_rpc_code(&self) -> i32 {
         match self {
-            Self::InvalidParams(_) => -32602,
+            // As for a block range that is too large, the client has to ask for less
+            Self::InvalidParams(_) | Self::Upstream(UpstreamError::ResponseTooLarge) => -32602,
             Self::MethodNotSupported(_) => -32601,
             Self::RateLimited => -32005,
             Self::Validation(e) => match e {

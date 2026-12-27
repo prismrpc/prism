@@ -60,6 +60,8 @@ Detailed documentation for each system component is organized in the `components
   - [consensus/README.md](components/consensus/README.md) - Consensus system overview and use cases
   - [consensus/architecture.md](components/consensus/architecture.md) - Consensus engine design and implementation
   - [consensus/configuration.md](components/consensus/configuration.md) - Configuration reference for consensus validation
+- **Verification** - Blocks, transactions and receipts checked against the block hash
+  - [verification/README.md](components/verification/README.md) - What is checked, what is not covered, and how false alarms are avoided
 - **Hedging System** - Tail latency optimization through parallel requests
   - [hedging/README.md](components/hedging/README.md) - Request hedging overview and strategy
   - [hedging/architecture.md](components/hedging/architecture.md) - Hedge executor design and implementation
@@ -211,6 +213,7 @@ See [config.md](components/config/config.md) for complete configuration referenc
 - `eth_getLogs` - Log cache with partial-range support
 - `eth_getTransactionByHash` - Transaction cache
 - `eth_getTransactionReceipt` - Transaction cache with resolved logs
+- `eth_getBlockReceipts` - Block and transaction cache, if every receipt of the block is there. If a provider answers `null`, another one is asked. See [Missing Data](components/upstream/upstream_router.md#missing-data)
 
 ### Forwarded Methods (no caching)
 - `net_version`
@@ -226,6 +229,10 @@ See [config.md](components/config/config.md) for complete configuration referenc
 - `eth_getStorageAt`
 - `eth_feeHistory`
 - `eth_maxPriorityFeePerGas`
+- `eth_blobBaseFee`
+- `eth_getProof`
+- `eth_createAccessList`
+- `eth_simulateV1`
 - `eth_sendRawTransaction` - Sent to one provider, and to the next one if that fails. See [Transactions](components/upstream/upstream_router.md#transactions)
 
 ## Metrics & Observability
@@ -234,7 +241,9 @@ Prometheus metrics available at `/metrics`:
 
 - `rpc_requests_total` - Total requests by method and upstream
 - `rpc_cache_hits_total` - Cache hits by method
+- `rpc_upstream_calls_total` - Calls really sent, by upstream, method and reason. See [Calls to Providers](deployment.md#calls-to-providers)
 - `rpc_upstream_errors_by_type_total` - Upstream errors by provider and type
+- `rpc_answer_checks_total` - Answers checked against the block hash, by provider, part and outcome
 - `rpc_request_duration_seconds` - Request latency histogram
 
 ## Testing Infrastructure
@@ -276,6 +285,7 @@ Cost optimization for paid RPC providers:
 - Reduce chunk size in log cache config
 - Lower `max_exact_results` and bitmap limits
 - Decrease `retain_blocks` setting
+- Lower `max_response_size_mb` in `[upstreams]`, if the memory rises with large answers
 
 ### Low Cache Hit Rates
 - Increase hot window size for block cache

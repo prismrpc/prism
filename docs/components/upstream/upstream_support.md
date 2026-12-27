@@ -379,6 +379,20 @@ InvalidResponse(String)
 
 **Handling**: May indicate provider misconfiguration. Log for investigation, potentially count as failure.
 
+#### Response Too Large
+```rust
+#[error("Response size exceeded: the answer is larger than Prism accepts. ...")]
+ResponseTooLarge
+```
+
+**When It Occurs**:
+- The answer is larger than `max_response_size_mb` in `[upstreams]`, counted after unpacking
+
+**Handling**:
+- The client gets the error with code -32602 and has to ask for less, for example for a smaller block range
+- Not sent to another upstream, because its answer would be just as large. Methods whose result is always small, such as `eth_getBalance`, are sent to the next one
+- Does not count against the circuit breaker or the score
+
 #### No Healthy Upstreams
 ```rust
 #[error("No healthy upstreams available")]
@@ -538,6 +552,7 @@ Recommended HTTP status codes for each error type:
 | `RpcError(other)` | 500 Internal Server Error | Upstream processing error |
 | `Network` | 502 Bad Gateway | Network-level failure |
 | `InvalidResponse` | 502 Bad Gateway | Upstream returned garbage |
+| `ResponseTooLarge` | 400 Bad Request | The client has to ask for less |
 | `NoHealthyUpstreams` | 503 Service Unavailable | No providers available |
 | `CircuitBreakerOpen` | 503 Service Unavailable | Provider temporarily unavailable |
 | `InvalidRequest` | 400 Bad Request | Client sent invalid request |
@@ -787,6 +802,7 @@ fn categorize_error(err: &UpstreamError) -> &'static str {
         UpstreamError::RpcError(..) => "rpc_server_error",
         UpstreamError::Network(_) => "network_error",
         UpstreamError::InvalidResponse(_) => "invalid_response",
+        UpstreamError::ResponseTooLarge => "response_too_large",
         UpstreamError::NoHealthyUpstreams => "no_upstreams",
         UpstreamError::CircuitBreakerOpen => "circuit_open",
         UpstreamError::InvalidRequest(_) => "invalid_request",

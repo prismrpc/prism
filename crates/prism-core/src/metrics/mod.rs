@@ -117,11 +117,13 @@ impl MetricsState for UpstreamError {
             }
             Self::Network(_) => "network_error",
             Self::InvalidResponse(_) => "invalid_response",
+            Self::ResponseTooLarge => "response_too_large",
             Self::NoHealthyUpstreams => "no_healthy_upstreams",
             Self::CircuitBreakerOpen => "circuit_breaker_open",
             Self::InvalidRequest(_) => "invalid_request",
             Self::ConcurrencyLimit(_) => "concurrency_limit",
             Self::ConsensusFailure(_) => "consensus_failure",
+            Self::HashMismatch(_) => "hash_mismatch",
         }
     }
 
@@ -129,7 +131,10 @@ impl MetricsState for UpstreamError {
         use crate::upstream::errors::RpcErrorCategory;
 
         match self {
-            Self::Timeout | Self::Network(_) | Self::ConcurrencyLimit(_) => 0.5,
+            Self::Timeout |
+            Self::Network(_) |
+            Self::ResponseTooLarge |
+            Self::ConcurrencyLimit(_) => 0.5,
             Self::RpcError(code, message, _) => {
                 match RpcErrorCategory::from_code_and_message(*code, message) {
                     RpcErrorCategory::ClientError |
@@ -145,7 +150,8 @@ impl MetricsState for UpstreamError {
             Self::NoHealthyUpstreams |
             Self::CircuitBreakerOpen |
             Self::InvalidRequest(_) |
-            Self::ConsensusFailure(_) => 1.0,
+            Self::ConsensusFailure(_) |
+            Self::HashMismatch(_) => 1.0,
         }
     }
 }
@@ -287,6 +293,38 @@ pub(crate) fn record_upstream_error(upstream: &str, error: &UpstreamError) {
     .increment(1);
     gauge!("rpc_upstream_error_severity", "upstream" => upstream.to_string())
         .set(error.as_gauge_value());
+}
+
+/// Counts one attempt to send a call to an upstream.
+pub(crate) fn record_upstream_call(upstream: &str, method: &'static str, reason: &'static str) {
+    counter!(
+        "rpc_upstream_calls_total",
+        "upstream" => upstream_to_static(upstream),
+        "method" => method,
+        "reason" => reason
+    )
+    .increment(1);
+}
+
+/// Counts a request for which several upstreams were asked, and whether they agreed.
+pub(crate) fn record_consensus_query(method: &str, outcome: &'static str) {
+    counter!(
+        "rpc_consensus_queries_total",
+        "method" => counted_method(method),
+        "outcome" => outcome
+    )
+    .increment(1);
+}
+
+/// Counts an answer that was checked against its hash, and the result.
+pub(crate) fn record_answer_check(upstream: &str, check: &'static str, outcome: &'static str) {
+    counter!(
+        "rpc_answer_checks_total",
+        "upstream" => upstream_to_static(upstream),
+        "check" => check,
+        "outcome" => outcome
+    )
+    .increment(1);
 }
 
 /// Counts a reorg after which the blocks from `first` to `last` can have been replaced.
@@ -1031,6 +1069,16 @@ impl MetricsCollector {
         tracing::info!("Metrics reset");
     }
 
+    /// Keeps new requests out of the summary until the guard is dropped, like other requests do
+    /// under load.
+    ///
+    /// # Note
+    /// This is an internal API used for testing. Not intended for external use.
+    #[doc(hidden)]
+    pub async fn block_summary(&self) -> tokio::sync::RwLockReadGuard<'_, impl Sized> {
+        self.metrics.read().await
+    }
+
     /// Get metrics summary
     #[allow(clippy::cast_precision_loss)]
     pub async fn get_metrics_summary(&self) -> MetricsSummary {
@@ -1320,6 +1368,9 @@ requests{upstream="gone"} 7
             "connection_failed"
         );
         assert_eq!(UpstreamError::ConnectionFailed("test".to_string()).as_gauge_value(), 1.0);
+
+        assert_eq!(UpstreamError::ResponseTooLarge.as_metric_str(), "response_too_large");
+        assert_eq!(UpstreamError::ResponseTooLarge.as_gauge_value(), 0.5);
 
         assert_eq!(UpstreamError::NoHealthyUpstreams.as_metric_str(), "no_healthy_upstreams");
         assert_eq!(UpstreamError::NoHealthyUpstreams.as_gauge_value(), 1.0);

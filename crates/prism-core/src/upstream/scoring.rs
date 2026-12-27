@@ -471,14 +471,24 @@ impl ScoringEngine {
         latency: Duration,
         result: &Result<JsonRpcResponse, UpstreamError>,
     ) {
-        match result {
-            Ok(_) => {
+        self.record_outcome(upstream_name, latency, result.as_ref().err());
+    }
+
+    /// Records a request that failed with this error, or that was successful.
+    pub(super) fn record_outcome(
+        &self,
+        upstream_name: &str,
+        latency: Duration,
+        error: Option<&UpstreamError>,
+    ) {
+        match error {
+            None => {
                 let latency_ms = u64::try_from(latency.as_millis()).unwrap_or(u64::MAX);
                 self.record_success(upstream_name, latency_ms);
             }
-            Err(e) if e.is_rate_limit() => self.record_throttle(upstream_name),
-            Err(e) if e.should_penalize_upstream() => self.record_error(upstream_name),
-            Err(_) => {}
+            Some(e) if e.is_rate_limit() => self.record_throttle(upstream_name),
+            Some(e) if e.should_penalize_upstream() => self.record_error(upstream_name),
+            Some(_) => {}
         }
     }
 

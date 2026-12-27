@@ -9,7 +9,8 @@ use crate::{
     metrics::{record_hedge_delay, record_hedge_skip, record_hedge_winner, record_hedged_request},
     types::{JsonRpcRequest, JsonRpcResponse},
     upstream::{
-        endpoint::UpstreamEndpoint, errors::UpstreamError, latency_tracker::LatencyTracker,
+        answers::CheckedResponse, endpoint::UpstreamEndpoint, errors::UpstreamError,
+        latency_tracker::LatencyTracker,
     },
 };
 use arc_swap::ArcSwap;
@@ -29,7 +30,38 @@ const MAX_ATTEMPTS: usize = 3;
 const FAILOVER_WINDOW: Duration = Duration::from_secs(45);
 
 type Trackers = Arc<DashMap<String, LatencyTracker>>;
-type Attempt = BoxFuture<'static, Result<JsonRpcResponse, UpstreamError>>;
+type Attempt = BoxFuture<'static, Result<CheckedResponse, UpstreamError>>;
+
+/// Requests that were not needed for the result.
+#[derive(Default)]
+pub(super) struct RunningRequests(FuturesUnordered<Attempt>);
+
+impl RunningRequests {
+    /// Returns the next result, or `None` if there are no other requests.
+    pub(super) async fn next(&mut self) -> Option<Result<CheckedResponse, UpstreamError>> {
+        self.0.next().await
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Lets them finish, so that the failures and the latency of a slow upstream are still
+    /// recorded. Without this, they are cancelled.
+    pub(super) fn finish_in_background(self) {
+        if !self.is_empty() {
+            tokio::spawn(self.0.for_each(|_| std::future::ready(())));
+        }
+    }
+}
+
+/// The result of a hedged request.
+pub(super) struct Hedged {
+    pub(super) result: Result<JsonRpcResponse, UpstreamError>,
+    pub(super) running: RunningRequests,
+    /// How many of the upstreams got the request
+    pub(super) asked: usize,
+}
 
 /// Waits for the delay, or forever if there is none.
 async fn sleep_or_never(delay: Option<Duration>) {
@@ -188,15 +220,27 @@ impl HedgeExecutor {
     /// # Errors
     /// Returns the last error if all requests fail, preferably one of an upstream that does not
     /// serve the request. Invalid requests and reverts are returned immediately, because they are
-    /// the same everywhere. Returns
+    /// the same everywhere, and so is the first answer that does not match its hash. Returns
     /// [`UpstreamError::NoHealthyUpstreams`] if there are no upstreams.
     pub async fn execute_hedged(
         &self,
         request: Arc<JsonRpcRequest>,
         upstreams: Vec<Arc<UpstreamEndpoint>>,
     ) -> Result<JsonRpcResponse, UpstreamError> {
+        let Hedged { result, running, .. } = self.hedge(&request, &upstreams).await;
+        running.finish_in_background();
+        result
+    }
+
+    /// Like [`Self::execute_hedged`], but also returns the requests that are still running.
+    pub(super) async fn hedge(
+        &self,
+        request: &Arc<JsonRpcRequest>,
+        upstreams: &[Arc<UpstreamEndpoint>],
+    ) -> Hedged {
         let Some(primary) = upstreams.first() else {
-            return Err(UpstreamError::NoHealthyUpstreams);
+            let result = Err(UpstreamError::NoHealthyUpstreams);
+            return Hedged { result, running: RunningRequests::default(), asked: 0 };
         };
 
         let config = self.config.load();
@@ -204,7 +248,8 @@ impl HedgeExecutor {
             if config.enabled {
                 record_hedge_skip("single_upstream");
             }
-            return self.start(primary, &request).await;
+            let result = self.start(primary, request).await.map(|answer| answer.response);
+            return Hedged { result, running: RunningRequests::default(), asked: 1 };
         }
 
         let max_parallel = config.max_parallel.max(1);
@@ -220,7 +265,7 @@ impl HedgeExecutor {
             max_parallel = max_parallel,
             "executing hedged request"
         );
-        self.execute_with_hedging(&request, &upstreams, max_parallel, delay).await
+        self.execute_with_hedging(request, upstreams, max_parallel, delay).await
     }
 
     /// Prepares a request to this upstream. The result is recorded even if nobody waits for it.
@@ -232,15 +277,18 @@ impl HedgeExecutor {
         async move {
             let name = &upstream.config().name;
             let start = Instant::now();
-            let mut result = upstream.send_request(&request).await;
+            let mut result = upstream.send_checked(&request).await;
             match &mut result {
-                Ok(response) => {
+                Ok(answer) => {
                     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
                     Self::record(&trackers, name, latency_ms);
-                    response.serving_upstream = Some(Arc::clone(name));
+                    answer.response.serving_upstream = Some(Arc::clone(name));
                 }
                 Err(e) => {
-                    warn!(upstream = %name, error = %e, "request failed");
+                    // These say nothing about the upstream yet
+                    if !matches!(e, UpstreamError::HashMismatch(_)) {
+                        warn!(upstream = %name, error = %e, "request failed");
+                    }
                     if e.is_timeout() {
                         let upstream = Arc::clone(&upstream);
                         tokio::spawn(async move { upstream.health_check().await });
@@ -258,11 +306,12 @@ impl HedgeExecutor {
         upstreams: &[Arc<UpstreamEndpoint>],
         max_parallel: usize,
         hedge_delay: Option<Duration>,
-    ) -> Result<JsonRpcResponse, UpstreamError> {
+    ) -> Hedged {
         let start = Instant::now();
-        let mut next = upstreams.iter().take(MAX_ATTEMPTS.max(max_parallel));
-        let mut running: FuturesUnordered<Attempt> =
-            next.by_ref().take(1).map(|upstream| self.start(upstream, request)).collect();
+        let limit = upstreams.len().min(MAX_ATTEMPTS.max(max_parallel));
+        let mut next = upstreams[..limit].iter();
+        let mut running = RunningRequests::default();
+        running.0.extend(next.next().map(|upstream| self.start(upstream, request)));
         let mut hedge_delay = std::pin::pin!(sleep_or_never(hedge_delay));
         let mut waiting_for_hedge = true;
         let mut is_hedged = false;
@@ -273,10 +322,14 @@ impl HedgeExecutor {
             tokio::select! {
                 biased;
                 result = running.next() => match result {
-                    Some(Err(e)) if e.should_try_next_upstream() => {
+                    // The router compares it with the answers of other upstreams
+                    Some(Err(e))
+                        if e.should_try_next_upstream(&request.method) &&
+                            !matches!(e, UpstreamError::HashMismatch(_)) =>
+                    {
                         last_error = last_error.or_more_useful(e);
                         if start.elapsed() < FAILOVER_WINDOW {
-                            running.extend(next.next().map(|next| self.start(next, request)));
+                            running.0.extend(next.next().map(|next| self.start(next, request)));
                         }
                     }
                     // Says nothing about the requests that are still running
@@ -284,27 +337,28 @@ impl HedgeExecutor {
                         last_error = last_error.or_more_useful(e);
                     }
                     Some(result) => {
+                        let result = result.map(|answer| answer.response);
                         if let (true, Ok(response), Some(primary)) = (is_hedged, &result, primary) {
                             let winner = response.serving_upstream.as_ref().unwrap_or(primary);
                             record_hedge_winner(winner, winner == primary);
                         }
-                        if !running.is_empty() {
-                            tokio::spawn(running.for_each(|_| std::future::ready(())));
-                        }
-                        return result;
+                        return Hedged { result, running, asked: limit - next.len() };
                     }
-                    None => return Err(last_error),
+                    None => {
+                        let result = Err(last_error);
+                        return Hedged { result, running, asked: limit - next.len() };
+                    }
                 },
                 () = hedge_delay.as_mut(), if waiting_for_hedge => {
                     waiting_for_hedge = false;
-                    let hedges = max_parallel.saturating_sub(running.len());
+                    let hedges = max_parallel.saturating_sub(running.0.len());
                     debug!(hedges = hedges, "hedge delay elapsed, issuing hedged requests");
                     for upstream in next.by_ref().take(hedges) {
                         is_hedged = true;
                         if let Some(primary) = primary {
                             record_hedged_request(primary, &upstream.config().name);
                         }
-                        running.push(self.start(upstream, request));
+                        running.0.push(self.start(upstream, request));
                     }
                 }
             }

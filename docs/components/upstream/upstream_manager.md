@@ -100,6 +100,7 @@ let upstream_manager = UpstreamManagerBuilder::new()
 
 - **`chain_state(Arc<ChainState>)`** - **REQUIRED** - Sets the shared chain state for finality tracking
 - **`concurrency_limit(usize)`** - Optional - Sets HTTP client concurrency limit (default: 1000)
+- **`max_response_size(usize)`** - Optional - Sets the largest answer that is read, in bytes (default: 512 MB)
 - **`config(UpstreamManagerConfig)`** - Optional - Sets retry and circuit breaker configuration
 - **`scoring_config(ScoringConfig)`** - Optional - Configures scoring-based upstream selection
 - **`enable_scoring()`** - Optional - Enables scoring with default configuration
@@ -813,6 +814,7 @@ All errors are represented by the `UpstreamError` enum (`crates/prism-core/src/u
 8. **CircuitBreakerOpen**: Circuit breaker preventing request
 9. **InvalidRequest(String)**: Request validation failed
 10. **ConcurrencyLimit(String)**: Concurrency limit exceeded
+11. **ResponseTooLarge**: Answer larger than `max_response_size_mb`
 
 ### Error Propagation
 
@@ -825,7 +827,7 @@ Errors flow through these layers:
 
 ### Retry Decision Logic
 
-The router decides with `UpstreamError::should_try_next_upstream()` if another upstream gets the request. See [Failover](./upstream_router.md#failover) for the errors.
+The router decides with `UpstreamError::should_try_next_upstream(method)` if another upstream gets the request. See [Failover](./upstream_router.md#failover) for the errors.
 
 ### Error Context
 

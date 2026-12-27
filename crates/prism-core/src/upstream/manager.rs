@@ -9,6 +9,7 @@ use super::{
 use crate::{
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
     utils::mask_url,
+    verification::VerificationConfig,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -165,10 +166,11 @@ impl UpstreamManager {
         self.remove_statistics(name);
     }
 
-    /// Forgets scoring metrics and latencies of an upstream.
+    /// Forgets scoring metrics, latencies and consensus disputes of an upstream.
     fn remove_statistics(&self, name: &str) {
         self.scoring_engine.remove_metrics(name);
         self.hedge_executor.remove_latency_tracker(name);
+        self.consensus_engine.remove_upstream(name);
     }
 
     /// Updates an upstream endpoint's configuration atomically.
@@ -514,6 +516,8 @@ impl UpstreamManager {
     }
 
     /// Updates the consensus configuration at runtime.
+    ///
+    /// The cache keeps what it has, see [`ConsensusEngine::update_config`].
     pub async fn update_consensus_config(&self, consensus_config: ConsensusConfig) {
         self.consensus_engine.update_config(consensus_config).await;
         info!("consensus configuration updated");
@@ -527,6 +531,22 @@ impl UpstreamManager {
     /// Returns whether consensus is enabled.
     pub async fn is_consensus_enabled(&self) -> bool {
         self.consensus_engine.is_enabled().await
+    }
+
+    /// Changes at runtime whether answers are checked against their hashes, and if only those that
+    /// match are used.
+    ///
+    /// The cache keeps what was not checked. Clear it if it should only have checked data from now
+    /// on.
+    pub fn update_verification_config(&self, config: &VerificationConfig) {
+        self.load_balancer.answer_checks().verifier().update_config(config);
+        info!("verification configuration updated");
+    }
+
+    /// Returns the current configuration for the check of answers.
+    #[must_use]
+    pub fn get_verification_config(&self) -> VerificationConfig {
+        self.load_balancer.answer_checks().verifier().config()
     }
 
     /// Returns a reference to the dynamic upstream registry.

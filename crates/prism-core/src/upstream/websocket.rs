@@ -15,17 +15,21 @@ use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 use crate::{
     cache::{
-        converter::{
-            json_block_to_records, json_log_to_log_record, json_receipt_to_receipt_record,
-        },
+        converter::json_block_to_records,
         log_cache::CacheSnapshot,
         reorg_manager::{Head, ReorgManager},
-        types::{LogFilter, LogId, LogRecord},
+        validation::has_other_block,
         CacheManager,
     },
     types::UpstreamConfig,
-    upstream::http_client::HttpClient,
-    utils::hex_buffer::{parse_hex_array, with_hex_u64},
+    upstream::{
+        answers::AnswerCheck,
+        calls::Call,
+        consensus::{CachedData, ConsensusEngine},
+        http_client::HttpClient,
+    },
+    utils::hex_buffer::with_hex_u64,
+    verification::{Requested, RequestedBlock},
 };
 
 use super::errors::UpstreamError;
@@ -199,6 +203,8 @@ pub struct WebSocketHandler {
     subscribed: AtomicBool,
     /// Highest block that the upstream has announced, shared with its endpoint
     height: Arc<AtomicU64>,
+    /// Checks new blocks before they are cached, if this belongs to an endpoint
+    answer_check: Option<AnswerCheck>,
 }
 
 impl WebSocketHandler {
@@ -212,7 +218,14 @@ impl WebSocketHandler {
             timeouts: Timeouts::default(),
             subscribed: AtomicBool::new(false),
             height: Arc::default(),
+            answer_check: None,
         }
+    }
+
+    /// Checks new blocks against their hash.
+    pub(super) fn with_answer_check(mut self, check: AnswerCheck) -> Self {
+        self.answer_check = Some(check);
+        self
     }
 
     /// Raises this height when the upstream announces a new head.
@@ -230,7 +243,8 @@ impl WebSocketHandler {
     /// Subscribes to `newHeads` events via WebSocket.
     ///
     /// Establishes a WebSocket connection, sends the subscription request,
-    /// and processes incoming block notifications to update the cache.
+    /// and processes incoming block notifications to update the cache. New blocks are only loaded
+    /// for the cache if consensus does not have to compare them first.
     ///
     /// Returns `Ok(())` when a working connection ends: one that announced blocks, or lasted for
     /// a while. The caller should then connect again soon.
@@ -243,12 +257,14 @@ impl WebSocketHandler {
         &self,
         cache_manager: Arc<CacheManager>,
         reorg_manager: Arc<ReorgManager>,
+        consensus_engine: Arc<ConsensusEngine>,
     ) -> Result<(), UpstreamError> {
         let ws_url = self.validate_and_get_ws_url()?;
         let mut socket = self.connect_websocket(ws_url).await?;
 
         self.send_subscription_message(&mut socket).await?;
-        self.receive_heads(&mut socket, &cache_manager, &reorg_manager).await
+        self.receive_heads(&mut socket, &cache_manager, &reorg_manager, &consensus_engine)
+            .await
     }
 
     /// Returns whether a WebSocket subscription attempt should be made.
@@ -407,6 +423,9 @@ impl WebSocketHandler {
             "sending subscription message"
         );
 
+        self.http_client
+            .calls()
+            .record(Call::internal(&self.config.name, "eth_subscribe"));
         self.send(socket, Message::Text(subscribe_msg.to_string().into())).await?;
 
         tracing::debug!(upstream = %self.config.name, "subscription message sent successfully");
@@ -438,6 +457,7 @@ impl WebSocketHandler {
         socket: &mut Socket,
         cache_manager: &Arc<CacheManager>,
         reorg_manager: &Arc<ReorgManager>,
+        consensus_engine: &Arc<ConsensusEngine>,
     ) -> Result<(), UpstreamError> {
         let started = Instant::now();
         let mut deadline = started + self.timeouts.subscribe;
@@ -478,7 +498,10 @@ impl WebSocketHandler {
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => break e.to_string(),
             };
-            match self.process_text_message(&text, cache_manager, reorg_manager).await {
+            match self
+                .process_text_message(&text, cache_manager, reorg_manager, consensus_engine)
+                .await
+            {
                 Received::Confirmation => {}
                 Received::Head(number) => {
                     received_head = true;
@@ -509,6 +532,7 @@ impl WebSocketHandler {
         text: &str,
         cache_manager: &Arc<CacheManager>,
         reorg_manager: &Arc<ReorgManager>,
+        consensus_engine: &Arc<ConsensusEngine>,
     ) -> Received {
         tracing::debug!(upstream = %self.config.name, message = text, "received websocket message");
 
@@ -522,7 +546,7 @@ impl WebSocketHandler {
         if let Some(error) = json.get("error").filter(|error| !error.is_null()) {
             return Received::Rejection(error.to_string());
         }
-        self.handle_new_heads_notification(&json, cache_manager, reorg_manager)
+        self.handle_new_heads_notification(&json, cache_manager, reorg_manager, consensus_engine)
             .await
             .map_or(Received::Other, Received::Head)
     }
@@ -553,24 +577,28 @@ impl WebSocketHandler {
         json: &serde_json::Value,
         cache_manager: &Arc<CacheManager>,
         reorg_manager: &Arc<ReorgManager>,
+        consensus_engine: &Arc<ConsensusEngine>,
     ) -> Option<u64> {
         let Some(result) = json.get("params").and_then(|params| params.get("result")) else {
             tracing::debug!(upstream = %self.config.name, "message without a block");
             return None;
         };
-        self.process_block_data(result, cache_manager, reorg_manager).await
+        self.process_block_data(result, cache_manager, reorg_manager, consensus_engine)
+            .await
     }
 
     /// Processes block data from a `newHeads` notification.
     ///
     /// Notifications are processed one after the other, as their order tells which block is the
-    /// current one. The full block is fetched in the background, unless the cache is disabled.
+    /// current one. The full block is fetched in the background, unless the cache is disabled or
+    /// blocks need consensus.
     /// Returns the block number.
     async fn process_block_data(
         &self,
         result: &serde_json::Value,
         cache_manager: &Arc<CacheManager>,
         reorg_manager: &Arc<ReorgManager>,
+        consensus_engine: &Arc<ConsensusEngine>,
     ) -> Option<u64> {
         let Some(head) = Head::from_json(result) else {
             tracing::warn!(upstream = %self.config.name, "no valid block number and hash found");
@@ -588,15 +616,18 @@ impl WebSocketHandler {
             );
             return Some(head.number);
         }
-        if !cache_manager.is_enabled() {
+        let may_cache_block = consensus_engine.may_cache(None, CachedData::Blocks).await;
+        if !cache_manager.is_enabled() || !may_cache_block {
             return Some(head.number);
         }
 
         let cache_manager = Arc::clone(cache_manager);
         let reorg_manager = Arc::clone(reorg_manager);
+        let consensus_engine = Arc::clone(consensus_engine);
         let upstream_name = Arc::clone(&self.config.name);
         let url = self.config.url.clone();
         let http_client = Arc::clone(&self.http_client);
+        let answer_check = self.answer_check.clone();
         tokio::spawn(async move {
             let Some(_guard) = cache_manager
                 .begin_fetch_with_timeout(head.number, Duration::from_secs(30))
@@ -613,9 +644,11 @@ impl WebSocketHandler {
                 &upstream_name,
                 &url,
                 &http_client,
+                answer_check.as_ref(),
                 head,
                 &cache_manager,
                 &reorg_manager,
+                &consensus_engine,
             )
             .await
             {
@@ -657,26 +690,30 @@ impl WebSocketHandler {
     /// Retrieves the block with transactions, then fetches receipts separately. Both are requested
     /// by number, because not every provider finds a new block by its hash at once. So they are
     /// only cached if they belong to the announced block, and if it was not replaced meanwhile.
+    ///
+    /// They come from one provider, so nothing is stored that is used for a method with consensus.
+    /// If the block or its receipts do not match the announced hash, they are not stored. The first
+    /// request for them asks the providers again.
+    #[allow(clippy::too_many_arguments)]
     async fn do_fetch_and_cache_block(
         upstream_name: &str,
         url: &str,
         http_client: &Arc<HttpClient>,
+        answer_check: Option<&AnswerCheck>,
         head: Head,
         cache_manager: &Arc<CacheManager>,
         reorg_manager: &Arc<ReorgManager>,
+        consensus_engine: &Arc<ConsensusEngine>,
     ) -> Result<(), String> {
         let is_current = || reorg_manager.validate_block_hash(head.number, head.hash);
-        let block_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_getBlockByNumber",
-            "params": [with_hex_u64(head.number, std::string::ToString::to_string), true]
-        });
-
-        let block_response = Self::send_json_request(
+        let may_cache = |data: CachedData| consensus_engine.may_cache(None, data);
+        let block_params =
+            serde_json::json!([with_hex_u64(head.number, std::string::ToString::to_string), true]);
+        let mut block_response = Self::send_json_request(
             http_client,
             url,
-            block_req,
+            "eth_getBlockByNumber",
+            block_params,
             Duration::from_secs(10),
             upstream_name,
             "block",
@@ -684,29 +721,62 @@ impl WebSocketHandler {
         .await
         .ok_or_else(|| "no block response".to_string())?;
 
-        let Some(block_data) = block_response.get("result") else {
+        let Some(block_data) = block_response.get_mut("result").map(serde_json::Value::take) else {
             return Err("no result in block response".to_string());
         };
-        if Head::from_json(block_data).map(|block| block.hash) != Some(head.hash) {
+        if Head::from_json(&block_data).map(|block| block.hash) != Some(head.hash) {
             return Err("the provider returned another block than it announced".to_string());
         }
+        let requested = Requested::Block(RequestedBlock::Hash(head.hash.into()));
+        let block_data = Self::check_answer(answer_check, requested, block_data).await?;
         if !is_current() {
             return Err("the block was replaced".to_string());
         }
-        Self::cache_block_data(head.number, upstream_name, cache_manager, block_data).await;
+        let with_transactions = may_cache(CachedData::Transactions).await;
+        if !may_cache(CachedData::Blocks).await {
+            return Ok(());
+        }
+        Self::cache_block_data(
+            head.number,
+            upstream_name,
+            cache_manager,
+            &block_data,
+            with_transactions,
+        )
+        .await;
 
-        let receipts =
+        let receipts = if may_cache(CachedData::Receipts).await {
             Self::fetch_receipts_for_block(http_client, url, head, upstream_name, cache_manager)
-                .await;
-        if let Some((receipts, snapshot)) = receipts.filter(|_| is_current()) {
-            Self::cache_receipts(head.number, &receipts, snapshot, upstream_name, cache_manager)
-                .await;
+                .await
+        } else {
+            None
+        };
+        let mut wrong_receipts = None;
+        if let Some((receipts, snapshot)) = receipts {
+            let requested = Requested::Receipts(RequestedBlock::Hash(head.hash.into()));
+            let receipts = serde_json::Value::Array(receipts);
+            let checked = Self::check_answer(answer_check, requested, receipts);
+            let checked = checked.await;
+            let receipts = checked.as_ref().ok().and_then(serde_json::Value::as_array);
+            if let Some(receipts) = receipts.filter(|_| is_current()) {
+                let with_logs = may_cache(CachedData::Logs).await;
+                if may_cache(CachedData::Receipts).await {
+                    let (number, hash) = (head.number, &head.hash);
+                    cache_manager
+                        .insert_block_receipts(number, hash, receipts, snapshot, with_logs)
+                        .await;
+                }
+            }
+            wrong_receipts = checked.err();
         }
 
         // The block can also be replaced while it is stored
         if !is_current() {
             cache_manager.invalidate_block(head.number).await;
             return Err("the block was replaced".to_string());
+        }
+        if let Some(error) = wrong_receipts {
+            return Err(error);
         }
         tracing::debug!(
             block_number = head.number,
@@ -716,17 +786,39 @@ impl WebSocketHandler {
         Ok(())
     }
 
+    /// Returns the answer again, or an error if it does not match its hash.
+    async fn check_answer(
+        check: Option<&AnswerCheck>,
+        requested: Requested,
+        answer: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let Some(check) = check else {
+            return Ok(answer);
+        };
+        match check.examine(requested, answer).await {
+            (answer, Ok(_)) => Ok(answer),
+            (_, Err(mismatch)) => Err(format!("the {} does not match", mismatch.what)),
+        }
+    }
+
     /// Sends a JSON-RPC request and returns the parsed response.
     ///
     /// Returns `None` if the request fails, serialization fails, or an RPC error occurs.
     async fn send_json_request(
         http_client: &Arc<HttpClient>,
         url: &str,
-        req: serde_json::Value,
+        method: &'static str,
+        params: serde_json::Value,
         timeout: Duration,
         upstream_name: &str,
         what: &str,
     ) -> Option<serde_json::Value> {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": method,
+            "params": params
+        });
         let body = match serde_json::to_vec(&req) {
             Ok(b) => b,
             Err(e) => {
@@ -739,8 +831,9 @@ impl WebSocketHandler {
             }
         };
 
+        let call = Call::internal(upstream_name, method);
         let resp_bytes =
-            match http_client.send_request(url, bytes::Bytes::from(body), timeout).await {
+            match http_client.send_request(call, url, bytes::Bytes::from(body), timeout).await {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     tracing::warn!(
@@ -779,17 +872,22 @@ impl WebSocketHandler {
         Some(json)
     }
 
-    /// Caches a block with its transactions.
+    /// Caches a block and, if `with_transactions` is set, its transactions.
     async fn cache_block_data(
         block_number: u64,
         upstream_name: &str,
         cache_manager: &Arc<CacheManager>,
         block_data: &serde_json::Value,
+        with_transactions: bool,
     ) {
         let Some((header, body, transactions)) = json_block_to_records(block_data) else {
             tracing::warn!(block_number, upstream = upstream_name, "failed to convert block");
             return;
         };
+        if !with_transactions {
+            cache_manager.insert_block(header, body, Vec::new(), true).await;
+            return;
+        }
         let (total_count, cached_count) = (body.transactions.len(), transactions.len());
         cache_manager.insert_block(header, body, transactions, true).await;
 
@@ -811,17 +909,6 @@ impl WebSocketHandler {
         }
     }
 
-    /// Checks whether every log of a block was read from its receipts.
-    ///
-    /// Without receipts the answer is `false`, because the upstream may not have them yet.
-    fn is_complete_log_set(receipts: &[serde_json::Value], log_count: usize) -> bool {
-        let expected: Option<usize> = receipts
-            .iter()
-            .map(|receipt| receipt.get("logs")?.as_array().map(Vec::len))
-            .sum();
-        !receipts.is_empty() && expected == Some(log_count)
-    }
-
     /// Fetches the receipts of a block, together with a snapshot of the log cache from before.
     ///
     /// Returns `None` if a receipt belongs to another block at the same height.
@@ -832,12 +919,8 @@ impl WebSocketHandler {
         upstream_name: &str,
         cache_manager: &Arc<CacheManager>,
     ) -> Option<(Vec<serde_json::Value>, CacheSnapshot)> {
-        let receipts_req = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "eth_getBlockReceipts",
-            "params": [with_hex_u64(head.number, std::string::ToString::to_string)]
-        });
+        let receipts_params =
+            serde_json::json!([with_hex_u64(head.number, std::string::ToString::to_string)]);
 
         // The block can be replaced while its receipts are fetched.
         let snapshot = cache_manager.log_cache.snapshot();
@@ -845,7 +928,8 @@ impl WebSocketHandler {
         let mut response = Self::send_json_request(
             http_client,
             url,
-            receipts_req,
+            "eth_getBlockReceipts",
+            receipts_params,
             Duration::from_secs(10),
             upstream_name,
             "receipts",
@@ -855,15 +939,7 @@ impl WebSocketHandler {
             return None;
         };
 
-        let is_other_block = |item: &serde_json::Value| {
-            let hash = item.get("blockHash").and_then(|hash| hash.as_str());
-            hash.is_some_and(|hash| parse_hex_array(hash) != Some(head.hash))
-        };
-        let has_other_block = receipts.iter().any(|receipt| {
-            let logs = receipt.get("logs").and_then(|logs| logs.as_array());
-            is_other_block(receipt) || logs.is_some_and(|logs| logs.iter().any(is_other_block))
-        });
-        if has_other_block {
+        if has_other_block(&receipts, &head.hash) {
             tracing::warn!(
                 block_number = head.number,
                 upstream = upstream_name,
@@ -872,103 +948,6 @@ impl WebSocketHandler {
             return None;
         }
         Some((receipts, snapshot))
-    }
-
-    /// Caches the receipts of a block and their logs.
-    async fn cache_receipts(
-        block_number: u64,
-        receipts_array: &[serde_json::Value],
-        snapshot: CacheSnapshot,
-        upstream_name: &str,
-        cache_manager: &Arc<CacheManager>,
-    ) {
-        let mut log_records: Vec<(LogId, Arc<LogRecord>)> = Vec::new();
-        let mut receipts_vec: Vec<crate::cache::types::ReceiptRecord> =
-            Vec::with_capacity(receipts_array.len());
-
-        let t_conv_start = Instant::now();
-        for receipt_json in receipts_array {
-            if let Some(receipt) = json_receipt_to_receipt_record(receipt_json) {
-                log_records.extend(receipt.logs.iter().cloned());
-                receipts_vec.push(receipt);
-            } else if let Some(logs) = receipt_json.get("logs").and_then(|v| v.as_array()) {
-                // The logs can be fine even if the receipt is not
-                let logs = logs.iter().filter_map(json_log_to_log_record);
-                log_records.extend(logs.map(|(id, record)| (id, Arc::new(record))));
-            }
-        }
-        let has_all_logs = Self::is_complete_log_set(receipts_array, log_records.len());
-        let conv_ms = t_conv_start.elapsed().as_millis();
-        tracing::debug!(
-            block_number = block_number,
-            log_count = log_records.len(),
-            conversion_ms = conv_ms,
-            "converted logs from receipts"
-        );
-
-        tracing::debug!(
-            block_number = block_number,
-            upstream = upstream_name,
-            receipt_count = receipts_array.len(),
-            "cached receipts"
-        );
-
-        let logs_fut = async {
-            if log_records.is_empty() {
-                None
-            } else {
-                let t_insert = Instant::now();
-                cache_manager.insert_logs_bulk_no_stats(log_records).await;
-                let insert_ms = t_insert.elapsed().as_millis();
-
-                let t_stats = Instant::now();
-                if cache_manager.should_update_stats().await {
-                    cache_manager.update_stats_on_demand().await;
-                }
-                Some((insert_ms, t_stats.elapsed().as_millis()))
-            }
-        };
-
-        let receipts_fut = async {
-            if receipts_vec.is_empty() {
-                None
-            } else {
-                let t_insert = Instant::now();
-                cache_manager.insert_receipts_bulk_no_stats(receipts_vec).await;
-                let insert_ms = t_insert.elapsed().as_millis();
-
-                let t_stats = Instant::now();
-                cache_manager.transaction_cache.update_stats_on_demand().await;
-                let stats_ms = t_stats.elapsed().as_millis();
-
-                Some((insert_ms, stats_ms))
-            }
-        };
-
-        let (logs_result, receipts_result) = tokio::join!(logs_fut, receipts_fut);
-
-        if has_all_logs {
-            cache_manager
-                .log_cache
-                .mark_filter_covered_since(&LogFilter::new(block_number, block_number), snapshot);
-        }
-
-        if let Some((insert_ms, stats_ms)) = logs_result {
-            tracing::debug!(
-                block_number = block_number,
-                insert_ms = insert_ms,
-                stats_ms = stats_ms,
-                "inserted logs"
-            );
-        }
-        if let Some((insert_ms, stats_ms)) = receipts_result {
-            tracing::debug!(
-                block_number = block_number,
-                insert_ms = insert_ms,
-                stats_ms = stats_ms,
-                "inserted receipts"
-            );
-        }
     }
 }
 
@@ -991,19 +970,8 @@ mod tests {
     }
     use std::sync::Arc;
 
-    #[test]
-    fn test_is_complete_log_set() {
-        let receipts = [
-            serde_json::json!({"logs": [{}, {}]}),
-            serde_json::json!({"logs": []}),
-            serde_json::json!({"logs": [{}]}),
-        ];
-        assert!(WebSocketHandler::is_complete_log_set(&receipts, 3));
-        assert!(!WebSocketHandler::is_complete_log_set(&receipts, 2), "a log was not parsed");
-
-        let without_logs = [receipts[0].clone(), serde_json::json!({"status": "0x1"})];
-        assert!(!WebSocketHandler::is_complete_log_set(&without_logs, 2));
-        assert!(!WebSocketHandler::is_complete_log_set(&[], 0));
+    fn without_consensus() -> Arc<ConsensusEngine> {
+        Arc::new(ConsensusEngine::new(crate::upstream::ConsensusConfig::default()))
     }
 
     /// Fetches the receipts of block 100 from a mock provider into a new cache.
@@ -1039,7 +1007,8 @@ mod tests {
         )
         .await
         {
-            WebSocketHandler::cache_receipts(100, &receipts, snapshot, "test", &cache_manager)
+            cache_manager
+                .insert_block_receipts(100, &head.hash, &receipts, snapshot, true)
                 .await;
         }
         mock.assert_async().await;
@@ -1115,7 +1084,7 @@ mod tests {
             .expect("valid config"),
         );
 
-        WebSocketHandler::cache_block_data(100, "test", &cache_manager, &block).await;
+        WebSocketHandler::cache_block_data(100, "test", &cache_manager, &block, true).await;
 
         let (header, body) = cache_manager.get_block_by_number(100).expect("cached block");
         let transactions = cache_manager
@@ -1178,7 +1147,12 @@ mod tests {
             }}
         });
         handler
-            .process_text_message(&notification.to_string(), &cache_manager, &reorg_manager)
+            .process_text_message(
+                &notification.to_string(),
+                &cache_manager,
+                &reorg_manager,
+                &without_consensus(),
+            )
             .await;
 
         // The tip is updated at once, the block is fetched in the background
@@ -1415,7 +1389,8 @@ mod tests {
         let limit = Duration::from_millis(200);
         handler.timeouts = Timeouts { connect: limit, subscribe: limit, idle: limit, pong: limit };
 
-        let subscription = handler.subscribe_to_new_heads(cache_manager, reorg_manager);
+        let subscription =
+            handler.subscribe_to_new_heads(cache_manager, reorg_manager, without_consensus());
         let check = async {
             tokio::time::sleep(Duration::from_millis(100)).await;
             assert_eq!(

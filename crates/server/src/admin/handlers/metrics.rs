@@ -18,8 +18,8 @@ use crate::admin::{
 
 /// GET /admin/metrics/kpis
 ///
-/// Returns dashboard KPI metrics including total requests, cache hit rate, healthy upstreams,
-/// average latency, cache entries, and error rate.
+/// Returns dashboard KPI metrics including total requests, the calls sent to upstreams, cache hit
+/// rate, healthy upstreams, average latency, cache entries, and error rate.
 #[allow(clippy::too_many_lines)]
 #[utoipa::path(
     get,
@@ -57,24 +57,31 @@ pub async fn get_kpis(State(state): State<AdminState>) -> impl IntoResponse {
         Trend::Stable
     };
 
-    let upstream_errors: u64 = state
-        .proxy_engine
-        .get_upstream_manager()
+    // Unlike the summary, these are complete under load, so they can be compared with the calls
+    let total_requests = metrics_collector.request_totals().requests;
+    let upstream_manager = state.proxy_engine.get_upstream_manager();
+    let calls = upstream_manager.get_http_client().calls().all();
+    let count = |id: &str, label: &str, value: u64| KPIMetric {
+        id: id.to_string(),
+        label: label.to_string(),
+        value: serde_json::json!(value),
+        unit: None,
+        change: None,
+        trend: Trend::Stable,
+        sparkline: None,
+    };
+
+    let upstream_errors: u64 = upstream_manager
         .get_all_upstreams()
         .iter()
         .map(|upstream| upstream.failed_requests())
         .sum();
 
     let kpis = vec![
-        KPIMetric {
-            id: "total-requests".to_string(),
-            label: "Total Requests".to_string(),
-            value: serde_json::json!(metrics_summary.total_requests),
-            unit: None,
-            change: None,
-            trend: Trend::Stable,
-            sparkline: None,
-        },
+        count("total-requests", "Total Requests", total_requests),
+        count("upstream-calls", "Calls Sent to Upstreams", calls.total()),
+        count("upstream-calls-client", "Calls Sent for Clients", calls.client),
+        count("upstream-calls-internal", "Prism's Own Calls", calls.internal),
         KPIMetric {
             id: "cache-hit-rate".to_string(),
             label: "Cache Hit Rate".to_string(),
@@ -246,13 +253,12 @@ pub async fn get_request_volume(
 
     // Fallback to in-memory metrics when Prometheus is unavailable
     let metrics_collector = state.proxy_engine.get_metrics_collector();
-    let metrics_summary = metrics_collector.get_metrics_summary().await;
 
     // Return total requests as a single data point
     // Note: Without historical data, we can't calculate rate, so we return the total count
     let data: Vec<TimeSeriesPoint> = vec![TimeSeriesPoint {
         timestamp: chrono::Utc::now().to_rfc3339(),
-        value: metrics_summary.total_requests as f64,
+        value: metrics_collector.request_totals().requests as f64,
     }];
 
     let warning = if state.prometheus_client.is_some() {

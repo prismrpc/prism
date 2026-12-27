@@ -35,10 +35,12 @@ This creates a feedback loop where reliable upstreams are favored over those tha
 ## Core Responsibilities
 
 - Query multiple upstreams in parallel for consensus-required RPC methods
+- Ask further upstreams if some of them fail or do not agree
 - Group responses by hash to identify agreement patterns
 - Require minimum quorum of matching responses based on configuration
 - Penalize disagreeing nodes through the scoring system
 - Provide configurable dispute resolution behaviors for edge cases
+- Decide which answers may be cached
 - Support runtime configuration updates without service restart
 - Track consensus metadata and duration for observability
 
@@ -66,8 +68,9 @@ ConsensusEngine
 ### Configuration Enums
 
 **DisputeBehavior** (lines 118-128):
-- `PreferBlockHeadLeader`: Use response from most synced upstream (default)
-- `ReturnError`: Fail the request and return error to client
+- `RejectConflicts`: Return an error if the answers contradict each other. If one upstream may just not have new data yet, use the response from the most synced one (default)
+- `PreferBlockHeadLeader`: Use response from most synced upstream
+- `ReturnError`: Fail the request and return error to client, whatever the reason
 - `AcceptAnyValid`: Accept any valid response (no consensus requirement)
 - `PreferHighestScore`: Use response from highest-scoring upstream
 
@@ -92,13 +95,13 @@ pub struct ConsensusConfig {
     /// Enable/disable consensus globally (default: false)
     pub enabled: bool,
 
-    /// Maximum upstreams to query for consensus (default: 3)
+    /// Upstreams to query at first (default: 3)
     pub max_count: usize,
 
     /// Minimum agreeing responses required (default: 2)
     pub min_count: usize,
 
-    /// Dispute resolution behavior (default: PreferBlockHeadLeader)
+    /// Dispute resolution behavior (default: RejectConflicts)
     pub dispute_behavior: DisputeBehavior,
 
     /// Failure handling behavior (default: AcceptAnyValid)
@@ -125,7 +128,8 @@ pub struct ConsensusConfig {
 - **enabled**: `false` (opt-in feature)
 - **max_count**: 3 (query 3 upstreams)
 - **min_count**: 2 (require 2 agreeing responses = majority)
-- **methods**: `["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getTransactionByHash", "eth_getTransactionReceipt", "eth_getLogs"]`
+- **dispute_behavior**: `RejectConflicts`
+- **methods**: `["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts", "eth_getTransactionByHash", "eth_getTransactionReceipt", "eth_getLogs"]`
 - **disagreement_penalty**: 10.0 (any value above 0 turns penalties on)
 - **timeout_seconds**: 10 seconds
 
@@ -172,13 +176,14 @@ min_count = 2          # Majority (2 of 3)
 timeout_seconds = 10
 disagreement_penalty = 10.0
 
-dispute_behavior = "PreferBlockHeadLeader"
+dispute_behavior = "RejectConflicts"
 failure_behavior = "AcceptAnyValid"
 low_participants_behavior = "AcceptAvailable"
 
 methods = [
     "eth_getBlockByNumber",
     "eth_getBlockByHash",
+    "eth_getBlockReceipts",
     "eth_getTransactionByHash",
     "eth_getTransactionReceipt",
     "eth_getLogs"
@@ -285,6 +290,8 @@ Total: 350ms (slowest upstream)
 | max_count = 3 | 3x | 3000 req/s |
 | max_count = 5 | 5x | 5000 req/s |
 
+If upstreams fail or do not agree, further ones are asked, so the load can be higher for a while.
+
 **Important**: Load increase is per consensus-enabled method. If only 20% of requests use consensus methods, actual impact is lower.
 
 ### Cache Interaction
@@ -294,8 +301,10 @@ Consensus **only applies to cache misses**:
 ```
 Request Flow:
 ├─ Cache HIT (95% of requests) → No consensus needed
-└─ Cache MISS (5% of requests) → Consensus validation → Cache result
+└─ Cache MISS (5% of requests) → Consensus validation → Cache result, if enough upstreams agreed
 ```
+
+The cache only answers with what `min_count` upstreams agreed on. With consensus for blocks, new blocks are not loaded into the cache when a provider announces them. See [Consensus and the Cache](./configuration.md#consensus-and-the-cache).
 
 **Effective Load**: If cache hit rate is 95% and consensus uses max_count=3:
 - Overall load multiplier: 1 + (0.05 * 2) = 1.1x (only 10% increase)
@@ -423,7 +432,7 @@ println!("Max count: {}, Min count: {}", config.max_count, config.min_count);
 
 **PRIMARY METHOD** - Executes a consensus query across multiple upstreams.
 
-Queries up to `max_count` upstreams in parallel, groups responses by hash, requires agreement according to configured rules, and penalizes disagreeing nodes through the scoring system.
+Queries up to `max_count` upstreams in parallel, and the others if some fail or do not agree. Groups responses by hash, requires agreement according to configured rules, and penalizes disagreeing nodes through the scoring system.
 
 **Parameters**:
 - `request`: JSON-RPC request to execute
@@ -436,8 +445,8 @@ Queries up to `max_count` upstreams in parallel, groups responses by hash, requi
 
 **Error Conditions**:
 - `UpstreamError::NoHealthyUpstreams`: No upstreams available, or all of them failed
-- `UpstreamError::RpcError`: The upstreams rejected the request
-- `UpstreamError::ConsensusFailure`: Insufficient agreement, failed or too few upstreams, and the matching behavior is `ReturnError`
+- `UpstreamError::RpcError`: The upstreams rejected the request, or agree on an error such as a revert
+- `UpstreamError::ConsensusFailure`: The answers contradict each other and `dispute_behavior` is `RejectConflicts`, or insufficient agreement, failed or too few upstreams, and the matching behavior is `ReturnError`
 - `UpstreamError::Timeout`: No upstream answered within the timeout
 
 **Usage**:
@@ -616,22 +625,16 @@ for group in result.metadata.response_groups {
 
 ### Response Hashing
 
-**Location**: Lines 565-587 in consensus.rs
+**Location**: `consensus/quorum.rs`, with the functions of `utils/json_hash.rs`
 
-The consensus system uses deterministic hashing to group identical responses.
+Answers are the same if they have the same hash.
 
-**Method**: `hash_response(response: &JsonRpcResponse) -> u64`
+- The values of the `result` are hashed directly with `AHasher`, without writing them as a JSON string. The order of the keys in an object makes no difference, the order of the elements in a list does
+- Members that are `null`, upper and lower case in hex strings, and [fields that only some client software returns](./configuration.md#ignore_fields-hashmapstring-vecstring) make no difference either. The same applies to the configured `ignore_fields`
+- Errors such as reverts are compared by their data, or by their message if they have none, but not by their code
+- `id` and `jsonrpc` are not part of the hash
 
-**Hashing Strategy**:
-1. Hash the `result` field by serializing to JSON string (lines 573-577)
-2. Hash the `error` field by hashing code and message (lines 581-584)
-3. Ignore `id` and `jsonrpc` fields (they vary per request but don't affect data)
-4. Use `DefaultHasher` for consistent hash values (line 570)
-
-**Why JSON String Hashing**:
-- Ensures identical data produces identical hash regardless of internal representation
-- Handles nested objects and arrays correctly
-- Works with any JSON-RPC response structure
+`hash_response(response: &JsonRpcResponse) -> u64` compares a whole answer without `ignore_fields`. The hashes are only valid within one process.
 
 **Example**:
 ```rust
@@ -697,6 +700,7 @@ Core logic for determining if consensus exists and applying dispute resolution.
 3. **Consensus**: The first group with at least `min_count` votes wins, unless the next one is equal
 
 4. **Dispute Resolution** by `dispute_behavior` if there is no such group:
+   - `RejectConflicts`: Return error to client if there are different answers. `execute_consensus()` accepts those that correct upstreams can have at the same time
    - `ReturnError`: Return error to client
    - `AcceptAnyValid`: Return the first group
    - `PreferBlockHeadLeader`: Return the answer of the upstream with the highest block
@@ -754,7 +758,7 @@ groups = [
 // If min_count=2: 1 < 2 → No consensus
 
 // Apply dispute_behavior:
-// - ReturnError → Err(ConsensusFailure)
+// - RejectConflicts, ReturnError → Err(ConsensusFailure)
 // - AcceptAnyValid → Return first response with consensus_achieved=false
 ```
 
@@ -770,7 +774,7 @@ Selects the upstream with the highest block number (most synced to chain tip).
 
 **Algorithm**:
 1. Iterate through all upstreams (line 608)
-2. Query scoring engine for block number metrics (lines 610-612)
+2. Take the newest block from the endpoint (health checks, WebSocket) and the scoring engine (answers)
 3. Track upstream with highest block number (lines 613-616)
 4. Return best upstream, or first upstream if no metrics available (line 620)
 
@@ -990,7 +994,7 @@ Individual upstream endpoints queried during consensus:
 1. **test_consensus_config_defaults** (lines 635-642)
    - Validates default configuration values
    - Checks enabled=false, max_count=3, min_count=2
-   - Verifies default methods list contains 5 critical methods
+   - Verifies default methods list contains 6 critical methods
 
 2. **test_consensus_engine_creation** (lines 644-648)
    - Tests engine creation with default config
@@ -1071,6 +1075,15 @@ async fn test_consensus_timeout() {
 
 ### Key Metrics to Track
 
+`rpc_consensus_queries_total{method,outcome}` counts the requests with consensus. `outcome` is one of these:
+
+| `outcome` | Meaning |
+|-----------|---------|
+| `agreed` | At least `min_count` upstreams gave the same answer |
+| `conflict` | The answers contradict each other. There is also a warning in the log |
+| `timing` | The answers differ, but all of them can be correct, because an upstream may not have the newest data yet, or because it is an estimate |
+| `too_few` | There were not enough answers to compare |
+
 1. **Consensus Success Rate**: `consensus_achieved` percentage
 2. **Disagreement Rate**: Frequency of disagreeing upstreams
 3. **Consensus Duration**: `duration_ms` distribution (P50, P95, P99)
@@ -1087,6 +1100,9 @@ debug!(method = %request.method, upstream_count = query_count, "executing consen
 
 // Query failures (line 398)
 warn!(upstream = %name, error = %e, "consensus query failed");
+
+// The answers contradict each other. Each list contains the upstreams with the same answer
+warn!(method = %request.method, ?answers, "upstreams contradict each other");
 
 // Configuration updates (line 276)
 info!("consensus configuration updated");

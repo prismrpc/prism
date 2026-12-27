@@ -14,14 +14,18 @@ use super::{
     config::{ConsensusConfig, DisputeBehavior},
     types::{ConsensusMetadata, ConsensusResult, ResponseGroup, ResponseType, SelectionMethod},
 };
-use crate::{types::JsonRpcResponse, upstream::errors::UpstreamError};
+use crate::{
+    types::{JsonRpcError, JsonRpcResponse},
+    upstream::errors::{RpcErrorCategory, UpstreamError},
+};
 use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 
 /// Finds consensus among successful responses.
 ///
 /// Groups identical responses. The preferred group that at least `min_count` upstreams returned
 /// wins, unless another group is just as good: then nothing shows which of the two is right.
-/// Without a winner, `dispute_behavior` decides.
+/// Without a winner, `dispute_behavior` decides. It only chooses an error, like a revert, if there
+/// is no result.
 ///
 /// # Arguments
 /// * `responses` - Pairs of upstream names and their responses. If everything else is equal, the
@@ -38,21 +42,19 @@ use std::{cmp::Ordering, collections::HashMap, sync::Arc};
 /// # Errors
 /// Returns `UpstreamError::NoHealthyUpstreams` if responses is empty,
 /// or `UpstreamError::ConsensusFailure` if consensus cannot be reached
-/// and `dispute_behavior` is `ReturnError`.
+/// and `dispute_behavior` is `ReturnError`, or `RejectConflicts` and there are different answers.
 pub fn find_consensus(
     responses: Vec<(Arc<str>, JsonRpcResponse)>,
     config: &ConsensusConfig,
     method: &str,
     rank: impl Fn(&str) -> f64,
 ) -> Result<ConsensusResult, UpstreamError> {
-    let mut groups = group_responses(responses, ignored_fields(config, method));
+    let mut groups = group_responses(responses, Some(&ignored_fields(config, method)));
     apply_preferences(&mut groups, config);
 
-    let Some(first) = groups.first() else {
+    if groups.is_empty() {
         return Err(UpstreamError::NoHealthyUpstreams);
-    };
-    let first_count = first.count;
-    let first_type = first.response_type;
+    }
 
     let (winner, selection_method) = if let Some(winner) = find_winner(&groups, config) {
         let selection_method = if groups[winner].count >= config.min_count {
@@ -63,24 +65,25 @@ pub fn find_consensus(
         (winner, selection_method)
     } else {
         let selection_method = match config.dispute_behavior {
-            DisputeBehavior::ReturnError => {
-                return Err(UpstreamError::ConsensusFailure(format!(
-                    "Consensus not reached: best group has {first_count} responses, {} required, \
-                     {} different responses",
-                    config.min_count,
-                    groups.len()
-                )))
+            DisputeBehavior::ReturnError => return Err(no_agreement(&groups, config)),
+            DisputeBehavior::RejectConflicts if groups.len() > 1 => {
+                return Err(no_agreement(&groups, config));
             }
             DisputeBehavior::AcceptAnyValid => SelectionMethod::FirstValid,
-            DisputeBehavior::PreferBlockHeadLeader => SelectionMethod::BlockHeadLeader,
+            DisputeBehavior::RejectConflicts | DisputeBehavior::PreferBlockHeadLeader => {
+                SelectionMethod::BlockHeadLeader
+            }
             DisputeBehavior::PreferHighestScore => SelectionMethod::HighestScore,
         };
 
-        let mut winner = 0;
+        let mut winner = groups.iter().position(|group| !group.is_error()).unwrap_or(0);
+        let (is_error, first_type) = (groups[winner].is_error(), groups[winner].response_type);
         if !matches!(config.dispute_behavior, DisputeBehavior::AcceptAnyValid) {
             let mut best_rank = f64::NEG_INFINITY;
             for (index, group) in groups.iter().enumerate() {
-                if config.prefer_non_empty && group.response_type != first_type {
+                if group.is_error() != is_error ||
+                    (config.prefer_non_empty && group.response_type != first_type)
+                {
                     continue;
                 }
                 let group_rank =
@@ -115,6 +118,17 @@ pub fn find_consensus(
     })
 }
 
+/// Returns the error for answers without a consensus.
+pub(super) fn no_agreement(groups: &[ResponseGroup], config: &ConsensusConfig) -> UpstreamError {
+    let most = groups.iter().map(|group| group.count).max().unwrap_or(0);
+    UpstreamError::ConsensusFailure(format!(
+        "Consensus not reached: best group has {most} responses, {} required, {} different \
+         responses",
+        config.min_count,
+        groups.len()
+    ))
+}
+
 /// Returns the index of the group that wins without a dispute.
 ///
 /// The groups must be sorted by preference.
@@ -134,7 +148,7 @@ fn find_winner(groups: &[ResponseGroup], config: &ConsensusConfig) -> Option<usi
 /// Counts equal responses while they arrive, to find out when the result cannot change anymore.
 pub(super) struct Votes<'a> {
     config: &'a ConsensusConfig,
-    ignored_fields: Option<&'a [String]>,
+    ignored_fields: Vec<String>,
     groups: HashMap<u64, (usize, ResponseType)>,
 }
 
@@ -145,43 +159,142 @@ impl<'a> Votes<'a> {
 
     pub(super) fn add(&mut self, response: &JsonRpcResponse) {
         self.groups
-            .entry(group_hash(response, self.ignored_fields))
+            .entry(group_hash(response, &self.ignored_fields))
             .or_insert_with(|| (0, ResponseType::from_response(response)))
             .0 += 1;
     }
 
+    /// Returns how many more upstreams have to agree with the largest group, at least one. Without
+    /// any answer, the request itself is the problem, and further upstreams do not help.
+    pub(super) fn missing_for_agreement(&self) -> usize {
+        let most = self.groups.values().map(|(count, _)| *count).max();
+        most.map_or(0, |most| self.config.min_count.saturating_sub(most).max(1))
+    }
+
     /// Returns `true` if a group has won, whatever the upstreams answer that are still missing.
     pub(super) fn is_decided(&self, missing: usize) -> bool {
+        // With `prefer_non_empty`, a group only competes with those of the same type, and loses
+        // against one of a better type
+        let rank = |response_type: ResponseType| {
+            if self.config.prefer_non_empty {
+                response_type.priority_order()
+            } else {
+                0
+            }
+        };
+        let needed_by_better = if self.config.prefer_non_empty_always {
+            1
+        } else {
+            self.config.min_count
+        };
+
         self.groups.iter().any(|(hash, (count, response_type))| {
-            let most_of_another = self
-                .groups
-                .iter()
-                .filter(|(other, _)| *other != hash)
-                .map(|(_, (count, _))| *count)
-                .max()
-                .unwrap_or(0);
+            let own_rank = rank(*response_type);
+            let most_of_another = |is_relevant: &dyn Fn(u8) -> bool| {
+                self.groups
+                    .iter()
+                    .filter(|(other, (_, other_type))| {
+                        *other != hash && is_relevant(rank(*other_type))
+                    })
+                    .map(|(_, (count, _))| *count)
+                    .max()
+                    .unwrap_or(0)
+            };
 
             *count >= self.config.min_count &&
-                *count > most_of_another + missing &&
-                (!self.config.prefer_non_empty || *response_type == ResponseType::NonEmpty)
+                *count > most_of_another(&|rank| rank == own_rank) + missing &&
+                (own_rank == 0 ||
+                    most_of_another(&|rank| rank < own_rank) + missing < needed_by_better)
         })
     }
 }
 
 /// Returns the fields of responses to this method that are not compared.
-fn ignored_fields<'a>(config: &'a ConsensusConfig, method: &str) -> Option<&'a [String]> {
-    config
-        .ignore_fields
-        .get(method)
-        .map(Vec::as_slice)
-        .filter(|fields| !fields.is_empty())
+///
+/// Besides the configured ones, these are fields that only some client software and providers
+/// return, and that say nothing about the data itself.
+fn ignored_fields(config: &ConsensusConfig, method: &str) -> Vec<String> {
+    let optional: &[&str] = match method {
+        "eth_getLogs" => &["*.blockTimestamp"],
+        "eth_getTransactionReceipt" => &["logs.*.blockTimestamp"],
+        "eth_getBlockReceipts" => &["*.logs.*.blockTimestamp"],
+        // `yParity` is the same as `v`, and `authority` follows from the signature
+        "eth_getTransactionByHash" => {
+            &["blockTimestamp", "yParity", "authorizationList.*.authority"]
+        }
+        "eth_getBlockByNumber" | "eth_getBlockByHash" => &[
+            "totalDifficulty",
+            "transactions.*.blockTimestamp",
+            "transactions.*.yParity",
+            "transactions.*.authorizationList.*.authority",
+        ],
+        _ => &[],
+    };
+    let configured = config.ignore_fields.get(method).into_iter().flatten();
+    optional.iter().map(ToString::to_string).chain(configured.cloned()).collect()
+}
+
+/// Returns `true` if two responses to this method are the same, except for fields that only some
+/// client software returns.
+pub(in crate::upstream) fn is_same_answer(
+    method: &str,
+    first: &JsonRpcResponse,
+    second: &JsonRpcResponse,
+) -> bool {
+    let ignored = ignored_fields(&ConsensusConfig::default(), method);
+    group_hash(first, &ignored) == group_hash(second, &ignored)
+}
+
+/// Returns the answer that this error stands for, for example a revert. An upstream that failed or
+/// refused the request did not give one.
+pub(super) fn answer_of_error(
+    error: &UpstreamError,
+    id: &Arc<serde_json::Value>,
+) -> Option<JsonRpcResponse> {
+    match error {
+        UpstreamError::RpcError(code, message, data)
+            if error.rpc_category() == Some(RpcErrorCategory::ExecutionError) =>
+        {
+            let error = JsonRpcError { code: *code, message: message.clone(), data: data.clone() };
+            let response = JsonRpcResponse::error(0, String::new(), Arc::clone(id));
+            Some(JsonRpcResponse { error: Some(error), ..response })
+        }
+        _ => None,
+    }
+}
+
+/// Returns the data of a revert.
+fn revert_data(error: &JsonRpcError) -> Option<&serde_json::Value> {
+    let is_data = |data: &str| data.starts_with("0x") && data != "0x";
+    error.data.as_ref().filter(|data| data.as_str().is_some_and(is_data))
+}
+
+/// Returns `true` if a contract rejected the call.
+pub(super) fn is_revert(error: &JsonRpcError) -> bool {
+    revert_data(error).is_some() || error.message.to_lowercase().contains("revert")
+}
+
+/// Returns what has to be equal in two errors. Client software has different codes and messages
+/// for the same revert, so its data is compared, if there is any.
+fn comparable_error(error: &JsonRpcError) -> JsonRpcError {
+    let data = revert_data(error).cloned();
+    let message = match &data {
+        Some(_) => String::new(),
+        None if is_revert(error) => "revert".to_string(),
+        None => error.message.to_lowercase(),
+    };
+    JsonRpcError { code: 0, message, data }
 }
 
 /// Returns the hash that is the same for all responses of a group.
-fn group_hash(response: &JsonRpcResponse, ignored_fields: Option<&[String]>) -> u64 {
-    match ignored_fields {
-        Some(fields) => crate::utils::json_hash::hash_json_response_filtered(response, fields),
-        None => hash_response(response),
+fn group_hash(response: &JsonRpcResponse, ignored_fields: &[String]) -> u64 {
+    if let Some(error) = &response.error {
+        let error = Some(comparable_error(error));
+        hash_response(&JsonRpcResponse { error, ..response.clone() })
+    } else if ignored_fields.is_empty() {
+        hash_response(response)
+    } else {
+        crate::utils::json_hash::hash_json_response_filtered(response, ignored_fields)
     }
 }
 
@@ -197,7 +310,7 @@ pub fn group_responses(
     responses: Vec<(Arc<str>, JsonRpcResponse)>,
     ignore_paths: Option<&[String]>,
 ) -> Vec<ResponseGroup> {
-    let ignore_paths = ignore_paths.filter(|paths| !paths.is_empty());
+    let ignore_paths = ignore_paths.unwrap_or_default();
     let mut groups: Vec<ResponseGroup> = Vec::with_capacity(responses.len());
 
     for (upstream_name, response) in responses {
@@ -327,6 +440,7 @@ mod tests {
             id: Arc::new(id),
             cache_status: None,
             serving_upstream: None,
+            agreement: None,
         }
     }
 
@@ -376,6 +490,50 @@ mod tests {
         // Should be grouped together since timestamp is ignored
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].count, 2);
+    }
+
+    #[test]
+    fn test_ignored_field_in_the_logs_of_block_receipts() {
+        let receipts = |log: serde_json::Value| {
+            test_response(Some(json!([{"status": "0x1", "logs": [log]}])), json!(1))
+        };
+        let responses = vec![
+            (Arc::from("up1"), receipts(json!({"data": "0x1"}))),
+            (Arc::from("up2"), receipts(json!({"data": "0x1", "blockTimestamp": "0x5"}))),
+            (Arc::from("up3"), receipts(json!({"data": "0x2"}))),
+        ];
+
+        let ignored = ["*.logs.*.blockTimestamp".to_string()];
+        let mut counts: Vec<_> = group_responses(responses, Some(&ignored))
+            .iter()
+            .map(|group| group.count)
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, [1, 2]);
+    }
+
+    #[test]
+    fn test_additional_fields_of_some_providers_are_the_same_answer() {
+        let is_same = |method, first, second| {
+            let ignored = ignored_fields(&ConsensusConfig::default(), method);
+            let hash = |result| group_hash(&test_response(Some(result), json!(1)), &ignored);
+            hash(first) == hash(second)
+        };
+        let receipts = |receipt| json!([receipt]);
+        let plain = receipts(json!({"status": "0x1", "logs": []}));
+        let zero = receipts(json!({"status": "0x1", "logs": [], "blobGasUsed": "0x0"}));
+        let other = receipts(json!({"status": "0x0", "logs": [], "blobGasUsed": "0x0"}));
+        assert!(is_same("eth_getBlockReceipts", plain.clone(), zero));
+        assert!(!is_same("eth_getBlockReceipts", plain, other));
+
+        let with = |authorization| json!({"hash": "0x1", "authorizationList": [authorization]});
+        let plain = with(json!({"nonce": "0x1"}));
+        let authority = with(json!({"nonce": "0x1", "authority": "0x2"}));
+        let other = with(json!({"nonce": "0x2", "authority": "0x2"}));
+        assert!(is_same("eth_getTransactionByHash", plain.clone(), authority.clone()));
+        assert!(!is_same("eth_getTransactionByHash", plain.clone(), other));
+        let block = |transaction| json!({"number": "0x1", "transactions": [transaction]});
+        assert!(is_same("eth_getBlockByNumber", block(plain), block(authority)));
     }
 
     #[test]

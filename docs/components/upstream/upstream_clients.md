@@ -40,6 +40,7 @@ pub struct HttpClientConfig {
     pub permit_timeout_ms: u64,
     pub permit_timeout_scarce_ms: u64,
     pub scarce_permit_threshold: usize,
+    pub max_response_size: usize,
 }
 ```
 
@@ -61,6 +62,11 @@ pub struct HttpClientConfig {
   - Default: 100
   - When `available_permits() < 100`, use shorter timeout
 
+- **`max_response_size`**: Largest answer that is read, in bytes
+  - Default: 512 MB
+  - Compressed answers count with their unpacked size
+  - Set by `max_response_size_mb` in `[upstreams]`
+
 **Default Configuration** (lines 20-30):
 ```rust
 impl Default for HttpClientConfig {
@@ -70,6 +76,7 @@ impl Default for HttpClientConfig {
             permit_timeout_ms: 10_000,
             permit_timeout_scarce_ms: 10_000,
             scarce_permit_threshold: 100,
+            max_response_size: 512 * 1024 * 1024,
         }
     }
 }
@@ -86,6 +93,7 @@ pub struct HttpClient {
     client: Client,
     concurrent_limit: Arc<Semaphore>,
     config: HttpClientConfig,
+    calls: CallCounter,
 }
 ```
 
@@ -101,6 +109,8 @@ pub struct HttpClient {
   - Prevents overwhelming upstream providers
 
 - **`config`**: Configuration controlling timeouts and limits
+
+- **`calls`**: Number of calls sent to each upstream since the start
 
 #### PermitGuard
 
@@ -174,6 +184,7 @@ let config = HttpClientConfig {
     permit_timeout_ms: 1000,
     permit_timeout_scarce_ms: 300,
     scarce_permit_threshold: 200,
+    ..Default::default()
 };
 let client = HttpClient::with_config(config)?;
 ```
@@ -184,6 +195,7 @@ let client = HttpClient::with_config(config)?;
 - **Connect timeout**: 5 seconds
 - **Overall request timeout**: 45 seconds
 - **HTTP/2 adaptive window**: Enabled for better flow control
+- **Compression**: Requests ask for gzip (`Accept-Encoding: gzip`), and answers are unpacked while they are read. Answers without compression work as well
 - **TLS**: Rustls (memory-safe, no OpenSSL)
 - **Redirect policy**: None (don't follow redirects)
 - **User agent**: `rpc-aggregator/0.1.0`
@@ -192,7 +204,7 @@ let client = HttpClient::with_config(config)?;
 
 #### Request Execution
 
-##### `send_request(&self, url: &str, body: bytes::Bytes, timeout: Duration) -> Result<bytes::Bytes, UpstreamError>`
+##### `send_request(&self, call: Call<'_>, url: &str, body: bytes::Bytes, timeout: Duration) -> Result<bytes::Bytes, UpstreamError>`
 
 Sends POST request to upstream RPC endpoint with retries and concurrency limiting.
 
@@ -201,6 +213,7 @@ Sends POST request to upstream RPC endpoint with retries and concurrency limitin
 ```rust
 let request_body = serde_json::to_vec(&json_rpc_request)?;
 let response_bytes = http_client.send_request(
+    Call::new("alchemy", "eth_call", CallReason::Client),
     "https://eth-mainnet.example.com",
     bytes::Bytes::from(request_body),
     Duration::from_secs(30),
@@ -208,6 +221,7 @@ let response_bytes = http_client.send_request(
 ```
 
 **Parameters**:
+- **`call`**: Upstream, method and reason under which each attempt is counted, see `HttpClient::calls()` and [Calls to Providers](../../deployment.md#calls-to-providers)
 - **`url`**: Upstream RPC endpoint URL
 - **`body`**: JSON-RPC request body as bytes (pre-serialized)
 - **`timeout`**: Timeout for all attempts together (not including permit acquisition)
@@ -218,9 +232,10 @@ let response_bytes = http_client.send_request(
 - `UpstreamError::Timeout`: The upstream did not answer in time
 - `UpstreamError::ConcurrencyLimit`: Too many concurrent requests, no permit in time
 - `UpstreamError::HttpError(status, text)`: Non-success HTTP status
-- `UpstreamError::ConnectionFailed`: Network or protocol error
+- `UpstreamError::ResponseTooLarge`: A successful answer is larger than `max_response_size`. It is not read to the end, and not requested again
+- `UpstreamError::ConnectionFailed`: Network or protocol error, or an answer that cannot be unpacked
 
-If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one.
+If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one. With HTTP 403 and 404, this only applies to errors that say that the method is not offered. Others can mean a wrong API key or URL.
 
 **Retry Logic** (lines 133, 175-227):
 - **Max retries**: 2
@@ -278,7 +293,7 @@ If a non-success answer contains a JSON-RPC error that the request caused, such 
 The `WebSocketHandler` manages persistent WebSocket connections to upstream RPC providers for real-time `eth_subscribe` notifications. Key features:
 
 - **Real-time Block Subscriptions**: Subscribes to `newHeads` events for immediate cache updates
-- **Automatic Block Caching**: Fetches full block data (header, body, transactions, receipts, logs) on new blocks
+- **Automatic Block Caching**: Fetches full block data (header, body, transactions, receipts, logs) on new blocks, as far as [consensus](../consensus/configuration.md#consensus-and-the-cache) allows it. If blocks need consensus, nothing is fetched. A block or receipts that do not match the announced hash are not stored, see [verification](../verification/README.md)
 - **Broken Connections**: Notices connections that are open but no longer deliver blocks
 - **Failure Tracking**: Smart retry logic prevents endless reconnection attempts to broken upstreams
 - **Chain Tip Updates**: Updates cache manager and reorg manager with latest block information
@@ -382,7 +397,7 @@ let ws_handler = WebSocketHandler::new(
 
 #### Subscription Management
 
-##### `subscribe_to_new_heads(&self, cache_manager: Arc<CacheManager>, reorg_manager: Arc<ReorgManager>) -> Result<(), UpstreamError>`
+##### `subscribe_to_new_heads(&self, cache_manager: Arc<CacheManager>, reorg_manager: Arc<ReorgManager>, consensus_engine: Arc<ConsensusEngine>) -> Result<(), UpstreamError>`
 
 Subscribes to `newHeads` events and processes incoming blocks.
 
@@ -392,6 +407,7 @@ Subscribes to `newHeads` events and processes incoming blocks.
 let result = ws_handler.subscribe_to_new_heads(
     cache_manager.clone(),
     reorg_manager.clone(),
+    upstream_manager.get_consensus_engine(),
 ).await;
 ```
 
@@ -617,7 +633,7 @@ Fetches a block with its transactions (`eth_getBlockByNumber`) and its receipts 
 
 Both are requested by number, because not every provider finds a new block by its hash at once. They are only cached if they have the announced hash, and if the block has not been replaced in the meantime.
 
-##### `send_json_request(http_client: &Arc<HttpClient>, url: &str, req: serde_json::Value, timeout: Duration, upstream_name: &str, what: &str) -> Option<serde_json::Value>`
+##### `send_json_request(http_client: &Arc<HttpClient>, url: &str, method: &'static str, params: serde_json::Value, timeout: Duration, upstream_name: &str, what: &str) -> Option<serde_json::Value>`
 
 Sends JSON-RPC request via HTTP client.
 
@@ -667,54 +683,11 @@ Caches block header, body, and transactions.
    }
    ```
 
-##### `fetch_receipts_for_block(...)` and `cache_receipts(...)`
+##### `fetch_receipts_for_block(...)`
 
-Fetch the receipts of a block with `eth_getBlockReceipts`, and cache them with their logs. Receipts of another block at the same height are not cached.
+Fetches the receipts of a block with `eth_getBlockReceipts`. Receipts of another block at the same height are dropped.
 
-**Processing Receipts** (lines 677-703):
-
-1. **Extract Logs and Receipts** (lines 679-695):
-   ```rust
-   let mut log_records = Vec::new();
-   let mut receipts_vec = Vec::new();
-
-   for receipt_json in receipts_array {
-       // Extract logs from each receipt
-       if let Some(logs) = receipt_json.get("logs").and_then(|v| v.as_array()) {
-           for log in logs {
-               if let Some((log_id, log_record)) = json_log_to_log_record(log) {
-                   log_records.push((log_id, log_record));
-               }
-           }
-       }
-
-       // Convert receipt
-       if let Some(receipt) = json_receipt_to_receipt_record(receipt_json) {
-           receipts_vec.push(receipt);
-       }
-   }
-   ```
-
-2. **Parallel Caching** (lines 711-762):
-   ```rust
-   let logs_fut = async {
-       cache_manager.insert_logs_bulk_no_stats(log_records).await;
-       cache_manager.update_stats_on_demand().await;
-   };
-
-   let receipts_fut = async {
-       cache_manager.insert_receipts_bulk_no_stats(receipts_vec).await;
-       cache_manager.transaction_cache.update_stats_on_demand().await;
-   };
-
-   tokio::join!(logs_fut, receipts_fut);
-   ```
-
-**Performance Optimization**:
-- Uses `*_no_stats()` methods for faster insertion
-- Updates stats separately (on-demand)
-- Parallel insertion of logs and receipts via `tokio::join!`
-- Logs detailed timing information for conversion and insertion
+`CacheManager::insert_block_receipts()` in `cache/block_receipts.rs` then caches them with their logs. The handler of `eth_getBlockReceipts` uses the same function. The logs only count as all logs of the block if each of them could be read, and if there is a receipt for every transaction of the block. The handler only caches the logs of blocks that are deep enough below the tip, see [Marking Coverage](../cache/log_cache.md#marking-coverage).
 
 ---
 
@@ -746,6 +719,9 @@ pub enum UpstreamError {
 
     #[error("Invalid response: {0}")]
     InvalidResponse(String),
+
+    #[error("Response size exceeded: ...")]
+    ResponseTooLarge,
 
     #[error("No healthy upstreams available")]
     NoHealthyUpstreams,
@@ -797,6 +773,9 @@ pub enum UpstreamError {
 
 10. **`ConcurrencyLimit(String)`**: Concurrency limit reached
     - HTTP: No permit in time
+
+11. **`ResponseTooLarge`**: The answer is larger than `max_response_size`
+    - The client has to ask for less. Another upstream is only tried if the result of the method is always small, and the upstream is not penalized
 
 ### Error Context
 
@@ -852,7 +831,7 @@ UpstreamError::ConnectionFailed("WebSocket send error: {e}")
 ### Example 1: Basic HTTP Request
 
 ```rust
-use prism_core::upstream::http_client::{HttpClient, HttpClientConfig};
+use prism_core::upstream::{Call, CallReason, HttpClient};
 use std::time::Duration;
 
 // Create HTTP client
@@ -870,6 +849,7 @@ let request_bytes = serde_json::to_vec(&request)?;
 
 // Send request
 let response_bytes = client.send_request(
+    Call::new("example", "eth_blockNumber", CallReason::Client),
     "https://eth-mainnet.example.com",
     bytes::Bytes::from(request_bytes),
     Duration::from_secs(10),
@@ -893,6 +873,7 @@ let config = HttpClientConfig {
     permit_timeout_ms: 1000,          // 1 second normal timeout
     permit_timeout_scarce_ms: 500,    // 500ms when scarce
     scarce_permit_threshold: 200,     // <200 permits = scarce
+    ..Default::default()
 };
 
 let client = HttpClient::with_config(config)?;
@@ -922,6 +903,7 @@ if ws_handler.should_attempt_websocket_subscription().await {
     match ws_handler.subscribe_to_new_heads(
         cache_manager.clone(),
         reorg_manager.clone(),
+        upstream_manager.get_consensus_engine(),
     ).await {
         Ok(()) => {
             // A working connection has ended
@@ -979,10 +961,10 @@ The WebSocket handler automatically processes `newHeads` notifications:
 ### Example 5: Error Handling Patterns
 
 ```rust
-use prism_core::upstream::UpstreamError;
+use prism_core::upstream::{Call, HttpClient, UpstreamError};
 
-async fn fetch_with_retry(client: &HttpClient, url: &str, body: bytes::Bytes) -> Result<bytes::Bytes, String> {
-    match client.send_request(url, body.clone(), Duration::from_secs(30)).await {
+async fn fetch_with_retry(client: &HttpClient, call: Call<'_>, url: &str, body: bytes::Bytes) -> Result<bytes::Bytes, String> {
+    match client.send_request(call, url, body.clone(), Duration::from_secs(30)).await {
         Ok(response) => Ok(response),
 
         Err(UpstreamError::Timeout) => {
@@ -993,7 +975,7 @@ async fn fetch_with_retry(client: &HttpClient, url: &str, body: bytes::Bytes) ->
         Err(UpstreamError::ConcurrencyLimit(_)) => {
             // Too many concurrent requests - wait and retry
             tokio::time::sleep(Duration::from_millis(100)).await;
-            client.send_request(url, body, Duration::from_secs(30))
+            client.send_request(call, url, body, Duration::from_secs(30))
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -1110,6 +1092,7 @@ HttpClientConfig {
     permit_timeout_ms: 300,           // Fast timeout
     permit_timeout_scarce_ms: 100,    // Very fast when scarce
     scarce_permit_threshold: 200,
+    ..Default::default()
 }
 ```
 
@@ -1120,6 +1103,7 @@ HttpClientConfig {
     permit_timeout_ms: 2000,          // Longer timeout
     permit_timeout_scarce_ms: 1000,   // Still reasonable when scarce
     scarce_permit_threshold: 50,
+    ..Default::default()
 }
 ```
 
@@ -1130,6 +1114,7 @@ HttpClientConfig {
     permit_timeout_ms: 5000,          // Long timeout
     permit_timeout_scarce_ms: 2000,
     scarce_permit_threshold: 20,
+    ..Default::default()
 }
 ```
 

@@ -51,6 +51,13 @@ export type HedgingStats = {
 
 export type BreakerState = "closed" | "half-open" | "open"
 
+/** Sent since Prism started, including every repeated attempt. */
+export type Calls = {
+  client: number
+  /** Health checks, checks of the block height and new blocks for the cache. */
+  internal: number
+}
+
 export type Provider = {
   id: string
   name: string
@@ -67,6 +74,7 @@ export type Provider = {
   throttleRate: number
   blockLag: number
   requestsHandled: number
+  calls: Calls
   weight: number
   wsConnected: boolean
 }

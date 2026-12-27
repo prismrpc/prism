@@ -20,7 +20,7 @@ The fastest way to get Prism running:
 
 ```bash
 # Pull the Docker image
-docker pull ghcr.io/prismrpc/prism:0.3.0
+docker pull ghcr.io/prismrpc/prism:0.4.0
 
 # Create a config file, then replace the example provider URLs in it with yours
 curl -o config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config/docker.toml
@@ -31,7 +31,7 @@ docker run -d \
   -p 3030:3030 \
   -v $(pwd)/config.toml:/app/config/config.toml:ro \
   -v prism-db:/app/db \
-  ghcr.io/prismrpc/prism:0.3.0
+  ghcr.io/prismrpc/prism:0.4.0
 
 # Create an API key. It is shown only once
 docker exec prism prism-cli auth create --name my-app
@@ -58,7 +58,7 @@ curl -X POST http://localhost:3030/ \
 
 ```bash
 # Pull the image
-docker pull ghcr.io/prismrpc/prism:0.3.0
+docker pull ghcr.io/prismrpc/prism:0.4.0
 
 # Create directories
 mkdir -p config db
@@ -74,7 +74,7 @@ docker run -d \
   -p 3030:3030 \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
   -v $(pwd)/db:/app/db \
-  ghcr.io/prismrpc/prism:0.3.0
+  ghcr.io/prismrpc/prism:0.4.0
 ```
 
 ### Using Docker Compose
@@ -127,10 +127,10 @@ Download from [GitHub Releases](https://github.com/prismrpc/prism/releases):
 
 ```bash
 # Linux x86_64
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.3.0/prism-linux-x86_64.tar.gz
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.4.0/prism-linux-x86_64.tar.gz
 
 # Verify checksum
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.3.0/prism-linux-x86_64.tar.gz.sha256
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.4.0/prism-linux-x86_64.tar.gz.sha256
 sha256sum -c prism-linux-x86_64.tar.gz.sha256
 
 # Extract
@@ -261,6 +261,30 @@ level = "info"
 format = "json"  # Use "json" for production
 ```
 
+### Keeping Secrets out of the File
+
+Every text value in the file can contain environment variables as `${NAME}`. The file can then be kept in Git:
+
+```toml
+[[upstreams.providers]]
+name = "alchemy"
+chain_id = 1
+https_url = "https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"
+wss_url = "wss://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"
+```
+
+- Docker: `docker run -e ALCHEMY_KEY ...` or `--env-file`. In a compose file, add `- ALCHEMY_KEY` under `environment`
+- systemd: `EnvironmentFile=/opt/prism/secrets.env`, with a line `ALCHEMY_KEY=...` in this file
+- Kubernetes: `env` with `valueFrom.secretKeyRef`, or `envFrom` with a secret
+
+Prism does not start if a variable is missing or empty. The error names the variable and the setting. `prism-cli config validate`, `show` and `test-upstreams` need the variables too. In a CI job without the secrets, set them to a placeholder.
+
+Write `$${` for a literal `${`. Other uses of `$` have no special meaning. The value of a variable is used as it is, so a `${` in it is not replaced.
+
+Logs, the admin API, the masked configuration export and `prism-cli config show` contain `${ALCHEMY_KEY}` instead of the key. This applies to URLs. The `admin_token` is always hidden, and other settings such as names are shown with the value, so do not put secrets into them. The key itself is only in an export with `includeSecrets=true` and in the output of `config show --show-sensitive`.
+
+Providers that you add with the admin API are stored in `db/dynamic_upstreams.json` with their full URL. Variables do not work there.
+
 ### Validating Configuration
 
 ```bash
@@ -270,9 +294,11 @@ cargo run --bin cli -- config validate
 # Or with Docker
 docker run --rm --entrypoint prism-cli \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
-  ghcr.io/prismrpc/prism:0.3.0 \
+  ghcr.io/prismrpc/prism:0.4.0 \
   config validate
 ```
+
+It warns about settings that Prism does not know, for example because of a typing error. Add `--strict` to fail in this case, for example in a CI job.
 
 ---
 
@@ -300,18 +326,56 @@ rpc_cache_hits_total{method}
 rpc_cache_misses_total{method}
 
 # Upstream metrics
+rpc_upstream_calls_total{upstream,method,reason}
 rpc_upstream_health{upstream}         # 1 = healthy, 0 = unhealthy
 rpc_healthy_upstreams
 rpc_circuit_breaker_state{upstream}   # 0 = closed, 0.5 = half-open, 1 = open
+
+# Consensus metrics
+rpc_consensus_queries_total{method,outcome}   # agreed, conflict, timing or too_few
+
+# Checks against the block hash
+rpc_answer_checks_total{upstream,check,outcome}   # verified, mismatch, wrong, differs, unchecked or suspended
 ```
 
 Methods that Prism does not support are counted as `method="unsupported"`.
+
+`outcome="conflict"` means that providers contradict each other, so one of them has wrong data. The log then contains a warning with their names. See [consensus](./components/consensus/README.md#key-metrics-to-track) for the other values.
+
+`outcome="wrong"` means that a provider returned a block, transaction or receipts that do not match their hash, while another one had content that does. See [verification](./components/verification/README.md).
 
 For percentiles, add up the buckets first:
 
 ```
 histogram_quantile(0.95, sum by (le) (rate(rpc_request_duration_seconds_bucket[5m])))
 ```
+
+#### Calls to Providers
+
+`rpc_requests_total` counts every request of a client once, also if the cache answers it. A request counts when it is finished. If the client gives up before, it is missing here, but the calls that were already sent for it count. Requests that Prism rejects, such as those with an unsupported method, are not included either. `rpc_upstream_calls_total` counts what Prism really sends to a provider. Compare this one with the numbers of your provider. `reason` says why a call was sent:
+
+| `reason` | Calls |
+|----------|-------|
+| `client` | To answer requests of clients. Hedging, consensus, retries and the parts of a log query that are not in the cache can turn one request into several calls |
+| `internal` | For Prism itself: health checks, checks of the block height and for reorgs, blocks and receipts that are loaded into the cache after a new block was announced, unless they need consensus, and the subscription to new blocks |
+
+- Every attempt counts, also if there is no answer, or if Prism does not wait for it anymore because another provider was faster. An attempt that never reached the provider, for example because it refused the connection, counts as well.
+- While the circuit breaker is open, requests of clients and health checks are not sent, so they do not count. The subscription to new blocks and the blocks that are loaded after an announcement do not depend on it, and still count.
+- Via WebSocket, only the subscription request counts, as `eth_subscribe`. New connections, pings and the announced blocks do not. Some providers charge for announced blocks, so their number can be higher.
+- `method` is a supported method, `eth_getBlockReceipts` or `eth_subscribe`. Programs that use Prism as a library can also send batches, and each one counts once as `batch`.
+- Calls of `prism-cli`, for example to test providers, are not included.
+- The calls of a provider that was removed stay, like all counters. They belong to its name, so a provider that gets a new name starts at zero.
+
+```
+# Calls to each provider in the last day
+sum by (upstream) (increase(rpc_upstream_calls_total[1d]))
+
+# Requests received, and calls sent for them
+sum(increase(rpc_requests_total[1d]))
+sum(increase(rpc_upstream_calls_total{reason="client"}[1d]))
+```
+
+The admin API has the totals since Prism started, also without Prometheus: for all providers in `/admin/metrics/kpis` (`upstream-calls`, `upstream-calls-client` and `upstream-calls-internal`, next to `total-requests`), and for each provider as `calls` in `/admin/upstreams`.
 
 ### Grafana Dashboard
 
@@ -415,6 +479,8 @@ deploy:
       memory: 512M
 ```
 
+Set `max_response_size_mb` in `[upstreams]` to fit the memory limit. Prism reads answers of up to 512 MB from providers by default, and reading and parsing that many logs takes about 2 GB. `config/docker.toml` sets 128 MB for the 2 GB above. Several large answers at the same time need more. See [UpstreamsConfig](./components/config/config.md#upstreamsconfig).
+
 ### 5. Log Aggregation
 
 Use JSON logging for production:
@@ -482,6 +548,7 @@ prism-cli config test-upstreams
 **High memory usage:**
 - Reduce cache sizes in configuration
 - Lower `retain_blocks` value
+- Lower `max_response_size_mb` in `[upstreams]`, if the memory rises with large answers, for example to `eth_getLogs`
 
 **Authentication database errors:**
 - Ensure `/app/db` volume is mounted

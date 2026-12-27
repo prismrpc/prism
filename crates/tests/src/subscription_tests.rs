@@ -6,10 +6,12 @@
 use crate::mock_infrastructure::BlockResponseBuilder;
 use futures_util::{SinkExt, StreamExt};
 use prism_core::{
+    cache::types::LogFilter,
     config::{AppConfig, CacheConfig, UpstreamProvider, UpstreamsConfig},
     runtime::{PrismRuntime, PrismRuntimeBuilder},
     types::{CacheStatus, JsonRpcRequest},
-    upstream::manager::CreateUpstreamRequest,
+    upstream::{manager::CreateUpstreamRequest, ConsensusConfig},
+    verification::VerificationConfig,
 };
 use serde_json::{json, Value};
 use std::{
@@ -109,6 +111,23 @@ fn start_runtime(ws_url: Option<&str>) -> PrismRuntime {
 }
 
 fn start_runtime_with(https_url: &str, ws_url: Option<&str>, cache_enabled: bool) -> PrismRuntime {
+    start(https_url, ws_url, cache_enabled, ConsensusConfig::default())
+}
+
+fn start_runtime_with_consensus(
+    https_url: &str,
+    ws_url: &str,
+    consensus: ConsensusConfig,
+) -> PrismRuntime {
+    start(https_url, Some(ws_url), true, consensus)
+}
+
+fn start(
+    https_url: &str,
+    ws_url: Option<&str>,
+    cache_enabled: bool,
+    consensus: ConsensusConfig,
+) -> PrismRuntime {
     PrismRuntimeBuilder::new()
         .with_config(AppConfig {
             upstreams: UpstreamsConfig {
@@ -122,8 +141,12 @@ fn start_runtime_with(https_url: &str, ws_url: Option<&str>, cache_enabled: bool
                     circuit_breaker_threshold: 2,
                     circuit_breaker_timeout_seconds: 1,
                 }],
+                ..Default::default()
             },
             cache: CacheConfig { enabled: cache_enabled, ..Default::default() },
+            consensus,
+            // The hashes of these blocks are made up
+            verification: VerificationConfig { enabled: false, ..Default::default() },
             ..Default::default()
         })
         .enable_websocket_subscriptions()
@@ -266,4 +289,201 @@ async fn test_cache_can_be_disabled() {
         assert_eq!(requests.load(Ordering::SeqCst), if enabled { 1 } else { 2 });
         runtime.shutdown().await;
     }
+}
+
+/// Consensus compares the answers to requests. New blocks would come from one provider only.
+#[tokio::test]
+async fn test_new_blocks_are_not_loaded_if_they_need_consensus() {
+    let hash = format!("0x{}", "11".repeat(32));
+    let transaction = format!("0x{}", "aa".repeat(32));
+    let address = format!("0x{}", "22".repeat(20));
+    let mut block = BlockResponseBuilder::new(100).with_hash(&hash).with_parent_hash(&hash).build();
+    block["transactions"] = json!([{
+        "hash": transaction, "blockHash": hash, "blockNumber": "0x64", "transactionIndex": "0x0",
+        "from": address, "to": address, "value": "0x0", "gas": "0x1", "gasPrice": "0x1",
+        "input": "0x", "nonce": "0x0", "type": "0x0", "chainId": "0x1", "v": "0x1", "r": "0x1",
+        "s": "0x1"
+    }]);
+    let receipts = json!([{
+        "transactionHash": transaction, "transactionIndex": "0x0", "blockHash": hash,
+        "blockNumber": "0x64", "from": address, "to": address, "cumulativeGasUsed": "0x1",
+        "gasUsed": "0x1", "contractAddress": null, "logsBloom": "0x00", "status": "0x1",
+        "type": "0x2", "effectiveGasPrice": "0x1",
+        "logs": [{
+            "address": address, "topics": [], "data": "0x", "blockNumber": "0x64",
+            "blockHash": hash, "transactionHash": transaction, "transactionIndex": "0x0",
+            "logIndex": "0x0", "removed": false
+        }]
+    }]);
+    let consensus = |enabled: bool, methods: &[&str]| ConsensusConfig {
+        enabled,
+        methods: methods.iter().map(ToString::to_string).collect(),
+        ..ConsensusConfig::default()
+    };
+    let (by_number, transactions) = ("eth_getBlockByNumber", "eth_getTransactionByHash");
+    let single_receipt = "eth_getTransactionReceipt";
+
+    // Which of the block, its transactions, its receipts and its logs are cached
+    for (config, expected) in [
+        (consensus(false, &[by_number, single_receipt, "eth_getLogs"]), [true; 4]),
+        (consensus(true, &["eth_call"]), [true; 4]),
+        (consensus(true, &["eth_getLogs"]), [true, true, true, false]),
+        (consensus(true, &[single_receipt]), [true, true, false, false]),
+        // Without the block, nothing shows if its receipts are complete
+        (consensus(true, &[by_number]), [false; 4]),
+        (consensus(true, &[transactions]), [true, false, true, true]),
+        (consensus(true, &["eth_getBlockReceipts"]), [false; 4]),
+        (ConsensusConfig { enabled: true, ..ConsensusConfig::default() }, [false; 4]),
+    ] {
+        let mut http = mockito::Server::new_async().await;
+        let mut mocks = Vec::new();
+        for (method, result, is_expected) in [
+            ("eth_getBlockByNumber", &block, expected[0]),
+            ("eth_getBlockReceipts", &receipts, expected[2]),
+        ] {
+            let mock = http
+                .mock("POST", "/")
+                .match_body(mockito::Matcher::Regex(method.into()))
+                .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string())
+                .expect(usize::from(is_expected))
+                .create_async()
+                .await;
+            mocks.push(mock);
+        }
+        let provider = Provider::start(Behavior::Announce).await;
+        let runtime = start_runtime_with_consensus(&http.url(), &provider.url, config.clone());
+
+        eventually("no block", || runtime.cache_manager().get_current_tip() == 100).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let cache = runtime.cache_manager();
+        let filter = LogFilter::new(100, 100);
+        let cached = [
+            cache.get_block_by_number(100).is_some(),
+            cache.get_transaction(&[0xaa; 32]).is_some(),
+            cache.get_receipt(&[0xaa; 32]).is_some(),
+            cache.log_cache.query_logs(&filter, 1000).await.1.is_empty(),
+        ];
+        assert_eq!(cached, expected, "{:?}", config.methods);
+        for mock in mocks {
+            mock.assert_async().await;
+        }
+        runtime.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn test_new_blocks_are_loaded_once_they_do_not_need_consensus_anymore() {
+    let hash = format!("0x{}", "11".repeat(32));
+    let block = BlockResponseBuilder::new(100).with_hash(&hash).with_parent_hash(&hash).build();
+    let mut http = mockito::Server::new_async().await;
+    http.mock("POST", "/")
+        .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": block}).to_string())
+        .create_async()
+        .await;
+    // Announces the same block again with each connection
+    let provider = Provider::start(Behavior::AnnounceAndClose).await;
+    let config = ConsensusConfig { enabled: true, ..ConsensusConfig::default() };
+    let runtime = start_runtime_with_consensus(&http.url(), &provider.url, config);
+    eventually("no second connection", || provider.connections() >= 2).await;
+    let is_cached = || runtime.cache_manager().get_header_by_number(100).is_some();
+    assert!(!is_cached());
+
+    runtime
+        .upstream_manager()
+        .update_consensus_config(ConsensusConfig::default())
+        .await;
+    eventually("the block is not cached", is_cached).await;
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_receipts_of_an_announced_block_come_from_the_cache() {
+    let hash = format!("0x{}", "11".repeat(32));
+    let transactions = ["aa", "bb"].map(|byte| format!("0x{}", byte.repeat(32)));
+    let mut block = BlockResponseBuilder::new(100).with_hash(&hash).with_parent_hash(&hash).build();
+    block["transactions"] = json!(transactions);
+    let address = format!("0x{}", "22".repeat(20));
+    let receipts: Vec<_> = transactions
+        .iter()
+        .enumerate()
+        .map(|(index, transaction)| {
+            json!({
+                "transactionHash": transaction, "transactionIndex": format!("{index:#x}"),
+                "blockHash": hash, "blockNumber": "0x64", "from": address, "to": address,
+                "cumulativeGasUsed": "0x1", "gasUsed": "0x1", "contractAddress": null,
+                "logs": [], "logsBloom": "0x00", "status": "0x1", "type": "0x3",
+                "effectiveGasPrice": "0x1", "blobGasPrice": "0x1", "blobGasUsed": "0x20000"
+            })
+        })
+        .collect();
+
+    // Each of them is only requested once, by Prism itself
+    let mut http = mockito::Server::new_async().await;
+    let mut mocks = Vec::new();
+    for (method, result) in
+        [("eth_getBlockByNumber", block), ("eth_getBlockReceipts", json!(receipts))]
+    {
+        let mock = http
+            .mock("POST", "/")
+            .match_body(mockito::Matcher::Regex(method.into()))
+            .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        mocks.push(mock);
+    }
+    let provider = Provider::start(Behavior::Announce).await;
+    let runtime = start_runtime_with(&http.url(), Some(&provider.url), true);
+    eventually("the receipts are not cached", || {
+        runtime.cache_manager().get_receipt(&[0xbb; 32]).is_some()
+    })
+    .await;
+
+    for block in ["0x64", &hash] {
+        let request = JsonRpcRequest::new("eth_getBlockReceipts", Some(json!([block])), json!(1));
+        let response = runtime.proxy_engine().process_request(request).await.unwrap();
+        assert_eq!(response.cache_status, Some(CacheStatus::Full), "{block}");
+        assert_eq!(response.result, Some(json!(receipts)), "{block}");
+    }
+    for mock in mocks {
+        mock.assert_async().await;
+    }
+    runtime.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_calls_for_new_blocks_are_counted() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let hash = format!("0x{}", "11".repeat(32));
+    let block = BlockResponseBuilder::new(100).with_hash(&hash).with_parent_hash(&hash).build();
+    let mut http = mockito::Server::new_async().await;
+    let counter = Arc::clone(&requests);
+    http.mock("POST", "/")
+        .with_body_from_request(move |request| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let body = request.utf8_lossy_body().unwrap();
+            let result = if body.contains("eth_getBlockByNumber") {
+                &block
+            } else {
+                &Value::Null
+            };
+            json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string().into()
+        })
+        .create_async()
+        .await;
+    let provider = Provider::start(Behavior::Announce).await;
+    let runtime = start_runtime_with(&http.url(), Some(&provider.url), true);
+
+    let metrics = || runtime.metrics_collector().get_prometheus_metrics();
+    for method in ["eth_subscribe", "eth_getBlockByNumber", "eth_getBlockReceipts"] {
+        let line = format!(
+            r#"rpc_upstream_calls_total{{upstream="provider",method="{method}",reason="internal"}} "#
+        );
+        eventually(method, || metrics().contains(&line)).await;
+    }
+    // All HTTP requests, and the one for the subscription. The announced blocks do not count
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let calls = runtime.upstream_manager().get_http_client().calls().of_upstream("provider");
+    assert_eq!((calls.client, calls.internal), (0, requests.load(Ordering::SeqCst) as u64 + 1));
+    runtime.shutdown().await;
 }

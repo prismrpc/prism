@@ -31,6 +31,7 @@ tokio = { workspace = true }
 async-trait = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
+serde_ignored = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -58,6 +59,10 @@ rand = { workspace = true }
 sqlx = { workspace = true }
 sha2 = { workspace = true }
 sha3 = { workspace = true }
+alloy-consensus = { workspace = true }
+alloy-eips = { workspace = true }
+alloy-primitives = { workspace = true }
+alloy-trie = { workspace = true }
 argon2 = { workspace = true }
 ring = { workspace = true }
 ahash = { workspace = true }
@@ -95,4 +100,8 @@ harness = false
 
 [[bench]]
 name = "consensus_engine_benchmarks"
+harness = false
+
+[[bench]]
+name = "verification_benchmarks"
 harness = false

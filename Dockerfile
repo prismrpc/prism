@@ -34,6 +34,8 @@ COPY rust-toolchain.toml ./
 COPY crates/ ./crates/
 # Compiled into the binaries, which create the API key database with it
 COPY db/init.sql ./db/init.sql
+# Compiled into prism-cli, which writes it with "config generate"
+COPY config/example.toml ./config/example.toml
 
 # Fetch dependencies (cached unless Cargo.toml changes)
 RUN cargo fetch
@@ -101,7 +103,7 @@ ENTRYPOINT ["/usr/local/bin/prism-server"]
 # Build metadata
 LABEL org.opencontainers.image.title="Prism RPC Aggregator" \
       org.opencontainers.image.description="High-performance Ethereum RPC aggregator with intelligent caching and load balancing" \
-      org.opencontainers.image.version="0.3.0" \
+      org.opencontainers.image.version="0.4.0" \
       org.opencontainers.image.vendor="Prism" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.source="https://github.com/prismrpc/prism"

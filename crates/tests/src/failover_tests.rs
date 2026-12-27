@@ -4,7 +4,7 @@
 //! provider is taken out of rotation, and that errors caused by the request itself do not count
 //! against the provider.
 
-use axum::{http::StatusCode, routing::post, Json, Router};
+use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 use prism_core::{
     chain::ChainState,
     metrics::MetricsCollector,
@@ -35,8 +35,12 @@ pub(crate) enum Answer {
     Result(Value),
     /// A JSON-RPC error with this HTTP status.
     RpcError(u16, i32, &'static str),
+    /// A JSON-RPC error with these members.
+    Error(Value),
     /// Only an HTTP status, without a JSON-RPC body.
     Status(u16),
+    /// A body that is said to be compressed with gzip, but is not.
+    BrokenGzip,
     /// Never answers.
     Hang,
     /// Answers everything but `eth_call`.
@@ -74,7 +78,13 @@ impl Provider {
                                 "error": {"code": code, "message": message}
                             }),
                         ),
+                        Answer::Error(error) => {
+                            (200, json!({"jsonrpc": "2.0", "id": id, "error": error}))
+                        }
                         Answer::Status(status) => (status, json!("no JSON-RPC response")),
+                        Answer::BrokenGzip => {
+                            return ([("content-encoding", "gzip")], "not gzip").into_response();
+                        }
                         Answer::HangOnCalls if request["method"] != "eth_call" => {
                             (200, json!({"jsonrpc": "2.0", "id": id, "result": "0x1"}))
                         }
@@ -84,7 +94,7 @@ impl Provider {
                         }
                         Answer::Hang | Answer::HangOnCalls => std::future::pending().await,
                     };
-                    (StatusCode::from_u16(status).unwrap(), Json(body))
+                    (StatusCode::from_u16(status).unwrap(), Json(body)).into_response()
                 }
             }),
         );
@@ -94,7 +104,7 @@ impl Provider {
         Self { url, requests }
     }
 
-    fn requests(&self) -> usize {
+    pub(crate) fn requests(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
     }
 
@@ -164,6 +174,7 @@ async fn failed_request_goes_to_the_next_provider() {
         Answer::Status(401),
         Answer::Status(404),
         Answer::RpcError(200, -32603, "Internal error"),
+        Answer::BrokenGzip,
     ] {
         let (a, b) = (Provider::start(failure).await, Provider::start(ok()).await);
         let manager = manager(&[&a, &b]);
@@ -300,12 +311,53 @@ async fn errors_caused_by_the_request_do_not_count_against_the_provider() {
 }
 
 #[tokio::test]
+async fn refused_methods_do_not_count_against_the_provider() {
+    let request = JsonRpcRequest::new("eth_simulateV1", Some(json!([{}, "latest"])), json!(7));
+    for (status, code, message) in [
+        (403, -32601, "rpc method is not whitelisted"),
+        (403, -32000, "eth_simulateV1 is not available on the Free tier"),
+        (403, -32600, "Unsupported method: eth_simulateV1"),
+        (404, -32601, "the method eth_simulateV1 does not exist"),
+    ] {
+        let a = Provider::start(Answer::RpcError(status, code, message)).await;
+        let only_a = manager(&[&a]);
+        for _ in 0..3 {
+            let result = only_a.send_request_auto(&request).await;
+            let Err(UpstreamError::RpcError(got_code, got_message, _)) = result else {
+                panic!("{message}: the client should get this error, got {result:?}");
+            };
+            assert_eq!((got_code, got_message.as_str()), (code, message));
+        }
+        let upstream = Arc::clone(&only_a.get_all_upstreams()[0]);
+        assert_eq!(upstream.get_circuit_breaker_failure_count().await, 0, "{message}");
+        assert_eq!(upstream.failed_requests(), 0, "{message}");
+
+        let b = Provider::start(ok()).await;
+        assert_eq!(served_by(&manager(&[&a, &b]).send_request_auto(&request).await), "b");
+
+        // A provider that refuses every method is still noticed
+        upstream.health_check().await;
+        assert!(!upstream.health_check().await, "{message}");
+        upstream.invalidate_health_cache();
+        assert!(!upstream.is_healthy().await, "{message}");
+    }
+}
+
+#[tokio::test]
 async fn errors_of_the_provider_open_its_breaker() {
     for failure in [
         Answer::Status(503),
         Answer::Status(401),
+        Answer::Status(403),
+        Answer::Status(404),
+        // A wrong API key, whatever the code is
+        Answer::RpcError(401, -32601, "method not found"),
+        Answer::RpcError(403, -32000, "invalid API key"),
+        Answer::RpcError(403, -32600, "Must be authenticated!"),
+        Answer::RpcError(404, -32000, "project not found"),
         Answer::RpcError(200, -32603, "Internal error"),
         Answer::RpcError(200, -32000, "internal server error"),
+        Answer::BrokenGzip,
     ] {
         let a = Provider::start(failure).await;
         let endpoint = a.endpoint();
@@ -314,6 +366,72 @@ async fn errors_of_the_provider_open_its_breaker() {
         }
         assert_eq!(endpoint.get_circuit_breaker_state().await, CircuitBreakerState::Open);
         assert!(!endpoint.is_healthy().await, "an open breaker should apply immediately");
+    }
+}
+
+/// With `eth_call`, the answer of another provider would be just as large.
+#[tokio::test]
+async fn answers_that_are_too_large_do_not_count_against_the_provider() {
+    let builder = || {
+        UpstreamManagerBuilder::new()
+            .chain_state(Arc::new(ChainState::new()))
+            .max_response_size(1000)
+    };
+    let consensus = ConsensusConfig {
+        enabled: true,
+        methods: vec!["eth_call".to_string()],
+        ..ConsensusConfig::default()
+    };
+    for (builder, providers_per_request) in [
+        (builder(), 1),
+        (builder().enable_scoring(), 1),
+        (builder().enable_hedging(), 1),
+        (builder().consensus_config(consensus), 2),
+    ] {
+        let large = Answer::Result(json!("x".repeat(1000)));
+        let (a, b) = (Provider::start(large.clone()).await, Provider::start(large).await);
+        let manager = builder.build().unwrap();
+        manager.add_upstream(a.config("a"));
+        manager.add_upstream(b.config("b"));
+
+        for _ in 0..3 {
+            let result = manager.send_request_auto(&call()).await;
+            assert!(matches!(result, Err(UpstreamError::ResponseTooLarge)), "{result:?}");
+        }
+
+        assert_eq!(a.requests() + b.requests(), 3 * providers_per_request);
+        for upstream in manager.get_all_upstreams().iter() {
+            assert_eq!(upstream.get_circuit_breaker_failure_count().await, 0);
+            assert_eq!(upstream.failed_requests(), 0);
+            assert!(upstream.is_healthy().await && !upstream.should_be_avoided());
+        }
+    }
+}
+
+/// The result of `eth_getBalance` is always small, so another provider can answer.
+#[tokio::test]
+async fn small_result_is_requested_elsewhere_if_the_answer_is_too_large() {
+    let builder = || {
+        UpstreamManagerBuilder::new()
+            .chain_state(Arc::new(ChainState::new()))
+            .max_response_size(1000)
+    };
+    let balance = JsonRpcRequest::new(
+        "eth_getBalance",
+        Some(json!(["0x0000000000000000000000000000000000000001", "latest"])),
+        json!(7),
+    );
+    for builder in [builder(), builder().enable_scoring(), builder().enable_hedging()] {
+        let a = Provider::start(Answer::Result(json!("x".repeat(1000)))).await;
+        let b = Provider::start(ok()).await;
+        let manager = builder.build().unwrap();
+        manager.add_upstream(a.config("a"));
+        manager.add_upstream(b.config("b"));
+
+        assert_eq!(served_by(&manager.send_request_auto(&balance).await), "b");
+        assert_eq!(a.requests(), 1, "the first provider should have been tried first");
+        assert_eq!(breaker_state(&manager, "a").await, CircuitBreakerState::Closed);
+        assert_eq!(manager.get_all_upstreams()[0].failed_requests(), 0);
     }
 }
 
@@ -380,6 +498,7 @@ async fn own_connection_limit_does_not_count_against_the_provider() {
             permit_timeout_ms: 20,
             permit_timeout_scarce_ms: 20,
             scarce_permit_threshold: 0,
+            ..HttpClientConfig::default()
         })
         .unwrap(),
     );
@@ -408,8 +527,11 @@ async fn missing_data_is_looked_up_at_one_other_provider() {
     let lookups = [
         ("eth_getTransactionReceipt", hash.clone()),
         ("eth_getTransactionByHash", hash.clone()),
+        ("eth_getBlockReceipts", json!([{"blockHash": hash[0]}])),
+        ("eth_getBlockReceipts", hash.clone()),
         ("eth_getBlockByHash", hash),
         ("eth_getBlockByNumber", json!(["0x64", false])),
+        ("eth_getBlockReceipts", json!(["0x64"])),
     ];
     for hedging in [false, true] {
         for (method, params) in &lookups {
@@ -424,7 +546,7 @@ async fn missing_data_is_looked_up_at_one_other_provider() {
 
             assert_eq!(served_by(&result), "b", "{method}, hedging: {hedging}");
             let requests = (a.requests(), b.requests());
-            if *method == "eth_getBlockByNumber" {
+            if params[0] == "0x64" {
                 // Their heights are not known, so both are asked for it before. After that, the
                 // faster one comes first
                 assert!(matches!(requests, (1 | 2, 2)), "{requests:?}, hedging: {hedging}");
@@ -506,11 +628,12 @@ async fn blocks_above_the_tip_are_not_looked_up_twice() {
     let manager = manager(&[&a, &b]);
     manager.record_block_number("a", 100).await;
     manager.record_block_number("b", 100).await;
-    let request =
-        JsonRpcRequest::new("eth_getBlockByNumber", Some(json!(["0x65", false])), json!(7));
+    for method in ["eth_getBlockByNumber", "eth_getBlockReceipts"] {
+        let request = JsonRpcRequest::new(method, Some(json!(["0x65", false])), json!(7));
 
-    assert_eq!(served_by(&manager.send_request_auto(&request).await), "a");
-    assert_eq!(b.requests(), 0);
+        assert_eq!(served_by(&manager.send_request_auto(&request).await), "a");
+        assert_eq!(b.requests(), 0, "{method}");
+    }
 }
 
 /// Runs a request with hedging. A backup is asked if the first provider needs more than 100 ms.

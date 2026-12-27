@@ -63,6 +63,11 @@ pub const ALLOWED_METHODS: &[&str] = &[
     "eth_feeHistory",
     "eth_maxPriorityFeePerGas",
     "eth_getStorageAt",
+    "eth_getBlockReceipts",
+    "eth_createAccessList",
+    "eth_getProof",
+    "eth_blobBaseFee",
+    "eth_simulateV1",
 ];
 
 /// Pre-computed `HashSet` for O(1) method lookups
@@ -305,6 +310,30 @@ pub struct JsonRpcResponse {
     /// Name of the upstream that served this request (used for metrics, not serialized to client)
     #[serde(skip)]
     pub serving_upstream: Option<Arc<str>>,
+    /// What consensus found out about this answer, or `None` if it came from one upstream without
+    /// consensus. Decides if it may be cached, and is not serialized to the client. An answer that
+    /// does not match its hash has `Agreement::NONE`, also without consensus.
+    #[serde(skip)]
+    pub agreement: Option<Agreement>,
+}
+
+/// What consensus found out about an answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Agreement {
+    /// Whether at least `min_count` upstreams gave this answer.
+    pub is_reached: bool,
+    /// The newest block that at least `min_count` of these upstreams are known to have. An
+    /// upstream without a block does not confirm that the block has no logs.
+    pub height: Option<u64>,
+    /// The only method that this answer may be used for, or `None` for all. This is the requested
+    /// one if the configuration says that some fields of its answers are not compared, because
+    /// they come from one upstream.
+    pub only_for: Option<&'static str>,
+}
+
+impl Agreement {
+    /// For an answer that may not be cached.
+    pub(crate) const NONE: Self = Self { is_reached: false, height: None, only_for: None };
 }
 
 /// Writes either `error` or `result`, because clients take the presence of `error` for a failure.
@@ -349,6 +378,7 @@ impl JsonRpcResponse {
             id,
             cache_status: None,
             serving_upstream: None,
+            agreement: None,
         }
     }
 
@@ -362,6 +392,7 @@ impl JsonRpcResponse {
             id,
             cache_status: None,
             serving_upstream: None,
+            agreement: None,
         }
     }
 
@@ -375,6 +406,7 @@ impl JsonRpcResponse {
             id: Arc::clone(&request.id),
             cache_status: None,
             serving_upstream: None,
+            agreement: None,
         }
     }
 }

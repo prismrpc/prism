@@ -86,6 +86,7 @@ pub async fn get_info(State(state): State<AdminState>) -> impl IntoResponse {
             ("hedging", upstreams.get_hedge_config().enabled),
             ("scoring", upstreams.get_scoring_config().enabled),
             ("consensus", upstreams.is_consensus_enabled().await),
+            ("verification", upstreams.get_verification_config().enabled),
             ("circuit-breaker", true),
         ]
         .into_iter()

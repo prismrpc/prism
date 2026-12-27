@@ -29,6 +29,7 @@ use tracing::warn;
 /// - `UpstreamError::RpcError` with the most common error, if there is no result because the
 ///   upstreams rejected the request. Clients need the original error, for example to split the
 ///   block range of a log query.
+/// - `UpstreamError::ResponseTooLarge` if this is the most common error
 /// - `UpstreamError::Timeout` if no upstream answered in time
 /// - `UpstreamError::NoHealthyUpstreams` if there is no result for other reasons
 #[allow(clippy::type_complexity)]
@@ -53,7 +54,7 @@ pub fn process_query_results(
                     warn!(upstream = %name, error = %e, "consensus query failed");
                     failed += 1;
                 } else if let Some((_, count)) =
-                    request_errors.iter_mut().find(|(other, _)| is_same_rpc_error(other, &e))
+                    request_errors.iter_mut().find(|(other, _)| is_same_error(other, &e))
                 {
                     *count += 1;
                 } else {
@@ -81,20 +82,21 @@ pub fn process_query_results(
     Err(most_common.map_or(UpstreamError::NoHealthyUpstreams, |(error, _)| error))
 }
 
-/// Returns `true` for JSON-RPC errors that are an answer to the request, not a problem of the
-/// upstream.
+/// Returns `true` for JSON-RPC errors that are an answer to the request, and for answers that are
+/// too large. They are not a problem of the upstream.
 fn is_caused_by_request(error: &UpstreamError) -> bool {
-    matches!(error, UpstreamError::RpcError(..)) &&
+    matches!(error, UpstreamError::RpcError(..) | UpstreamError::ResponseTooLarge) &&
         !error.is_rate_limit() &&
         !error.should_penalize_upstream()
 }
 
-fn is_same_rpc_error(a: &UpstreamError, b: &UpstreamError) -> bool {
+fn is_same_error(a: &UpstreamError, b: &UpstreamError) -> bool {
     match (a, b) {
         (
             UpstreamError::RpcError(code_a, message_a, _),
             UpstreamError::RpcError(code_b, message_b, _),
         ) => code_a == code_b && message_a == message_b,
+        (UpstreamError::ResponseTooLarge, UpstreamError::ResponseTooLarge) => true,
         _ => false,
     }
 }
@@ -110,7 +112,7 @@ fn is_same_rpc_error(a: &UpstreamError, b: &UpstreamError) -> bool {
 /// # Returns
 /// The upstream with the highest known block number, or the first upstream
 /// if no block height information is available.
-pub fn select_block_head_leader(
+pub async fn select_block_head_leader(
     upstreams: &[Arc<UpstreamEndpoint>],
     scoring_engine: &Arc<ScoringEngine>,
 ) -> Option<Arc<UpstreamEndpoint>> {
@@ -118,18 +120,28 @@ pub fn select_block_head_leader(
     let mut highest_block = 0u64;
 
     for upstream in upstreams {
-        let name = &upstream.config().name;
-        if let Some((_error_rate, _throttle_rate, _total_req, block, _avg)) =
-            scoring_engine.get_metrics(name)
-        {
-            if block > highest_block {
-                highest_block = block;
-                best_upstream = Some(upstream.clone());
-            }
+        let block = newest_block(upstream, scoring_engine).await;
+        if block > highest_block {
+            highest_block = block;
+            best_upstream = Some(upstream.clone());
         }
     }
 
     best_upstream.or_else(|| upstreams.first().cloned())
+}
+
+/// Returns the newest block that an upstream is known to have, or 0.
+///
+/// The endpoint knows about new heads, the scoring engine about the answers to all requests.
+pub(super) async fn newest_block(
+    upstream: &UpstreamEndpoint,
+    scoring_engine: &ScoringEngine,
+) -> u64 {
+    let metrics = scoring_engine.get_metrics(&upstream.config().name);
+    upstream
+        .known_height()
+        .await
+        .max(metrics.map_or(0, |(_, _, _, block, _)| block))
 }
 
 #[cfg(test)]
@@ -146,6 +158,7 @@ mod tests {
             id: Arc::new(json!(1)),
             cache_status: None,
             serving_upstream: None,
+            agreement: None,
         }
     }
 

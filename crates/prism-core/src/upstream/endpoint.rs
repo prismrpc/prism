@@ -13,7 +13,10 @@ use crate::{
     metrics::record_upstream_error,
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig, UpstreamHealth},
     upstream::{
+        answers::{AnswerCheck, AnswerChecks, CheckedResponse, Consequences},
+        calls::{Call, CallReason},
         circuit_breaker::{CircuitBreaker, CircuitBreakerState},
+        consensus::ConsensusEngine,
         http_client::HttpClient,
         websocket::WebSocketHandler,
     },
@@ -57,7 +60,7 @@ pub(super) const HEIGHT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 const HEIGHT_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Milliseconds since the Unix epoch.
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
@@ -78,6 +81,7 @@ pub struct UpstreamEndpoint {
     weight: AtomicU32,
     health: Arc<RwLock<UpstreamHealth>>,
     circuit_breaker: Arc<CircuitBreaker>,
+    answer_check: AnswerCheck,
     http_client: Arc<HttpClient>,
     websocket_handler: WebSocketHandler,
     /// Result of the last health check. Locked while a check is running
@@ -90,9 +94,9 @@ pub struct UpstreamEndpoint {
     /// Timestamp (ms since epoch) when cached health was last updated
     health_cache_time: AtomicU64,
     /// Until when (ms since epoch) this upstream is avoided, see [`Self::should_be_avoided`]
-    avoid_until: AtomicU64,
+    avoid_until: Arc<AtomicU64>,
     /// Requests that failed because of this upstream
-    failed_requests: AtomicU64,
+    failed_requests: Arc<AtomicU64>,
     /// Highest block that this upstream is known to have. Also raised by new heads and answers
     height: Arc<AtomicU64>,
     /// When the upstream was last asked for its height by [`Self::has_block`]
@@ -143,14 +147,20 @@ impl UpstreamEndpoint {
         );
 
         let height = Arc::new(AtomicU64::new(0));
+        let (avoid_until, failed_requests) = (Arc::default(), Arc::default());
+        let consequences =
+            Consequences::new(Arc::clone(&avoid_until), Arc::clone(&failed_requests));
+        let answer_check = AnswerCheck::new(Arc::default(), &config, consequences);
         let websocket_handler = WebSocketHandler::new(config.clone(), http_client.clone())
-            .with_height(Arc::clone(&height));
+            .with_height(Arc::clone(&height))
+            .with_answer_check(answer_check.clone());
 
         Self {
             weight: AtomicU32::new(config.weight),
             config,
             health: Arc::new(RwLock::new(UpstreamHealth::default())),
             circuit_breaker,
+            answer_check,
             http_client,
             websocket_handler,
             last_health_check: Mutex::new(None),
@@ -158,12 +168,24 @@ impl UpstreamEndpoint {
             health_history: Arc::new(RwLock::new(VecDeque::with_capacity(HEALTH_HISTORY_SIZE))),
             cached_is_healthy: AtomicBool::new(false),
             health_cache_time: AtomicU64::new(0),
-            avoid_until: AtomicU64::new(0),
-            failed_requests: AtomicU64::new(0),
+            avoid_until,
+            failed_requests,
             height,
             last_height_check: Mutex::new(None),
             is_chain_id_checked: AtomicBool::new(false),
         }
+    }
+
+    /// Uses the same checks of answers as the other upstreams, so that their content is compared.
+    /// Without this, the upstream has its own.
+    #[must_use]
+    pub fn with_answer_checks(mut self, checks: Arc<AnswerChecks>) -> Self {
+        let (avoid_until, failed_requests) = (&self.avoid_until, &self.failed_requests);
+        let consequences = Consequences::new(Arc::clone(avoid_until), Arc::clone(failed_requests));
+        self.answer_check = AnswerCheck::new(checks, &self.config, consequences);
+        self.websocket_handler =
+            self.websocket_handler.with_answer_check(self.answer_check.clone());
+        self
     }
 
     /// Records what an error says about this upstream.
@@ -186,11 +208,11 @@ impl UpstreamEndpoint {
     }
 
     fn avoid_for_a_moment(&self) {
-        self.avoid_until.store(now_ms() + PAUSE_MS, Ordering::Relaxed);
+        self.avoid_until.fetch_max(now_ms() + PAUSE_MS, Ordering::Relaxed);
     }
 
     /// Returns `true` if this upstream reported a rate limit or took too long for a request in the
-    /// last few seconds.
+    /// last few seconds, or sent wrong content in the last minute.
     ///
     /// It should only be used if there is no other upstream.
     #[must_use]
@@ -202,6 +224,10 @@ impl UpstreamEndpoint {
     fn count_error(&self, error: &UpstreamError) {
         // Nothing was sent in this case
         if matches!(error, UpstreamError::CircuitBreakerOpen) {
+            return;
+        }
+        // Only counted once another upstream has shown that it is wrong
+        if matches!(error, UpstreamError::HashMismatch(_)) {
             return;
         }
         record_upstream_error(&self.config.name, error);
@@ -225,6 +251,7 @@ impl UpstreamEndpoint {
                 "eth_chainId" |
                 "eth_gasPrice" |
                 "eth_maxPriorityFeePerGas" |
+                "eth_blobBaseFee" |
                 "eth_getBlockByNumber" |
                 "eth_getBlockByHash" |
                 "eth_getTransactionByHash" |
@@ -244,16 +271,40 @@ impl UpstreamEndpoint {
     /// Returns `UpstreamError::InvalidRequest` if request serialization fails.
     /// Returns `UpstreamError::InvalidResponse` if response parsing fails.
     /// Returns `UpstreamError::RpcError` if the RPC response contains an error.
+    /// Returns `UpstreamError::HashMismatch` if a block, a transaction or the receipts of a block
+    /// do not match their hash. This says nothing about the health of the upstream.
     pub async fn send_request(
         &self,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        self.send(request).await.inspect_err(|error| self.count_error(error))
+        self.send_checked(request).await.map(|answer| answer.response)
     }
 
-    /// Like [`Self::send_request`], but does not count errors in the metrics. For health checks.
+    /// Like [`Self::send_request`], but also says what was compared with the hash.
+    pub(super) async fn send_checked(
+        &self,
+        request: &JsonRpcRequest,
+    ) -> Result<CheckedResponse, UpstreamError> {
+        let result = match self.send_for(CallReason::Client, request).await {
+            Ok(response) => self.answer_check.check(request, response).await,
+            Err(error) => Err(error),
+        };
+        result.inspect_err(|error| self.count_error(error))
+    }
+
+    /// Like [`Self::send_request`], but for calls of Prism itself, such as health checks. Their
+    /// errors are not counted in the metrics, and their answers are not checked: reorgs and the
+    /// finalized block have to be noticed on every chain.
     pub(super) async fn send(
         &self,
+        request: &JsonRpcRequest,
+    ) -> Result<JsonRpcResponse, UpstreamError> {
+        self.send_for(CallReason::Internal, request).await
+    }
+
+    async fn send_for(
+        &self,
+        reason: CallReason,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, UpstreamError> {
         let circuit_breaker_state = self.circuit_breaker.get_state().await;
@@ -281,11 +332,12 @@ impl UpstreamEndpoint {
 
         // The wait for other requests says nothing about how fast the upstream is
         let permit = self.http_client.wait_for_permit(&self.config.url).await?;
+        let call = Call::new(&self.config.name, &request.method, reason);
         let start_time = Instant::now();
         let unanswered = UnansweredRequest { upstream: self, sent: start_time };
         let result = self
             .http_client
-            .send_with_permit(permit, &self.config.url, bytes::Bytes::from(body), timeout)
+            .send_with_permit(permit, call, &self.config.url, bytes::Bytes::from(body), timeout)
             .await;
         unanswered.finished();
         let response_bytes = match result {
@@ -358,7 +410,12 @@ impl UpstreamEndpoint {
 
         let response_bytes = match self
             .http_client
-            .send_request(&self.config.url, bytes::Bytes::copy_from_slice(batch_data), timeout)
+            .send_request(
+                Call::batch(&self.config.name),
+                &self.config.url,
+                bytes::Bytes::copy_from_slice(batch_data),
+                timeout,
+            )
             .await
         {
             Ok(bytes) => bytes,
@@ -414,6 +471,11 @@ impl UpstreamEndpoint {
     /// that affect health but don't go through `update_health()`.
     pub fn invalidate_health_cache(&self) {
         self.health_cache_time.store(0, Ordering::Relaxed);
+    }
+
+    /// Returns the checks that this upstream shares with the others.
+    pub(super) fn answer_checks(&self) -> &AnswerChecks {
+        self.answer_check.shared()
     }
 
     /// Returns a reference to the upstream configuration.
@@ -621,7 +683,8 @@ impl UpstreamEndpoint {
     /// Subscribes to `newHeads` via WebSocket for real-time block updates.
     ///
     /// The subscription enables automatic cache invalidation and reorganization
-    /// detection by monitoring new blocks as they arrive.
+    /// detection by monitoring new blocks as they arrive. New blocks are also loaded for the
+    /// cache, unless `consensus_engine` has to compare them.
     ///
     /// # Errors
     ///
@@ -631,9 +694,10 @@ impl UpstreamEndpoint {
         &self,
         cache_manager: Arc<CacheManager>,
         reorg_manager: Arc<ReorgManager>,
+        consensus_engine: Arc<ConsensusEngine>,
     ) -> Result<(), UpstreamError> {
         self.websocket_handler
-            .subscribe_to_new_heads(cache_manager, reorg_manager)
+            .subscribe_to_new_heads(cache_manager, reorg_manager, consensus_engine)
             .await
     }
 
@@ -786,9 +850,11 @@ impl UpstreamEndpoint {
     /// and `eth_getLogs` gets 30s due to potentially large result sets.
     fn get_timeout_for_method(&self, method: &str) -> Duration {
         match method {
-            "eth_blockNumber" | "eth_chainId" | "eth_gasPrice" | "eth_maxPriorityFeePerGas" => {
-                Duration::from_secs(5)
-            }
+            "eth_blockNumber" |
+            "eth_chainId" |
+            "eth_gasPrice" |
+            "eth_maxPriorityFeePerGas" |
+            "eth_blobBaseFee" => Duration::from_secs(5),
             "eth_getBlockByNumber" |
             "eth_getBlockByHash" |
             "eth_getTransactionByHash" |

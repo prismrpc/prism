@@ -108,7 +108,7 @@ prism-core/src/
 │   ├── utils.rs                    # Utility functions
 │   └── handlers/
 │       ├── mod.rs                  # Handler exports
-│       ├── blocks.rs               # eth_getBlockByNumber, eth_getBlockByHash
+│       ├── blocks.rs               # eth_getBlockByNumber, eth_getBlockByHash, eth_getBlockReceipts
 │       ├── logs.rs:19-414          # eth_getLogs (with partial cache support)
 │       └── transactions.rs         # eth_getTransactionByHash, eth_getTransactionReceipt
 │
@@ -122,6 +122,8 @@ prism-core/src/
 │   ├── health.rs:9-146             # HealthChecker
 │   ├── http_client.rs              # HttpClient (reqwest wrapper)
 │   ├── load_balancer.rs            # LoadBalancer (round-robin fallback)
+│   ├── answers.rs                  # Checks answers against the block hash
+│   ├── calls.rs                    # CallCounter (calls sent to each upstream)
 │   ├── circuit_breaker.rs          # CircuitBreaker pattern
 │   ├── websocket.rs                # WebSocketHandler (chain tip subscription)
 │   ├── scoring.rs                  # ScoringEngine (multi-factor upstream ranking)
@@ -135,6 +137,8 @@ prism-core/src/
 │   │   ├── validator.rs            # Response validation logic
 │   │   └── config.rs               # Consensus configuration
 │   └── errors.rs                   # UpstreamError enum
+│
+├── verification/                   # Verifier (hashes and roots of blocks, transactions, receipts)
 │
 └── utils/
     ├── mod.rs                      # Utility exports
@@ -186,6 +190,7 @@ prism-core/src/
 │   │   │   eth_getLogs ──────────► LogsHandler                            │   │   │
 │   │   │   eth_getBlockByNumber ──► BlocksHandler                         │   │   │
 │   │   │   eth_getBlockByHash ────► BlocksHandler                         │   │   │
+│   │   │   eth_getBlockReceipts ──► BlocksHandler                         │   │   │
 │   │   │   eth_getTransactionByHash ► TransactionsHandler                 │   │   │
 │   │   │   eth_getTransactionReceipt ► TransactionsHandler                │   │   │
 │   │   │   other methods ─────────► forward_to_upstream()                 │   │   │
@@ -486,26 +491,24 @@ Request with Cache Miss
 **Configuration Example:**
 
 ```toml
-[upstream.routing]
-strategy = "smart"  # Options: "smart", "simple", "scoring-only"
-
-[upstream.consensus]
+[consensus]
 enabled = true
-min_confirmations = 3
-critical_methods = ["eth_getBlockByNumber", "eth_getBlockByHash"]
+min_count = 2
+methods = ["eth_getBlockByNumber", "eth_getBlockByHash"]
 
-[upstream.hedging]
+[scoring]
 enabled = true
-initial_timeout_ms = 50
-max_hedge_requests = 2
+weights = { latency = 8.0, error_rate = 4.0 }
 
-[upstream.scoring]
-enabled = true
-weights = { latency = 0.4, error_rate = 0.3, reputation = 0.2, health = 0.1 }
+[hedging]  # Not used if scoring is enabled
+enabled = false
+min_delay_ms = 50
+max_parallel = 2
 ```
 
 See component-specific documentation for detailed configuration:
 - [Consensus System](components/consensus/README.md)
+- [Verification](components/verification/README.md)
 - [Hedging System](components/hedging/README.md)
 - [Scoring System](components/scoring/README.md)
 
@@ -775,9 +778,14 @@ api_key_middleware (middleware/auth.rs:89-117)
 | `eth_getStorageAt` | Forward to upstream | No |
 | `eth_feeHistory` | Forward to upstream | No |
 | `eth_maxPriorityFeePerGas` | Forward to upstream | No |
+| `eth_blobBaseFee` | Forward to upstream | No |
+| `eth_getProof` | Forward to upstream | No |
+| `eth_createAccessList` | Forward to upstream | No |
+| `eth_simulateV1` | Forward to upstream | No |
 | `eth_sendRawTransaction` | Forward to upstream (never hedged, no consensus) | No |
 | `eth_getBlockByHash` | BlocksHandler | Yes (BlockCache) |
 | `eth_getBlockByNumber` | BlocksHandler | Yes (BlockCache) |
+| `eth_getBlockReceipts` | BlocksHandler | Yes (BlockCache and TransactionCache) |
 | `eth_getLogs` | LogsHandler | Yes (LogCache, partial support) |
 | `eth_getTransactionByHash` | TransactionsHandler | Yes (TransactionCache) |
 | `eth_getTransactionReceipt` | TransactionsHandler | Yes (TransactionCache) |
