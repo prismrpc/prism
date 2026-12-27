@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+* Admin UI at `http://localhost:3031/ui/`, if the admin API is on. It shows how the providers and the cache are doing, and manages providers, alert rules and API keys. The binaries and the Docker image contain it. `ui_enabled = false` in `[admin]` turns it off
+* `prometheus_labels` in `[admin]`, for example `{ instance = "prism-1:3030" }`. Charts then only contain the numbers of this server. Without it, the admin API adds up all Prism servers in the same Prometheus
+
+### Changed
+* The admin server tells browsers not to show it inside other websites
+
 ### Fixed
 * `eth_blockNumber` returns the newest block that any working provider is known to have. Before, the answer of one provider was passed on even if it lagged behind, so clients noticed new blocks late, and the number could go back when another provider answered. With consensus for `eth_blockNumber`, its result is not changed
 

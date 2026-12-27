@@ -267,11 +267,21 @@ port = 3031                        # Admin API port (default: 3031)
 instance_name = "prism-node-1"     # Instance identifier for multi-node setups
 admin_token = "your-secure-token"  # Authentication token (required in production)
 prometheus_url = "http://localhost:9090"  # Prometheus server for historical metrics
+prometheus_labels = { instance = "prism-1:3030" }  # If Prometheus has several Prism servers
+ui_enabled = true                  # Admin UI at /ui/ (default: true)
 rate_limit_max_tokens = 100        # Rate limit bucket size
 rate_limit_refill_rate = 10        # Tokens per second refill rate
 dynamic_upstreams_file = "db/dynamic_upstreams.json"  # Upstreams added via the API are stored here
 alert_rules_file = "db/alert_rules.json"  # Alert rules are stored here
 ```
+
+### Admin UI
+
+With the Admin API enabled, open `http://localhost:3031/ui/` in a browser. The UI shows how the providers and the cache are doing, and manages providers, alert rules and API keys. Sign in with the `admin_token` or an API key with the scope `admin` or `full`.
+
+The released binaries and the Docker image contain it. For your own builds, see [ui/README.md](ui/README.md). To leave the API on without the UI, set `ui_enabled = false`.
+
+If Prism runs on another machine, use an SSH tunnel instead of opening the port: `ssh -L 3031:localhost:3031 user@your-server`
 
 ### API Endpoints
 
@@ -333,6 +343,13 @@ curl http://localhost:3030/metrics
 ```
 
 Configure Prometheus to scrape this endpoint, then point the Admin API to your Prometheus server to enable historical metric queries.
+
+If the same Prometheus scrapes several Prism servers, set the labels of this one. Otherwise their numbers are added up:
+
+```toml
+[admin]
+prometheus_labels = { instance = "prism-1:3030" }
+```
 
 ### Authentication
 

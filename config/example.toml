@@ -135,6 +135,8 @@ bind_address = "127.0.0.1"
 port = 3031
 # instance_name = "prism-node-1"
 # prometheus_url = "http://localhost:9090"
+# prometheus_labels = { instance = "localhost:3030" }  # If Prometheus has several Prism servers
+# ui_enabled = true  # Admin UI at http://localhost:3031/ui/
 # admin_token = "your-secure-token-here"  # Required in production!
 # rate_limit_max_tokens = 100
 # rate_limit_refill_rate = 10

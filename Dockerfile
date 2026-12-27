@@ -4,7 +4,19 @@
 # =============================================================================
 
 # -----------------------------------------------------------------------------
-# Stage 1: Builder - Compile Rust application
+# Stage 1: UI - Build the admin UI, which becomes a part of the server
+# -----------------------------------------------------------------------------
+# The files are the same for every platform
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS ui
+
+WORKDIR /ui
+COPY ui/package.json ui/package-lock.json ./
+RUN npm ci
+COPY ui/ ./
+RUN npm run build
+
+# -----------------------------------------------------------------------------
+# Stage 2: Builder - Compile Rust application
 # -----------------------------------------------------------------------------
 FROM rustlang/rust:nightly-bookworm AS builder
 
@@ -26,13 +38,16 @@ COPY db/init.sql ./db/init.sql
 # Fetch dependencies (cached unless Cargo.toml changes)
 RUN cargo fetch
 
+# After the dependencies, so that a change of the UI does not fetch them again
+COPY --from=ui /ui/dist ./ui/dist
+
 # Build release binaries
 # Profile settings from workspace Cargo.toml:
 #   - opt-level = 3, lto = true, codegen-units = 1, strip = true
 RUN cargo build --release --bin server --bin cli
 
 # -----------------------------------------------------------------------------
-# Stage 2: Runtime - Minimal Debian image
+# Stage 3: Runtime - Minimal Debian image
 # -----------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runtime
 
