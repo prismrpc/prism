@@ -8,6 +8,9 @@
 //! 2. **Config file**: TOML file specified by `PRISM_CONFIG` env var
 //! 3. **Environment variables**: `PRISM_*` env vars override specific fields
 //!
+//! Text values in the file can contain other environment variables as `${NAME}`, so that secrets do
+//! not have to be in it.
+//!
 //! # Configuration Sections
 //!
 //! - [`ServerConfig`]: HTTP server settings (bind address, concurrency)
@@ -40,6 +43,7 @@
 //! ```
 
 mod unknown;
+mod variables;
 
 use crate::{
     cache::CacheManagerConfig,
@@ -51,6 +55,7 @@ use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
 use tracing::{error, warn};
+pub use variables::escape as escape_variables;
 
 /// HTTP server configuration settings.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -542,10 +547,14 @@ impl AppConfig {
     /// Use `__` as a separator for nested fields (e.g., `PRISM__SERVER__BIND_PORT=8080`). A single
     /// underscore after `PRISM` works as well (e.g., `PRISM_SERVER__BIND_PORT=8080`).
     ///
+    /// `${NAME}` in a text value of the file is replaced with the environment variable `NAME`, for
+    /// example for API keys in provider URLs. `$${` is a literal `${`.
+    ///
     /// # Errors
     ///
-    /// Returns [`ConfigError`] if the file cannot be read, parsed, or deserialized. If there is no
-    /// such file, the defaults apply. See [`Self::from_existing_file`].
+    /// Returns [`ConfigError`] if the file cannot be read, parsed, or deserialized, or if it uses a
+    /// variable that is missing or empty. If there is no such file, the defaults apply. See
+    /// [`Self::from_existing_file`].
     pub fn from_file<P: AsRef<Path>>(config_path: P) -> Result<Self, ConfigError> {
         Self::read(config_path.as_ref(), false)
     }
@@ -561,9 +570,10 @@ impl AppConfig {
     }
 
     fn read(config_path: &Path, is_required: bool) -> Result<Self, ConfigError> {
-        let file = Config::builder()
+        let mut file = Config::builder()
             .add_source(File::with_name(&config_path.to_string_lossy()).required(is_required))
             .build()?;
+        let replaced = variables::replace(&mut file.cache, |name| std::env::var_os(name))?;
         let settings_in_file = file.cache.clone();
 
         let config_builder = Config::builder()
@@ -586,6 +596,7 @@ impl AppConfig {
             .build()?;
 
         unknown::deserialize(config_builder, &settings_in_file)
+            .map_err(|error| replaced.hide_in(error))
     }
 
     /// Loads configuration from `config/config.toml` with fallback to defaults.

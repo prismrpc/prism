@@ -163,7 +163,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Required**: No
 - **Description**: File in which Prism stores upstreams that were added via `POST /admin/upstreams`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart.
 - **Notes**:
-  - The file contains the full URLs of these upstreams, which often include API keys. Only its owner can read it
+  - The file contains the full URLs of these upstreams, which often include API keys. Only its owner can read it. Environment variables such as `${ALCHEMY_KEY}` only work in the configuration file, not here
   - A stored upstream is deleted at the start if the configuration has one with the same name
   - Prism does not start if the file is not valid
   - In Docker, `/app/db` has to be a volume
@@ -331,6 +331,9 @@ rate_limit_max_tokens = 0
    ```bash
    # Good
    PRISM_ADMIN__ADMIN_TOKEN="$(cat /run/secrets/admin_token)"
+
+   # Also good, in the configuration file
+   admin_token = "${ADMIN_TOKEN}"
 
    # Bad - don't hardcode in config files
    admin_token = "hardcoded-token-123"

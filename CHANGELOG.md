@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 * Prism warns at the start about settings in the configuration file that it does not know, with their full path, for example `upstreams.providers[0].wieght`. A misspelled setting or section was ignored before. `prism-cli config validate` shows the same warnings, and fails with the new option `--strict`. Environment variables are not checked, because Kubernetes sets some that start with `PRISM_`
+* Text values in the configuration file can contain environment variables, for example `https_url = "https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"`. API keys do not have to be in the file anymore. A missing or empty variable is an error. Logs, the admin API and `prism-cli config show` contain the name of the variable instead of the value. If a value in your file already contains `${`, write `$${` instead
 
 ### Fixed
 * `prism-cli config generate` writes `config/example.toml`, which works without changes. The old file had two settings that do not exist anymore, and two providers that do not work without an API key. The command also creates the directory of the file

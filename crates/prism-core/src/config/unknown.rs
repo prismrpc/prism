@@ -51,9 +51,10 @@ pub(super) fn deserialize(settings: Config, file: &Value) -> Result<AppConfig, C
 }
 
 /// Position of a setting, shown as `upstreams.providers[0].name`.
-struct SettingPath(Vec<Segment>);
+#[derive(Default)]
+pub(super) struct SettingPath(pub(super) Vec<Segment>);
 
-enum Segment {
+pub(super) enum Segment {
     Key(String),
     Index(usize),
 }

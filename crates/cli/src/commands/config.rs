@@ -1,5 +1,8 @@
 use clap::Subcommand;
-use prism_core::{config::AppConfig, utils::mask_url};
+use prism_core::{
+    config::AppConfig,
+    utils::{mask_url, mask_variables},
+};
 use std::path::Path;
 
 use super::utils::{call_rpc, print_error, print_info, print_success, CliResult};
@@ -174,8 +177,10 @@ fn render_config(config: &AppConfig, show_sensitive: bool) -> String {
     // Auth
     lines.push("\n[Authentication]".to_string());
     lines.push(format!("  Enabled: {}", config.auth.enabled));
-    if show_sensitive || !config.auth.enabled {
+    if show_sensitive {
         lines.push(format!("  Database URL: {}", config.auth.database_url));
+    } else if !config.auth.enabled {
+        lines.push(format!("  Database URL: {}", mask_variables(&config.auth.database_url)));
     } else {
         lines.push("  Database URL: [hidden - use --show-sensitive to reveal]".to_string());
     }
@@ -296,6 +301,29 @@ mod tests {
         for key in ["provider-key-123456789", "ws-key-123456789"] {
             assert!(!render_config(&config, false).contains(key));
             assert!(render_config(&config, true).contains(key));
+        }
+    }
+
+    #[test]
+    fn test_show_config_prints_names_of_variables() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        // Cargo sets this variable. Its value does not look like a key
+        std::fs::write(
+            &path,
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\n\
+             https_url = \"https://a.io/v2/${CARGO_PKG_NAME}\"\n\
+             [auth]\ndatabase_url = \"sqlite://db/${CARGO_PKG_NAME}.db\"\n",
+        )
+        .unwrap();
+        let config = AppConfig::from_existing_file(&path).unwrap();
+
+        let names = ["https://a.io/v2/${CARGO_PKG_NAME}", "sqlite://db/${CARGO_PKG_NAME}.db"];
+        for name in names {
+            let value = name.replace("${CARGO_PKG_NAME}", env!("CARGO_PKG_NAME"));
+            let (masked, sensitive) = (render_config(&config, false), render_config(&config, true));
+            assert!(masked.contains(name) && !masked.contains(&value), "{masked}");
+            assert!(sensitive.contains(&value), "{sensitive}");
         }
     }
 

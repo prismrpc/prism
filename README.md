@@ -101,6 +101,14 @@ weight = 1
 
 Environment variables override the file, with two underscores between section and setting, for example `PRISM_SERVER__BIND_PORT=8545`.
 
+Text values in the file can contain environment variables, so that API keys do not have to be in it:
+
+```toml
+https_url = "https://eth-mainnet.g.alchemy.com/v2/${ALCHEMY_KEY}"
+```
+
+Prism does not start if the variable is missing or empty. Write `$${` for a literal `${`.
+
 [config/example.toml](config/example.toml) contains the settings for consensus, hedging, scoring and the rest, and the [configuration reference](https://docs.prismrpc.dev/configuration-reference) explains them all.
 
 ## Endpoints

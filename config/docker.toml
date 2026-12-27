@@ -22,6 +22,8 @@ bind_port = 3030
 max_concurrent_requests = 500
 request_timeout_seconds = 90
 
+# To keep API keys out of this file, write for example ${PROVIDER_KEY} instead of YOUR_API_KEY, and
+# give the container this environment variable.
 [upstreams]
 
 [[upstreams.providers]]

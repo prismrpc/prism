@@ -46,4 +46,4 @@ pub use json_file::JsonFile;
 pub use json_hash::{
     get_json_buffer_stats as get_json_hash_buffer_stats, hash_json_response, hash_json_value,
 };
-pub use mask::{mask_url, MASKED};
+pub use mask::{mask_url, mask_variables, MASKED};
