@@ -303,7 +303,7 @@ impl ConsensusEngine {
         // This prevents blocking config updates during long-running consensus queries
         // (which include network calls that can take seconds under timeout).
         // The per-query allocation (~200 bytes) is acceptable vs lock contention.
-        let mut config = self.config.read().await.clone();
+        let config = self.config.read().await.clone();
 
         // Acquire backpressure permit with timeout to prevent unbounded queue growth
         let _permit = tokio::time::timeout(
@@ -362,6 +362,26 @@ impl ConsensusEngine {
         );
 
         let results = Self::query_upstreams(&request, &upstreams, scoring_engine, &config).await;
+        let mut result = self
+            .decide(&request, &upstreams, results, config, only_leader, scoring_engine)
+            .await?;
+        result.metadata.duration_ms =
+            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Ok(result)
+    }
+
+    /// Finds the result for the answers of the upstreams, and penalizes those that are wrong.
+    ///
+    /// With `only_leader`, one upstream was asked and there is nothing to compare.
+    async fn decide(
+        &self,
+        request: &JsonRpcRequest,
+        upstreams: &[Arc<UpstreamEndpoint>],
+        results: Vec<Option<(Arc<str>, Result<JsonRpcResponse, UpstreamError>)>>,
+        mut config: ConsensusConfig,
+        only_leader: bool,
+        scoring_engine: &ScoringEngine,
+    ) -> Result<ConsensusResult, UpstreamError> {
         let any_failed = results.iter().any(|result| !matches!(result, Some((_, Ok(_)))));
         let errors: Vec<_> = results
             .iter()
@@ -376,7 +396,7 @@ impl ConsensusEngine {
             Err(e) => {
                 let groups = quorum::group_responses(errors, None);
                 let is_agreed = groups.iter().any(|group| group.count >= config.min_count);
-                Self::record_outcome(&request, &groups, is_agreed, scoring_engine);
+                Self::record_outcome(request, &groups, is_agreed, scoring_engine);
                 return Err(e);
             }
         };
@@ -396,8 +416,7 @@ impl ConsensusEngine {
             chosen => chosen,
         };
 
-        let mut result = if only_leader {
-            // There is nothing to compare, so this is not a dispute
+        let result = if only_leader {
             let accept = ConsensusConfig {
                 dispute_behavior: DisputeBehavior::PreferBlockHeadLeader,
                 prefer_non_empty: false,
@@ -405,16 +424,16 @@ impl ConsensusEngine {
             };
             let result = quorum::find_consensus(answers, &accept, &request.method, |_| 0.0)?;
             let groups = &result.metadata.response_groups;
-            Self::record_outcome(&request, groups, false, scoring_engine);
+            Self::record_outcome(request, groups, false, scoring_engine);
             result
         } else {
-            let ranks = Self::ranks(&upstreams, config.dispute_behavior, scoring_engine).await;
+            let ranks = Self::ranks(upstreams, config.dispute_behavior, scoring_engine).await;
             let result = quorum::find_consensus(answers, &config, &request.method, |name| {
                 ranks.get(name).copied().unwrap_or_default()
             })?;
             let groups = &result.metadata.response_groups;
             let is_agreed = matches!(result.metadata.selection_method, SelectionMethod::Consensus);
-            let outcome = Self::record_outcome(&request, groups, is_agreed, scoring_engine);
+            let outcome = Self::record_outcome(request, groups, is_agreed, scoring_engine);
             let is_accepted = result.consensus_achieved ||
                 match dispute_behavior {
                     DisputeBehavior::ReturnError => false,
@@ -424,15 +443,12 @@ impl ConsensusEngine {
             if !is_accepted {
                 return Err(quorum::no_agreement(groups, &config));
             }
-            self.penalize(&result, &request, scoring_engine, &config).await;
+            self.penalize(&result, request, scoring_engine, &config).await;
             result
         };
         if let Some(error) = result.response.error {
             return Err(UpstreamError::RpcError(error.code, error.message, error.data));
         }
-
-        result.metadata.duration_ms =
-            u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(result)
     }
 

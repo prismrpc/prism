@@ -576,17 +576,13 @@ impl LogsHandler {
         // Convert serde_json::Value to JsonRpcResponse
         // We use the raw JSON approach to include the _prism_meta field
         Ok(JsonRpcResponse {
-            jsonrpc: JSONRPC_VERSION_COW,
             result: response_obj.get("result").cloned(),
-            error: None,
-            id: Arc::clone(&request.id),
             cache_status: Some(if is_complete {
                 CacheStatus::Partial
             } else {
                 CacheStatus::PartialWithFailures
             }),
-            serving_upstream: None,
-            agreed: None,
+            ..JsonRpcResponse::from_request_id(request)
         })
     }
 
