@@ -333,7 +333,7 @@ fn parse_block_param(value: &serde_json::Value) -> Option<u64> {
 pub fn asks_for_head(request: &JsonRpcRequest) -> bool {
     match request.method.as_str() {
         "eth_blockNumber" => true,
-        "eth_getBlockByNumber" => request
+        "eth_getBlockByNumber" | "eth_getBlockReceipts" => request
             .params
             .as_ref()
             .and_then(|params| params.get(0))
@@ -349,6 +349,7 @@ pub fn asks_for_head(request: &JsonRpcRequest) -> bool {
 /// - `eth_blockNumber` responses
 /// - `eth_getBlockByNumber` responses (block.number field)
 /// - `eth_getBlockByHash` responses (block.number field)
+/// - `eth_getBlockReceipts` responses (blockNumber field of the first receipt)
 ///
 /// The pending block does not exist yet, so it does not count.
 #[must_use]
@@ -366,6 +367,11 @@ pub fn extract_block_number(request: &JsonRpcRequest, response: &JsonRpcResponse
             .result
             .as_ref()
             .and_then(|result| result.get("number").and_then(BlockParameter::from_json_value)),
+        "eth_getBlockReceipts" => response
+            .result
+            .as_ref()
+            .and_then(|receipts| receipts.get(0)?.get("blockNumber"))
+            .and_then(BlockParameter::from_json_value),
         _ => None,
     }
 }

@@ -617,6 +617,40 @@ async fn test_only_an_outdated_latest_block_is_requested_twice() {
 
 #[tokio::test]
 #[serial]
+async fn test_receipts_of_the_latest_block_do_not_lag_behind_another_provider() {
+    let (engine, chain_state, mut lagging, mut current) =
+        create_engine_with_lagging_upstream().await;
+    let _ = chain_state.update_tip_simple(1000).await;
+    let mut mock_receipts = |lags: bool, tag: &str, number: &str| {
+        let upstream = if lags { &mut lagging } else { &mut current };
+        let request = json!({"id": 7, "method": "eth_getBlockReceipts", "params": [tag]});
+        let answer = json!({"jsonrpc": "2.0", "id": 7, "result": [{"blockNumber": number}]});
+        upstream
+            .get_server()
+            .mock("POST", "/")
+            .match_body(Matcher::PartialJson(request))
+            .with_body(answer.to_string())
+            .create()
+    };
+    let _mocks = [
+        mock_receipts(true, "latest", "0x384"),
+        mock_receipts(true, "finalized", "0x320"),
+        mock_receipts(false, "0x3e8", "0x3e8"),
+    ];
+
+    for (tag, number, upstream) in
+        [("latest", "0x3e8", "current"), ("finalized", "0x320", "mock-upstream")]
+    {
+        let request = JsonRpcRequest::new("eth_getBlockReceipts", Some(json!([tag])), json!(7));
+        let response = engine.process_request(request).await.expect("Request should succeed");
+        assert_eq!(response.result, Some(json!([{"blockNumber": number}])), "{tag}");
+        assert_eq!(response.serving_upstream.as_deref(), Some(upstream), "{tag}");
+        assert_eq!(response.cache_status, Some(CacheStatus::Miss), "{tag}");
+    }
+}
+
+#[tokio::test]
+#[serial]
 async fn test_upstream_rpc_error_returned_as_valid_response() {
     let mut mock = RpcMockBuilder::new().await;
     mock.mock_rpc_error("eth_gasPrice", -32000, "insufficient funds");

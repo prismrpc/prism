@@ -328,14 +328,14 @@ impl SmartRouter {
             .then_some(response)
     }
 
-    /// Replaces the answer to `eth_blockNumber` or to a request for the block `latest` if another
-    /// upstream has a newer block.
+    /// Replaces the answer to `eth_blockNumber` or to a request for the block `latest` or its
+    /// receipts if another upstream has a newer block.
     ///
     /// Otherwise clients would see new blocks late if the upstream that answers lags behind, and
     /// the chain would go back and forth between upstreams of different height.
     ///
-    /// The number is known. The block is requested by its number from an upstream that has it, and
-    /// the first response is kept if that fails or is too slow.
+    /// The number is known. The block, or its receipts, are requested by that number from an
+    /// upstream that has it, and the first response is kept if that fails or is too slow.
     async fn with_newest_block(
         request: &JsonRpcRequest,
         mut response: JsonRpcResponse,
