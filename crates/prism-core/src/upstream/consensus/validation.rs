@@ -112,7 +112,7 @@ fn is_same_error(a: &UpstreamError, b: &UpstreamError) -> bool {
 /// # Returns
 /// The upstream with the highest known block number, or the first upstream
 /// if no block height information is available.
-pub fn select_block_head_leader(
+pub async fn select_block_head_leader(
     upstreams: &[Arc<UpstreamEndpoint>],
     scoring_engine: &Arc<ScoringEngine>,
 ) -> Option<Arc<UpstreamEndpoint>> {
@@ -120,18 +120,28 @@ pub fn select_block_head_leader(
     let mut highest_block = 0u64;
 
     for upstream in upstreams {
-        let name = &upstream.config().name;
-        if let Some((_error_rate, _throttle_rate, _total_req, block, _avg)) =
-            scoring_engine.get_metrics(name)
-        {
-            if block > highest_block {
-                highest_block = block;
-                best_upstream = Some(upstream.clone());
-            }
+        let block = newest_block(upstream, scoring_engine).await;
+        if block > highest_block {
+            highest_block = block;
+            best_upstream = Some(upstream.clone());
         }
     }
 
     best_upstream.or_else(|| upstreams.first().cloned())
+}
+
+/// Returns the newest block that an upstream is known to have, or 0.
+///
+/// The endpoint knows about new heads, the scoring engine about the answers to all requests.
+pub(super) async fn newest_block(
+    upstream: &UpstreamEndpoint,
+    scoring_engine: &ScoringEngine,
+) -> u64 {
+    let metrics = scoring_engine.get_metrics(&upstream.config().name);
+    upstream
+        .known_height()
+        .await
+        .max(metrics.map_or(0, |(_, _, _, block, _)| block))
 }
 
 #[cfg(test)]

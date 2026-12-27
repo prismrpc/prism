@@ -23,6 +23,7 @@ use crate::{
     utils::BlockParameter,
 };
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -337,6 +338,7 @@ impl ConsensusEngine {
                 LowParticipantsBehavior::OnlyBlockHeadLeader => {
                     upstreams = self
                         .select_block_head_leader(&upstreams, scoring_engine)
+                        .await
                         .into_iter()
                         .collect();
                     only_leader = true;
@@ -399,8 +401,9 @@ impl ConsensusEngine {
             Self::record_outcome(&request, groups, false, scoring_engine);
             result
         } else {
+            let ranks = Self::ranks(&upstreams, config.dispute_behavior, scoring_engine).await;
             let result = quorum::find_consensus(answers, &config, &request.method, |name| {
-                Self::rank(name, config.dispute_behavior, scoring_engine)
+                ranks.get(name).copied().unwrap_or_default()
             })?;
             let groups = &result.metadata.response_groups;
             let is_agreed = matches!(result.metadata.selection_method, SelectionMethod::Consensus);
@@ -590,20 +593,30 @@ impl ConsensusEngine {
         outcome
     }
 
-    /// Returns how much an upstream is trusted if there is no consensus.
+    /// Returns how much each upstream is trusted if there is no consensus.
     #[allow(clippy::cast_precision_loss)]
-    fn rank(name: &str, dispute_behavior: DisputeBehavior, scoring_engine: &ScoringEngine) -> f64 {
-        match dispute_behavior {
-            DisputeBehavior::PreferBlockHeadLeader => {
-                scoring_engine.get_metrics(name).map_or(0.0, |(_, _, _, block, _)| block as f64)
-            }
-            DisputeBehavior::PreferHighestScore => {
-                scoring_engine.get_score(name).map_or(0.0, |score| score.composite_score)
-            }
-            DisputeBehavior::RejectConflicts |
-            DisputeBehavior::ReturnError |
-            DisputeBehavior::AcceptAnyValid => 0.0,
+    async fn ranks(
+        upstreams: &[Arc<UpstreamEndpoint>],
+        dispute_behavior: DisputeBehavior,
+        scoring_engine: &ScoringEngine,
+    ) -> HashMap<Arc<str>, f64> {
+        let mut ranks = HashMap::with_capacity(upstreams.len());
+        for upstream in upstreams {
+            let name = &upstream.config().name;
+            let rank = match dispute_behavior {
+                DisputeBehavior::PreferBlockHeadLeader => {
+                    validation::newest_block(upstream, scoring_engine).await as f64
+                }
+                DisputeBehavior::PreferHighestScore => {
+                    scoring_engine.get_score(name).map_or(0.0, |score| score.composite_score)
+                }
+                DisputeBehavior::RejectConflicts |
+                DisputeBehavior::ReturnError |
+                DisputeBehavior::AcceptAnyValid => 0.0,
+            };
+            ranks.insert(Arc::clone(name), rank);
         }
+        ranks
     }
 
     /// Penalizes upstreams whose answer differs from the consensus.
@@ -669,11 +682,11 @@ impl ConsensusEngine {
 
     /// Selects the upstream with the highest block number.
     #[allow(clippy::unused_self)]
-    pub(crate) fn select_block_head_leader(
+    pub(crate) async fn select_block_head_leader(
         &self,
         upstreams: &[Arc<UpstreamEndpoint>],
         scoring_engine: &Arc<ScoringEngine>,
     ) -> Option<Arc<UpstreamEndpoint>> {
-        validation::select_block_head_leader(upstreams, scoring_engine)
+        validation::select_block_head_leader(upstreams, scoring_engine).await
     }
 }

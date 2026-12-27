@@ -8,6 +8,7 @@ use prism_core::{
     upstream::{
         consensus::{
             ConsensusConfig, ConsensusEngine, ConsensusResult, DisputeBehavior, FailureBehavior,
+            LowParticipantsBehavior,
         },
         errors::UpstreamError,
         http_client::HttpClient,
@@ -797,4 +798,29 @@ async fn conflicts_are_logged_and_counted() {
     assert!(log.contains(r#"[["a"], ["b"], ["c"]]"#), "{log}");
     assert!(!log.contains("0x64") && !log.contains("127.0.0.1"), "{log}");
     assert_eq!(log.lines().count(), 1, "{log}");
+}
+
+/// Only the endpoint knows the new block, for example from a WebSocket connection.
+#[tokio::test]
+async fn the_newest_known_height_decides_a_dispute() {
+    let mined = json!({"number": "0x64", "blockNumber": "0x64"});
+    let setup = Setup::new(&answers(&[Value::Null, mined.clone()]), config()).await;
+    setup.scoring.record_block_number("a", 90).await;
+    setup.scoring.record_block_number("b", 80).await;
+    let latest =
+        JsonRpcRequest::new("eth_getBlockByNumber", Some(json!(["latest", false])), json!(1));
+    setup.upstreams[1].send_request(&latest).await.unwrap();
+
+    let result = setup.query(receipt()).await.expect("answer of the leader");
+    assert_eq!(result.response.result, Some(mined.clone()));
+
+    let config = ConsensusConfig {
+        max_count: 3,
+        min_count: 3,
+        low_participants_behavior: LowParticipantsBehavior::OnlyBlockHeadLeader,
+        ..config()
+    };
+    setup.engine.update_config(config).await;
+    let result = setup.query(receipt()).await.expect("answer of the leader");
+    assert_eq!(result.response.result, Some(mined));
 }

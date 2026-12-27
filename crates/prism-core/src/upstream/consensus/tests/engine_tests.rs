@@ -1201,7 +1201,7 @@ async fn test_block_head_leader_selection_with_no_metrics() {
     // HTTP client mocking, which is out of scope for unit tests
 
     // The function should handle empty upstreams gracefully
-    let leader = engine.select_block_head_leader(&[], &scoring_engine);
+    let leader = engine.select_block_head_leader(&[], &scoring_engine).await;
     assert!(leader.is_none()); // Empty list returns None
 }
 
