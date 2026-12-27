@@ -17,7 +17,7 @@ use crate::admin::{
     types::{
         BulkHealthCheckResponse, CircuitBreakerMetrics, CircuitBreakerState, HealthCheckResult,
         HealthHistoryEntry, LatencyDataPoint, RequestMethodData, SuccessResponse, TimeRangeQuery,
-        Upstream, UpstreamMetrics, UpstreamRequestDistribution, UpstreamResponse,
+        Upstream, UpstreamCalls, UpstreamMetrics, UpstreamRequestDistribution, UpstreamResponse,
         UpstreamScoringFactor, UpstreamStatus,
     },
     AdminState,
@@ -201,6 +201,12 @@ fn id_of(upstreams: &UpstreamManager, upstream: &UpstreamEndpoint) -> String {
         .map_or_else(|| name.to_string(), |upstream| upstream.id)
 }
 
+/// Returns how many calls were sent to the upstream with this name since the start.
+fn calls_to(upstreams: &UpstreamManager, name: &str) -> UpstreamCalls {
+    let calls = upstreams.get_http_client().calls().of_upstream(name);
+    UpstreamCalls { client: calls.client, internal: calls.internal }
+}
+
 /// Describes an active upstream with its current metrics.
 async fn describe_upstream(state: &AdminState, upstream: &UpstreamEndpoint) -> Upstream {
     let manager = state.proxy_engine.get_upstream_manager();
@@ -234,14 +240,20 @@ async fn describe_upstream(state: &AdminState, upstream: &UpstreamEndpoint) -> U
         throttle_rate: extracted_metrics.throttle_rate,
         block_lag,
         requests_handled: extracted_metrics.requests_handled,
+        calls: calls_to(manager, &config.name),
         weight: upstream.weight(),
         ws_connected: upstream.is_websocket_connected(),
     }
 }
 
-/// Describes a dynamic upstream that is disabled, and therefore has no metrics.
-fn describe_disabled_upstream(upstream: DynamicUpstreamConfig) -> Upstream {
+/// Describes a dynamic upstream that is disabled, and therefore has no metrics except for the calls
+/// that it got before.
+fn describe_disabled_upstream(
+    manager: &UpstreamManager,
+    upstream: DynamicUpstreamConfig,
+) -> Upstream {
     Upstream {
+        calls: calls_to(manager, &upstream.name),
         id: upstream.id,
         name: upstream.name,
         url: mask_url(&upstream.url),
@@ -277,7 +289,7 @@ pub async fn list_upstreams(State(state): State<AdminState>) -> impl IntoRespons
         result.push(describe_upstream(&state, upstream).await);
     }
     let disabled = manager.list_dynamic_upstreams().into_iter().filter(|u| !u.enabled);
-    result.extend(disabled.map(describe_disabled_upstream));
+    result.extend(disabled.map(|u| describe_disabled_upstream(manager, u)));
 
     Json(result)
 }
@@ -306,7 +318,7 @@ pub async fn get_upstream(
         .and_then(|name| manager.get_dynamic_registry().get_by_name(&name))
         .filter(|upstream| !upstream.enabled);
     if let Some(upstream) = disabled {
-        return Ok(Json(describe_disabled_upstream(upstream)));
+        return Ok(Json(describe_disabled_upstream(manager, upstream)));
     }
 
     let upstream = find_upstream(manager, &id)?;

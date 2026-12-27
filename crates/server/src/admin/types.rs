@@ -131,8 +131,19 @@ pub struct Upstream {
     pub throttle_rate: f64,
     pub block_lag: i64,
     pub requests_handled: u64,
+    pub calls: UpstreamCalls,
     pub weight: u32,
     pub ws_connected: bool,
+}
+
+/// Calls that Prism has sent to an upstream since it started, including every repeated attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct UpstreamCalls {
+    /// To answer requests of clients. Includes hedging, consensus and retries.
+    pub client: u64,
+    /// For Prism itself: health checks, checks of the block height, and new blocks for the cache.
+    pub internal: u64,
 }
 
 /// Upstream scoring factor breakdown.

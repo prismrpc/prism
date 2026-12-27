@@ -238,6 +238,7 @@ async fn add_security_headers(mut response: Response) -> Response {
         types::UpdateServerSettingsRequest,
         types::UpdateSettingsResponse,
         types::Upstream,
+        types::UpstreamCalls,
         types::UpstreamStatus,
         types::CircuitBreakerState,
         types::UpstreamMetrics,
