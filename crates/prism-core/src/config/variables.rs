@@ -179,18 +179,23 @@ impl Replaced {
     /// Hides the values of variables in an error, which can quote a setting that has the wrong
     /// type.
     pub(super) fn hide_in(&self, error: ConfigError) -> ConfigError {
-        let original = error.to_string();
-        let mut hidden = original.clone();
+        let mut forms = Vec::new();
         for ReplacedText { text, shown } in &self.0 {
-            // Some errors escape the text, and those about booleans have it in lowercase
-            let mut forms = vec![text.clone(), text.to_lowercase()];
-            forms.extend([text, &forms[1]].map(|text| text.escape_debug().to_string()));
-            forms.sort();
-            forms.dedup();
-            for form in forms {
-                hidden = replace_word(&hidden, &form, shown);
+            // Some errors have the text as `{:?}`, and those about booleans have it in lowercase
+            for text in [text.clone(), text.to_lowercase()] {
+                // Not the same as `escape_debug`, which also escapes single quotes
+                let quoted = format!("{text:?}");
+                forms.push((quoted[1..quoted.len() - 1].to_string(), shown));
+                forms.push((text, shown));
             }
         }
+        // A text can be a part of a longer one, whose rest would stay visible
+        forms.sort_by_key(|(form, _)| std::cmp::Reverse(form.len()));
+
+        let original = error.to_string();
+        let hidden = forms
+            .iter()
+            .fold(original.clone(), |message, (form, shown)| replace_word(&message, form, shown));
         if hidden == original {
             error
         } else {
@@ -238,6 +243,7 @@ mod tests {
             "HOST" => "node",
             "PORT" => "8545",
             "SYNTAX" => "a\"\nb = ${KEY}",
+            "QUOTES" => "Pa'ss\"wd",
             "EMPTY" => "",
             "SPACE" => " \n",
             #[cfg(unix)]
@@ -350,7 +356,7 @@ mod tests {
         for setting in
             ["server.bind_port", "auth.enabled", "consensus.dispute_behavior", "scoring.weights"]
         {
-            for (name, value) in [("KEY", "short"), ("SYNTAX", "b = ")] {
+            for (name, value) in [("KEY", "short"), ("SYNTAX", "b = "), ("QUOTES", "a'ss")] {
                 let (file, replaced) =
                     replace_in_toml(&format!("{setting} = '${{{name}}}'")).unwrap();
                 let error = file.try_deserialize::<AppConfig>().unwrap_err();
@@ -361,6 +367,15 @@ mod tests {
                 assert!(!hidden.contains(value), "{hidden}");
             }
         }
+
+        let (file, replaced) = replace_in_toml(
+            "[[upstreams.providers]]\nname = '${HOST}'\nchain_id = 1\nhttps_url = ''\n\
+             [[upstreams.providers]]\nchain_id = '${HOST}-${KEY}'",
+        )
+        .unwrap();
+        let error = replaced.hide_in(file.try_deserialize::<AppConfig>().unwrap_err()).to_string();
+        assert!(error.contains("\"${HOST}-${KEY}\""), "{error}");
+
         assert_eq!(
             replace_word("invalid \"a\" for `a_b`, a", "a", "${X}"),
             "invalid \"${X}\" for `a_b`, ${X}"
