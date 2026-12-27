@@ -87,6 +87,18 @@ An upstream that lags behind or lacks old data answers `null` for blocks, transa
 
 Tags and blocks above the known chain tip are not looked up twice. With consensus, the setting for empty answers applies instead.
 
+### Newest Block
+
+**Location**: `raise_block_number()` in `router/mod.rs`
+
+The answer to `eth_blockNumber` is raised to the newest block that a healthy upstream is known to have, from health checks, WebSocket notifications and earlier answers. Otherwise clients would see new blocks late if the upstream that answers lags behind, and the number would go back and forth between upstreams of different height. Requests for that block then go to an upstream that has it.
+
+- The number is never raised above the chain tip, so it goes down with a reorg as soon as Prism has noticed the reorg
+- A block that only an unhealthy upstream has does not count
+- No additional request is sent
+- With consensus for `eth_blockNumber`, its result is not changed
+- `eth_getBlockByNumber` with `latest` still returns the newest block of the upstream that answers
+
 ### Transactions
 
 **Location**: `router/transactions.rs`

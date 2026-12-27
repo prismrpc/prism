@@ -12,6 +12,10 @@ target/
 **/*.rs.bk
 *.pdb
 
+# Admin UI (built in the image)
+ui/node_modules/
+ui/dist/
+
 # IDE and editor
 .vscode/
 .idea/

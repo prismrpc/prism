@@ -12,12 +12,19 @@ pub mod logging;
 pub mod prometheus;
 pub mod rate_limit;
 pub mod types;
+pub mod ui;
 
 use std::{sync::Arc, time::Instant};
 
 use axum::{
-    http::HeaderMap,
+    http::{
+        header::{
+            CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+        },
+        HeaderMap, HeaderValue,
+    },
     middleware as axum_middleware,
+    response::Response,
     routing::{get, post, put},
     Router,
 };
@@ -85,6 +92,7 @@ impl AdminState {
         let prometheus_client = config.admin.prometheus_url.as_ref().and_then(|url| {
             match prometheus::PrometheusClient::new(url) {
                 Ok(client) => {
+                    let client = client.with_labels(&config.admin.prometheus_labels);
                     tracing::info!(
                         "initialized Prometheus client for {}",
                         prism_core::utils::mask_url(url)
@@ -131,6 +139,20 @@ impl AdminState {
 #[must_use]
 pub fn get_correlation_id(headers: &HeaderMap) -> Option<String> {
     headers.get("x-request-id").and_then(|v| v.to_str().ok()).map(String::from)
+}
+
+/// Tells browsers not to show the admin server in a frame of another website, and not to guess the
+/// type of an answer.
+async fn add_security_headers(mut response: Response) -> Response {
+    let headers = response.headers_mut();
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    // The UI has a stricter one
+    headers
+        .entry(CONTENT_SECURITY_POLICY)
+        .or_insert(HeaderValue::from_static("frame-ancestors 'none'"));
+    response
 }
 
 /// `OpenAPI` documentation for the Prism Admin API.
@@ -296,7 +318,7 @@ pub fn get_correlation_id(headers: &HeaderMap) -> Option<String> {
 )]
 pub struct ApiDoc;
 
-/// Creates the admin API router with all endpoints.
+/// Creates the router of the admin server, with all endpoints of the API and the UI.
 #[allow(clippy::too_many_lines)]
 pub fn create_admin_router(state: AdminState) -> Router {
     // Create admin auth state for the unified auth middleware
@@ -435,10 +457,18 @@ pub fn create_admin_router(state: AdminState) -> Router {
         router
     };
 
-    router
+    let ui_enabled = state.config.admin.ui_enabled;
+    let router = router
         .merge(
             SwaggerUi::new("/admin/swagger-ui")
                 .url("/admin/api-docs/openapi.json", ApiDoc::openapi()),
         )
-        .with_state(state)
+        .with_state(state);
+
+    let router = if ui_enabled {
+        router.merge(ui::router(ui::FILES))
+    } else {
+        router
+    };
+    router.layer(axum_middleware::map_response(add_security_headers))
 }

@@ -747,6 +747,13 @@ impl UpstreamEndpoint {
                 .is_some_and(|latest| block_number <= latest)
     }
 
+    /// Returns the highest block for which [`Self::can_serve_block`] is `true`, or 0 if no block of
+    /// the upstream is known.
+    pub(super) async fn known_height(&self) -> u64 {
+        let checked = self.health.read().await.latest_block.unwrap_or(0);
+        checked.max(self.height.load(Ordering::Relaxed))
+    }
+
     /// Like [`Self::can_serve_block`], but asks the upstream if it is not known to have the block.
     ///
     /// The health checks run too rarely to know about the newest blocks. An upstream is not asked

@@ -110,13 +110,19 @@ else
         RETRY=$((RETRY + 1))
     done
 
+    # Geth keeps restoring the connection to a static node. With a bootnode, a node that lost the
+    # sealer, which is its only peer, stayed behind.
+    CONFIG_FILE="/tmp/geth.toml"
+    : > "$CONFIG_FILE"
     if [ -f /sealer-enode/enode ]; then
         SEALER_ENODE=$(cat /sealer-enode/enode)
         echo "Sealer enode: $SEALER_ENODE"
-        BOOTNODE="enode://${SEALER_ENODE}@172.28.0.10:30303"
+        cat > "$CONFIG_FILE" << EOF
+[Node.P2P]
+StaticNodes = ["enode://${SEALER_ENODE}@172.28.0.10:30303"]
+EOF
     else
-        echo "Warning: Sealer enode not found, starting without bootnode"
-        BOOTNODE=""
+        echo "Warning: Sealer enode not found, starting without a peer"
     fi
 
     # Determine IP based on container
@@ -124,55 +130,29 @@ else
     echo "My IP: $MY_IP"
 
     echo "Starting RPC node..."
-    if [ -n "$BOOTNODE" ]; then
-        exec geth \
-            --networkid 1337 \
-            --datadir "$DATA_DIR" \
-            --http \
-            --http.addr 0.0.0.0 \
-            --http.port 8545 \
-            --http.api eth,net,web3,txpool,debug \
-            --http.corsdomain '*' \
-            --http.vhosts '*' \
-            --ws \
-            --ws.addr 0.0.0.0 \
-            --ws.port 8546 \
-            --ws.api eth,net,web3,txpool \
-            --ws.origins '*' \
-            --authrpc.port 8551 \
-            --authrpc.addr 0.0.0.0 \
-            --authrpc.vhosts '*' \
-            --port 30303 \
-            --nat extip:$MY_IP \
-            --netrestrict 172.28.0.0/16 \
-            --bootnodes "$BOOTNODE" \
-            --syncmode full \
-            --gcmode archive \
-            --verbosity 3
-    else
-        exec geth \
-            --networkid 1337 \
-            --datadir "$DATA_DIR" \
-            --http \
-            --http.addr 0.0.0.0 \
-            --http.port 8545 \
-            --http.api eth,net,web3,txpool,debug \
-            --http.corsdomain '*' \
-            --http.vhosts '*' \
-            --ws \
-            --ws.addr 0.0.0.0 \
-            --ws.port 8546 \
-            --ws.api eth,net,web3,txpool \
-            --ws.origins '*' \
-            --authrpc.port 8551 \
-            --authrpc.addr 0.0.0.0 \
-            --authrpc.vhosts '*' \
-            --port 30303 \
-            --nat extip:$MY_IP \
-            --netrestrict 172.28.0.0/16 \
-            --nodiscover \
-            --syncmode full \
-            --gcmode archive \
-            --verbosity 3
-    fi
+    exec geth \
+        --config "$CONFIG_FILE" \
+        --networkid 1337 \
+        --datadir "$DATA_DIR" \
+        --http \
+        --http.addr 0.0.0.0 \
+        --http.port 8545 \
+        --http.api eth,net,web3,txpool,debug \
+        --http.corsdomain '*' \
+        --http.vhosts '*' \
+        --ws \
+        --ws.addr 0.0.0.0 \
+        --ws.port 8546 \
+        --ws.api eth,net,web3,txpool \
+        --ws.origins '*' \
+        --authrpc.port 8551 \
+        --authrpc.addr 0.0.0.0 \
+        --authrpc.vhosts '*' \
+        --port 30303 \
+        --nat extip:$MY_IP \
+        --netrestrict 172.28.0.0/16 \
+        --nodiscover \
+        --syncmode full \
+        --gcmode archive \
+        --verbosity 3
 fi
