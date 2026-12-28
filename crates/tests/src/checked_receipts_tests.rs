@@ -1,5 +1,6 @@
 //! Integration tests for single receipts and logs that are compared with the receipts of the block.
 
+use crate::manager_builder;
 use axum::{routing::post, Json, Router};
 use prism_core::{
     alerts::AlertManager,
@@ -8,7 +9,7 @@ use prism_core::{
     metrics::MetricsCollector,
     proxy::ProxyEngine,
     types::{JsonRpcRequest, UpstreamConfig},
-    upstream::{UpstreamManager, UpstreamManagerBuilder},
+    upstream::UpstreamManager,
     utils::hex_buffer::format_hash32,
     verification::{block_hash, VerificationConfig},
 };
@@ -183,7 +184,7 @@ impl Setup {
         let state = Arc::new(ChainState::new());
         let _ = state.update_tip_simple(TIP).await;
         let cache = CacheManager::new(&CacheManagerConfig::default(), state.clone()).unwrap();
-        let builder = UpstreamManagerBuilder::new().verification_config(config);
+        let builder = manager_builder().verification_config(config);
         let upstreams = Arc::new(builder.chain_state(state).build().unwrap());
         let requests = Arc::<Mutex<BTreeMap<String, usize>>>::default();
         for (index, (change, has_fork)) in providers.into_iter().enumerate() {

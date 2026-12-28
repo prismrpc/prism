@@ -130,13 +130,13 @@ Server binding configuration and request handling parameters.
 **Fields:**
 - `bind_address: String` - IP address to bind the server to (default: "127.0.0.1")
 - `bind_port: u16` - Port number for HTTP server (default: 3030)
-- `max_concurrent_requests: usize` - Maximum simultaneous requests (default: 100)
+- `max_concurrent_requests: usize` - Maximum simultaneous requests to providers (default: 1000)
 - `request_timeout_seconds: u64` - Time until a request is answered with an error, in seconds (default: 90)
 
 **Default Values (Lines 220-228 in `crates/prism-core/src/config/mod.rs`):**
 - `bind_address`: "127.0.0.1" (localhost only)
 - `bind_port`: 3030
-- `max_concurrent_requests`: 100
+- `max_concurrent_requests`: 1000
 - `request_timeout_seconds`: 90 seconds
 
 **Functionality:**
@@ -1345,7 +1345,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 | `environment` | "development" | String |
 | `server.bind_address` | "127.0.0.1" | String |
 | `server.bind_port` | 3030 | u16 |
-| `server.max_concurrent_requests` | 100 | usize |
+| `server.max_concurrent_requests` | 1000 | usize |
 | `server.request_timeout_seconds` | 90 | u64 |
 | `upstreams.max_response_size_mb` | 512 | usize |
 | `upstreams.providers[].weight` | 1 | u32 |

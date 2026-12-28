@@ -1219,13 +1219,13 @@ match manager.send_request_auto(&request).await {
 
 The `send_request_auto()` method intelligently selects the routing strategy:
 
-**With Hedging Enabled** (`hedging_enabled: true` in config):
+**With Hedging Enabled** (default):
 - Sends requests to multiple upstreams simultaneously
 - Returns first successful response
 - Provides lowest latency at cost of more upstream requests
 - Best for: Latency-critical applications, read-heavy workloads
 
-**Without Hedging** (default):
+**Without Hedging** (`enabled = false` in `[hedging]`):
 - Uses response-time-aware selection via `LoadBalancer::get_next_healthy_by_response_time()`
 - Routes to fastest upstream based on historical performance
 - More efficient use of upstream capacity

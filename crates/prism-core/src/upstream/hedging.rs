@@ -74,8 +74,8 @@ async fn sleep_or_never(delay: Option<Duration>) {
 /// Configuration for hedged request execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HedgeConfig {
-    /// Whether hedging is enabled
-    #[serde(default)]
+    /// Whether hedging is enabled (default: true)
+    #[serde(default = "default_enabled")]
     pub enabled: bool,
 
     /// Latency percentile to use as hedge trigger (0.0-1.0, default: 0.95)
@@ -86,13 +86,18 @@ pub struct HedgeConfig {
     #[serde(default = "default_min_delay_ms")]
     pub min_delay_ms: u64,
 
-    /// Maximum delay before issuing hedged request in milliseconds (default: 2000)
+    /// Maximum delay before issuing hedged request in milliseconds (default: 2000). Also the delay
+    /// while nothing is known about the latency of an upstream
     #[serde(default = "default_max_delay_ms")]
     pub max_delay_ms: u64,
 
     /// Maximum parallel requests including primary (default: 2)
     #[serde(default = "default_max_parallel")]
     pub max_parallel: usize,
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 fn default_latency_quantile() -> f64 {
@@ -114,7 +119,7 @@ fn default_max_parallel() -> usize {
 impl Default for HedgeConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: default_enabled(),
             latency_quantile: default_latency_quantile(),
             min_delay_ms: default_min_delay_ms(),
             max_delay_ms: default_max_delay_ms(),
@@ -256,10 +261,13 @@ impl HedgeExecutor {
         }
 
         let max_parallel = config.max_parallel.max(1);
-        let delay = self.calculate_hedge_delay(&primary.config().name).filter(|_| max_parallel > 1);
+        let delay = (max_parallel > 1).then(|| {
+            // An upstream can hang before anything is known about its latency
+            self.calculate_hedge_delay(&primary.config().name)
+                .unwrap_or(Duration::from_millis(config.max_delay_ms))
+        });
         match delay {
             Some(delay) => record_hedge_delay(&primary.config().name, delay),
-            None if max_parallel > 1 => record_hedge_skip("insufficient_data"),
             None => record_hedge_skip("max_parallel"),
         }
         debug!(
@@ -418,7 +426,7 @@ mod tests {
     fn test_hedge_config_defaults() {
         let config = HedgeConfig::default();
 
-        assert!(!config.enabled);
+        assert!(config.enabled);
         assert_eq!(config.latency_quantile, 0.95);
         assert_eq!(config.min_delay_ms, 50);
         assert_eq!(config.max_delay_ms, 2000);

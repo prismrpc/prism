@@ -359,7 +359,7 @@ mod tests {
     use crate::{
         chain::ChainState,
         types::UpstreamConfig,
-        upstream::{UpstreamManager, UpstreamManagerBuilder},
+        upstream::{HedgeConfig, UpstreamManager, UpstreamManagerBuilder},
         verification::{
             state::tests::{address, slot, state, TestState},
             VerificationConfig,
@@ -482,6 +482,8 @@ mod tests {
         let manager = UpstreamManagerBuilder::new()
             .chain_state(chain_state)
             .verification_config(config)
+            // Tests count the requests, so a slow machine must not cause a hedged one
+            .hedge_config(HedgeConfig { enabled: false, ..HedgeConfig::default() })
             .build()
             .unwrap();
         for (name, server) in providers {
