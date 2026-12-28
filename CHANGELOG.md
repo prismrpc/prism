@@ -55,6 +55,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * With `[scoring]`, one provider got nearly all requests for the first minutes, and new providers got none, until the health checks had collected `min_samples` answers. The fastest one is now used until there are scores, and providers without a score get a share of the requests
 * With `[hedging]`, errors and long waiting times of a provider were missing in its statistics, or counted for the backup that answered instead
 * `rpc_health_check_duration_seconds` had the duration of the last request instead of the health check. It now has the real one, and nothing if the provider was not asked
+* The memory shown for the log cache only had its indexes, and not the logs, which need much more. The admin UI and API now show both. The maximum is gone, because all logs of the newest `retain_blocks` blocks are kept, however many there are
+* Charts for 7 days and longer only had 5 minutes of every hour, so they did not show what happened in the other 55. Each point is now the average since the one before
+* The hit rate of the block cache also counted Prism's own lookups for new blocks as misses, so it was far too low with few requests. Requests for full transactions counted as hits if only the block was cached. Now it only has what clients requested, and whether the cache could answer it
 
 ## [Released]
 

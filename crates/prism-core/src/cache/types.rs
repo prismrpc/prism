@@ -305,6 +305,13 @@ impl LogRecord {
         }
     }
 
+    /// Returns how many bytes this log takes in memory.
+    #[must_use]
+    pub fn memory_size(&self) -> usize {
+        let extra = self.extra.0.as_deref().map_or(0, str::len);
+        std::mem::size_of::<Self>() + self.data.capacity() + extra
+    }
+
     #[must_use]
     pub fn topic(&self, index: usize) -> Option<&[u8; 32]> {
         if index < 4 {
@@ -585,6 +592,8 @@ pub struct CacheStats {
     pub exact_result_count: usize,
     pub total_log_ids_cached: usize,
     pub bitmap_memory_usage: usize,
+    /// About how many bytes the logs take, without the indexes in `bitmap_memory_usage`.
+    pub log_store_memory: usize,
     pub hot_window_size: usize,
 
     // Hit/miss tracking for block cache

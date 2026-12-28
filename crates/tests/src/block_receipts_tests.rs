@@ -444,3 +444,28 @@ async fn an_answer_from_before_a_reorg_is_not_cached() {
     call.await.unwrap().unwrap();
     assert!(setup.cache.get_receipt(&[1; 32]).is_none(), "blocks were invalidated meanwhile");
 }
+
+#[tokio::test]
+async fn hit_rate_of_blocks_is_about_what_clients_requested() {
+    let setup = Setup::new(block(BLOCK, &[1]), json!([])).await;
+    let counts = || {
+        let blocks = &setup.cache.block_cache;
+        (blocks.hit_count(), blocks.miss_count())
+    };
+
+    // As for each new block from a WebSocket
+    drop(setup.cache.try_begin_fetch(100).expect("not cached yet"));
+    assert_eq!(counts(), (0, 0));
+
+    let request = |full: bool| setup.call("eth_getBlockByNumber", json!(["0x64", full]));
+    assert_eq!(request(false).await.1, MISS);
+    assert_eq!(counts(), (0, 1));
+    assert!(setup.cache.try_begin_fetch(100).is_none(), "cached");
+    assert_eq!(request(false).await.1, FULL);
+    assert_eq!(setup.call("eth_getBlockByHash", json!([hash(BLOCK), false])).await.1, FULL);
+    assert_eq!(counts(), (2, 1));
+
+    // Only the hashes of the transactions are in the cache
+    assert_eq!(request(true).await.1, MISS);
+    assert_eq!(counts(), (2, 2));
+}

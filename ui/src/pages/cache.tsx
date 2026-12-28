@@ -108,7 +108,7 @@ export function Cache() {
           {(data) => (
             <Facts
               items={[
-                ["Kept blocks", `The newest ${count(data.retainBlocks)}`],
+                ["Kept blocks", `The newest ${count(data.retainBlocks)}, with all their logs. Fewer blocks need less memory for logs`],
                 ["Old entries are removed", `Every ${duration(data.cleanupInterval)}`],
               ]}
             />

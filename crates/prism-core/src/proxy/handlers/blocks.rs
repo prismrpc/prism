@@ -113,6 +113,7 @@ impl BlocksHandler {
         if let Some(block_json) = cached.and_then(|block| self.block_from_cache(&block, params)) {
             debug!(block_number = block_number, "block cache hit");
             self.ctx.metrics_collector.record_cache_hit("eth_getBlockByNumber");
+            self.ctx.cache_manager.block_cache.record_request(true);
 
             return Ok(JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION_COW,
@@ -127,6 +128,7 @@ impl BlocksHandler {
 
         debug!(block_number = block_number, "block cache miss, fetching from upstream");
         self.ctx.metrics_collector.record_cache_miss("eth_getBlockByNumber");
+        self.ctx.cache_manager.block_cache.record_request(false);
 
         let snapshot = self.ctx.cache_manager.log_cache.snapshot();
         let response = self.ctx.forward_to_upstream(&request).await?;
@@ -173,6 +175,7 @@ impl BlocksHandler {
         if let Some(block_json) = cached.and_then(|block| self.block_from_cache(&block, params)) {
             debug!(block_hash = block_hash, "block cache hit");
             self.ctx.metrics_collector.record_cache_hit("eth_getBlockByHash");
+            self.ctx.cache_manager.block_cache.record_request(true);
 
             return Ok(JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION_COW,
@@ -187,6 +190,7 @@ impl BlocksHandler {
 
         debug!(block_hash = block_hash, "block cache miss, fetching from upstream");
         self.ctx.metrics_collector.record_cache_miss("eth_getBlockByHash");
+        self.ctx.cache_manager.block_cache.record_request(false);
 
         let snapshot = self.ctx.cache_manager.log_cache.snapshot();
         let response = self.ctx.forward_to_upstream(&request).await?;
