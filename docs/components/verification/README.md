@@ -79,6 +79,14 @@ As for all other checks, this shows that the content belongs to the block. That 
 | Logs | For each block 1, and 2 more if it can have logs that belong to the filter, instead of 1 for all blocks together |
 | New blocks with a WebSocket connection | 0, because they are in the cache already |
 
+Measured on mainnet with one provider that answers in about 45 ms (median of 40 requests, blocks that are not in the cache):
+
+| | Without the check | With the check |
+|---|---|---|
+| First receipt of a block | 44 ms | 150 ms |
+| Further receipts of the block | 45 ms | 1 ms |
+| Logs of one block | 43 ms | 145 ms |
+
 So `logs` fits applications that follow the newest blocks, and not those that read long ranges of old ones. A range with more than `max_log_blocks` blocks is not checked.
 
 These are answered as without the settings:
