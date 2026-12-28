@@ -95,6 +95,7 @@ fn answer(request: &Value) -> Value {
         }
     };
     match request["method"].as_str().unwrap() {
+        "eth_getBlockByNumber" | ALL_RECEIPTS if number() > TIP => Value::Null,
         "eth_blockNumber" => json!(hex(TIP)),
         RECEIPT if params[0] == receipt()["transactionHash"] => receipt(),
         "eth_getBlockByNumber" | "eth_getBlockByHash" => {
@@ -381,5 +382,122 @@ async fn test_other_log_requests_are_answered_as_usual_and_not_cached() {
         let range = json!({"fromBlock": hex(BLOCK), "toBlock": hex(BLOCK)});
         assert_eq!(setup.logs(range).await.unwrap(), unchecked);
         assert_eq!(setup.take_requests()[LOGS], 1);
+    }
+}
+
+/// Says that the transaction is in a block that nobody has.
+fn missing_block(method: &str, result: &mut Value) {
+    wrong_receipt(method, result);
+    if method == RECEIPT {
+        result["blockNumber"] = json!("0xffffffff");
+    }
+}
+
+fn without_block_number(method: &str, result: &mut Value) {
+    wrong_receipt(method, result);
+    if method == RECEIPT {
+        result["blockNumber"] = Value::Null;
+    }
+}
+
+/// Changes all receipts, and adds something so that nobody can check them.
+fn unknown_field_in_receipts(method: &str, result: &mut Value) {
+    wrong_receipts(method, result);
+    if method == ALL_RECEIPTS && result[0].is_object() {
+        result[0]["unknown"] = json!("0x1");
+    }
+}
+
+fn unknown_field_in_block(method: &str, result: &mut Value) {
+    wrong_receipts(method, result);
+    if method.starts_with("eth_getBlockBy") && result.is_object() {
+        result["unknown"] = json!("0x1");
+    }
+}
+
+/// Changes fields that no hash covers.
+fn wrong_gas(method: &str, result: &mut Value) {
+    if method == ALL_RECEIPTS && result[0].is_object() {
+        result[0]["gasUsed"] = json!("0x1");
+        result[0]["effectiveGasPrice"] = json!("0x1");
+    }
+}
+
+#[tokio::test]
+async fn test_a_provider_cannot_avoid_the_check_of_a_receipt() {
+    let changes: [Change; 4] =
+        [missing_block, without_block_number, unknown_field_in_receipts, unknown_field_in_block];
+    for (index, change) in changes.into_iter().enumerate() {
+        let setup = Setup::new(with_receipts(), &[change, honest]).await;
+        assert_same(&setup.receipt().await.unwrap(), &receipt());
+        assert_eq!(setup.receipt().await.unwrap()["status"], receipt()["status"], "{index}");
+    }
+    // Nobody has the block, so this is not a receipt that just cannot be checked
+    for change in [missing_block as Change, without_block_number] {
+        let setup = Setup::new(with_receipts(), &[change]).await;
+        assert!(setup.receipt().await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn test_a_provider_cannot_avoid_the_check_of_logs() {
+    for change in [unknown_field_in_receipts as Change, unknown_field_in_block] {
+        let setup = Setup::new(with_logs(), &[change, honest]).await;
+        let range = json!({"fromBlock": hex(BLOCK), "toBlock": hex(BLOCK)});
+        let found = setup.logs(range).await.unwrap();
+        let (found, expected) = (found.as_array().unwrap(), logs_of(BLOCK));
+        assert_eq!(found.len(), expected.len());
+        for (found, expected) in found.iter().zip(&expected) {
+            assert_same(found, expected);
+        }
+        assert!(!setup.take_requests().contains_key(LOGS));
+    }
+}
+
+#[tokio::test]
+async fn test_fields_without_a_hash_come_from_a_provider_that_has_them_right() {
+    let first = data(BLOCK).1[0].clone();
+    let params = json!([first["transactionHash"]]);
+    let only_first: Change = |method, result| {
+        if method == RECEIPT {
+            *result = data(BLOCK).1[0].clone();
+        }
+    };
+    let both: Change = |method, result| {
+        wrong_gas(method, result);
+        if method == RECEIPT {
+            *result = data(BLOCK).1[0].clone();
+        }
+    };
+    let setup = Setup::new(with_receipts(), &[both, only_first]).await;
+    for _ in 0..2 {
+        let found = setup.call(RECEIPT, params.clone()).await.unwrap();
+        assert_eq!(found["gasUsed"], first["gasUsed"]);
+        assert_eq!(found["effectiveGasPrice"], first["effectiveGasPrice"]);
+    }
+    // If nobody has them right, this is not better than what the first provider sent
+    let setup = Setup::new(with_receipts(), &[both]).await;
+    let found = setup.call(RECEIPT, params).await.unwrap();
+    assert_eq!(found["gasUsed"], first["gasUsed"]);
+}
+
+#[tokio::test]
+async fn test_a_receipt_in_another_form_is_not_wrong() {
+    let changes: [Change; 2] = [
+        |method, result| {
+            if method == RECEIPT {
+                result["l1Fee"] = json!("0x1");
+            }
+        },
+        |method, result| {
+            if method == RECEIPT {
+                result.as_object_mut().unwrap().remove("logsBloom");
+            }
+        },
+    ];
+    for change in changes {
+        let setup = Setup::new(with_receipts(), &[change, honest]).await;
+        assert_same(&setup.receipt().await.unwrap(), &receipt());
+        assert!(!setup.is_avoided(0));
     }
 }

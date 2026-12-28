@@ -39,7 +39,7 @@ Not checked in the answers below:
 - If a block has uncles, only their existence is compared, and a difference is only counted
 - Fields that no hash covers: `size`, `totalDifficulty`, `blobGasPrice`, and additional fields of BNB Smart Chain (`milliTimestamp`), Base (`timestampMs`), Sonic (`epoch`, `timestampNano`) and Arbitrum (`l1BlockNumber`, `sendCount`, `sendRoot`)
 - Fields that can be calculated, but that client software fills in different ways: `gasPrice`, `effectiveGasPrice`, `gasUsed` and `blobGasUsed` of a receipt, `logIndex`, `removed`, `blockTimestamp`, and the chain ID, the parity and the signers that are repeated in a transaction. Differences are only counted, so a changed value is returned and cached
-- `contractAddress` if the transaction failed or if it is missing
+- `contractAddress` if the transaction failed, or if it is missing
 - `from`, `to`, `transactionHash` and `contractAddress` of receipts, if Prism has not checked the block with full transactions before
 - Position and `gasPrice` of a single transaction, if its block is not known
 - Fields that the answer does not have
@@ -67,9 +67,11 @@ logs = true            # Default: false
 max_log_blocks = 100   # Default
 ```
 
-**`receipts`**: for `eth_getTransactionReceipt`, Prism also requests the block and all of its receipts, compares them, and returns the receipt from there. If a provider sent another one, it gets a worse score, and for a minute it is only asked if there is no other one. If nobody has receipts that match, or the block does not contain the transaction, the client gets an error.
+**`receipts`**: for `eth_getTransactionReceipt`, Prism also requests the block and all of its receipts, compares them, and returns the receipt from there. If a provider sent another one, it gets a worse score, and for a minute it is only asked if there is no other one. If nobody has receipts that match, or nobody has a block that contains the transaction, the client gets an error.
 
 **`logs`**: for `eth_getLogs`, Prism does not ask for the logs. It requests the header of each block, which says if the block can have such logs. If so, it requests the block and its receipts, compares them, and takes the logs from there. So no log can be changed, invented or left out. If the receipts do not match, the client gets an error.
+
+If an answer cannot be checked, for example because of an unknown field, up to two other providers are asked. So a single provider cannot avoid the check. This also applies to `gasUsed`, `effectiveGasPrice`, `blobGasUsed` and `blockTimestamp`: no hash covers them, but Prism calculates them, and prefers a provider that has them right.
 
 As for all other checks, this shows that the content belongs to the block. That the block is part of the chain needs the [light client](../light-client/README.md) or [consensus](../consensus/README.md).
 
@@ -93,10 +95,14 @@ These are answered as without the settings:
 
 - A transaction without a receipt. There is nothing to compare, so a provider can still say that a transaction does not exist
 - Logs of more than `max_log_blocks` blocks, of blocks that Prism does not know yet, or with the tags `pending`, `safe` and `finalized`
-- Blocks with something that Prism does not know, for example a new type of transactions
+- Blocks with something that Prism does not know, for example a new type of transactions, or with a missing or wrong field that no hash covers, if up to three providers all have this. The answer then comes from a single provider
 - Requests for which no provider offers `eth_getBlockReceipts`
 
-They are not cached, so everything in the cache is checked. Both settings need the cache. `rpc_checked_requests_total{method,outcome}` counts how many requests are `checked`, `not_checked` or `wrong` (an error).
+They are not cached, so all receipts and logs in the cache are checked. This also applies if only one of the settings is on: with `receipts`, logs are only cached if they come from checked receipts, and with `logs`, a single receipt is not cached. New blocks from a WebSocket connection are only stored with their receipts if those were checked completely. Both settings need the cache.
+
+If [consensus](../consensus/README.md) is used for `eth_getTransactionReceipt` or `eth_getLogs`, these settings replace it: the answer is taken from the block. So `eth_getBlockByNumber` has to be in `consensus.methods` as well.
+
+Prism loads up to 8 blocks at the same time for one request, and up to 64 for all requests for logs together. A batch with many requests for logs still causes many requests to providers. If clients can send any request, set a low `max_log_blocks`. `rpc_checked_requests_total{method,outcome}` counts how many requests are `checked`, `not_checked` or `wrong` (an error).
 
 Use them only for chains whose receipts Prism can check, see [Chains](#chains). On others, requests can fail.
 

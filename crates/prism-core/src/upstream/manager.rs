@@ -543,6 +543,16 @@ impl UpstreamManager {
         info!("verification configuration updated");
     }
 
+    /// Sends the request to the best provider that is not among the ones that were `asked`, and
+    /// adds it to them. Returns `None` if there is no other one.
+    pub(crate) async fn ask_next(
+        &self,
+        request: &JsonRpcRequest,
+        asked: &mut Vec<Arc<str>>,
+    ) -> Option<Result<JsonRpcResponse, UpstreamError>> {
+        SmartRouter::ask_next(request, asked, &self.routing_context).await
+    }
+
     /// Returns what compares the answers of all providers with their blocks.
     pub(crate) fn verifier(&self) -> &Verifier {
         self.load_balancer.answer_checks().verifier()

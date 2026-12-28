@@ -252,12 +252,17 @@ impl BlocksHandler {
         &self,
         request: &JsonRpcRequest,
     ) -> Result<(JsonRpcResponse, ReceiptsFetch), ProxyError> {
+        let started = self.start_receipts_fetch();
+        Ok((self.ctx.forward_to_upstream(request).await?, started))
+    }
+
+    /// Returns the state of the cache before receipts are requested.
+    pub(crate) fn start_receipts_fetch(&self) -> ReceiptsFetch {
         let cache_manager = &self.ctx.cache_manager;
-        let started = ReceiptsFetch {
+        ReceiptsFetch {
             snapshot: cache_manager.log_cache.snapshot(),
             safe_block: cache_manager.log_cache.safe_block(cache_manager.get_current_tip()),
-        };
-        Ok((self.ctx.forward_to_upstream(request).await?, started))
+        }
     }
 
     /// Caches the answer to [`Self::fetch_receipts`], as far as consensus allows it.

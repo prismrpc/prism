@@ -173,18 +173,20 @@ impl Check {
     }
 }
 
-/// Whether receipts are all the receipts of a block.
+/// Whether receipts are all the receipts of a block, and everything in them is right that can be
+/// calculated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReceiptsMatch {
     Yes,
     No,
-    /// The block is not known, or something in the receipts
+    /// The block is not known, or something in the receipts. Or a field is missing or wrong that
+    /// no hash covers
     Unknown,
 }
 
-/// Returns `true` if both receipts say the same about the same block.
-pub(crate) fn is_same_receipt(first: &Value, second: &Value) -> bool {
-    content::is_same_receipt(first, second)
+/// Returns `true` if one of these receipts of a transaction has wrong content.
+pub(crate) fn is_other_receipt(first: &Value, second: &Value) -> bool {
+    content::is_other_receipt(first, second)
 }
 
 /// What was found out about each part of an answer.
@@ -598,10 +600,11 @@ impl Verifier {
         };
         // The position of a log is not hashed, but clients use it to identify the log
         let matters = |rule: Rule| rule.weight() == Weight::Hash || rule == Rule::LogIndex;
-        let mut list = comparisons.list.iter();
-        if list.any(|other| other.difference.is_some() && matters(other.rule)) {
+        let mut differences = comparisons.list.iter().filter(|other| other.difference.is_some());
+        let has_any = differences.clone().next().is_some();
+        if differences.any(|other| matters(other.rule)) {
             ReceiptsMatch::No
-        } else if comparisons.has_transactions {
+        } else if comparisons.has_transactions && comparisons.missing.is_empty() && !has_any {
             ReceiptsMatch::Yes
         } else {
             ReceiptsMatch::Unknown

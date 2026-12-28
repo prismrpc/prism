@@ -565,15 +565,16 @@ pub(super) fn compare_receipts(
     Ok(comparisons)
 }
 
-/// Returns `true` if both receipts have the same content, as far as the block covers it, and belong
-/// to the same block.
-pub(super) fn is_same_receipt(first: &Value, second: &Value) -> bool {
+/// Returns `true` if both receipts have the same form, but different content, as far as the block
+/// covers it. One that cannot be read, or that has a status instead of a root, only has another
+/// form.
+pub(super) fn is_other_receipt(first: &Value, second: &Value) -> bool {
     let read = |receipt| ParsedReceipt::read(receipt).ok();
     let hash = |receipt: &Value| fields::read::<B256>(&receipt["blockHash"]).ok();
-    read(first)
-        .zip(read(second))
-        .is_some_and(|(first, second)| first.encoded == second.encoded) &&
-        hash(first) == hash(second)
+    read(first).zip(read(second)).is_some_and(|(parsed, other)| {
+        parsed.has_status == other.has_status &&
+            (parsed.encoded != other.encoded || hash(first) != hash(second))
+    })
 }
 
 fn compare_receipt_with_transaction(
@@ -600,12 +601,20 @@ fn compare_receipt_with_transaction(
         (Some(_), contract) => {
             comparisons.compare_nothing(check, Rule::ContractAddress, None::<Address>, contract);
         }
-        // Client software does not agree on the address if the transaction failed
-        (None, Some(contract)) if receipt.is_success => {
+        (None, contract) => {
             let created = transaction.sender.create(transaction.nonce);
-            comparisons.compare(check, Rule::ContractAddress, created, contract);
+            match contract {
+                Some(contract) if receipt.is_success => {
+                    comparisons.compare(check, Rule::ContractAddress, created, contract);
+                }
+                // Client software does not agree on the address if the transaction failed
+                None if !receipt.is_success => comparisons.not_hashed.push("contractAddress"),
+                Some(contract) if contract == created => {
+                    comparisons.not_hashed.push("contractAddress");
+                }
+                _ => comparisons.add_missing(check, "contractAddress"),
+            }
         }
-        (None, _) => comparisons.not_hashed.push("contractAddress"),
     }
 
     let (check, price) = (Check::Fields, transaction.gas_price);

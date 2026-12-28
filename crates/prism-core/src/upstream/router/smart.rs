@@ -481,7 +481,7 @@ impl SmartRouter {
     ///
     /// This is for answers that do not help although nothing is wrong with them as such, for
     /// example because they contain something unknown and cannot be checked.
-    pub(super) async fn ask_next(
+    pub(in crate::upstream) async fn ask_next(
         request: &JsonRpcRequest,
         asked: &mut Vec<Arc<str>>,
         ctx: &RoutingContext,

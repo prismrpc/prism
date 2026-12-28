@@ -839,6 +839,20 @@ impl AppConfig {
                         because each check requests a whole block"
                 .to_string());
         }
+        let methods = &self.consensus.methods;
+        let needs_agreement = |method: &str| methods.iter().any(|other| other == method);
+        let replaces_agreement = (receipts && needs_agreement("eth_getTransactionReceipt")) ||
+            (logs && needs_agreement("eth_getLogs"));
+        if enabled &&
+            self.consensus.enabled &&
+            replaces_agreement &&
+            !needs_agreement("eth_getBlockByNumber")
+        {
+            return Err("verification.receipts and verification.logs need eth_getBlockByNumber in \
+                        consensus.methods if consensus is used for receipts or logs, because the \
+                        answer is taken from the block"
+                .to_string());
+        }
         if enabled && logs && max_log_blocks == 0 {
             return Err("verification.max_log_blocks must be greater than 0".to_string());
         }
@@ -1309,6 +1323,12 @@ cache_ttl_seconds = 600
             ("receipts = true\n[cache]\nenabled = false", Some("need cache.enabled")),
             ("logs = true\n[cache]\nenabled = false", Some("need cache.enabled")),
             ("logs = true\nmax_log_blocks = 0", Some("max_log_blocks must be")),
+            (
+                "logs = true\n[consensus]\nenabled = true\nmethods = [\"eth_getLogs\"]",
+                Some("need eth_getBlockByNumber in consensus.methods"),
+            ),
+            ("receipts = true\n[consensus]\nenabled = true\nmethods = [\"eth_getLogs\"]", None),
+            ("receipts = true\nlogs = true\n[consensus]\nenabled = true", None),
         ] {
             let result = load(&format!("[verification]\n{settings}")).validate();
             match error {
