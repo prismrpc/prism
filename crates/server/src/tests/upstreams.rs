@@ -317,7 +317,7 @@ async fn the_total_of_requests_is_complete_under_load() {
     let blocked = metrics.block_summary().await;
     metrics.record_request("eth_chainId", "alchemy", true, 5).await;
     drop(blocked);
-    assert_eq!(metrics.get_metrics_summary().await.total_requests, 1);
+    assert_eq!(metrics.get_metrics_summary().await.total_requests, 2);
 
     let (_, kpis) = servers.admin(Method::GET, "/admin/metrics/kpis", AUTH, None).await;
     let total = kpis

@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The `docker run` command in the deployment guide did not work for users with another ID than 1000, for example root, because Prism could not create the key database
 * `cargo make cli-config-generate` replaced `config/config.toml` without asking. It now writes to `config/sample.toml`
 * A new release was visible before its files, so for some minutes the download link in the README did not work. It is now published when everything is built
+* The error rate stayed at 0% if all providers answered with an error, for example because their quota was used up, so the alert for it did not fire. These requests now count as failed. Errors that the request itself caused, such as reverted calls, do not
+* Requests with invalid parameters counted as failed, so one client with a mistake could cause an alert. They are not counted anymore, like other invalid requests
+* Requests that ended while they waited for others to finish were missing in the metrics. They now count as failed. The same applies to requests whose client closed the connection after more than 3 seconds, also in the statistics of API keys
+* The average time to answer in the admin UI was much too high if there were many fast and few slow requests. It now includes every request. The number of requests and the hit rate in the same place are complete under load as well
+* The page of a provider in the admin UI only showed calls whose answer was used. It now includes calls that failed or were reverted, with the new metric `rpc_upstream_call_duration_seconds`. The chart for the time to answer is empty for the time before the update
 
 ## [Released]
 

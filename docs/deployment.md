@@ -326,6 +326,7 @@ rpc_cache_misses_total{method}
 
 # Upstream metrics
 rpc_upstream_calls_total{upstream,method,reason}
+rpc_upstream_call_duration_seconds_bucket{upstream,le}   # Only calls for clients, also failed ones
 rpc_upstream_health{upstream}         # 1 = healthy, 0 = unhealthy
 rpc_healthy_upstreams
 rpc_circuit_breaker_state{upstream}   # 0 = closed, 0.5 = half-open, 1 = open
@@ -345,6 +346,8 @@ rpc_checked_requests_total{method,outcome}   # checked, not_checked or wrong
 
 Methods that Prism does not support are counted as `method="unsupported"`.
 
+`rpc_requests_error_total` counts requests that got no answer because of Prism or the providers: no provider works, they are out of quota, or the answer took too long, also while the request waited for others to finish. The alert for the error rate uses the same rule. Errors that the request itself caused, such as a reverted call or a block range that is too large, are not failures.
+
 `outcome="conflict"` means that providers contradict each other, so one of them has wrong data. The log then contains a warning with their names. See [consensus](./components/consensus/README.md#key-metrics-to-track) for the other values.
 
 `outcome="wrong"` means that a provider returned a block, transaction or receipts that do not match their hash, while another one had content that does. See [verification](./components/verification/README.md). With `check="chain"`, the block is not the one that the [light client](./components/light-client/README.md) has proven.
@@ -357,7 +360,7 @@ histogram_quantile(0.95, sum by (le) (rate(rpc_request_duration_seconds_bucket[5
 
 #### Calls to Providers
 
-`rpc_requests_total` counts every request of a client once, also if the cache answers it. A request counts when it is finished. If the client gives up before, it is missing here, but the calls that were already sent for it count. Requests that Prism rejects, such as those with an unsupported method, are not included either. `rpc_upstream_calls_total` counts what Prism really sends to a provider. Compare this one with the numbers of your provider. `reason` says why a call was sent:
+`rpc_requests_total` counts every request of a client once, also if the cache answers it. A request counts when it is finished. If the client closes the connection before, it counts as failed after 3 seconds, and is missing here if it was shorter. The calls that were already sent for it count in any case. Requests that Prism rejects, such as those with an unsupported method or invalid parameters, are not included. `upstream` is the provider whose answer was used, `cache` or `cache_partial`. It is `upstream` if no single provider had an answer, for example after an error. `rpc_upstream_calls_total` counts what Prism really sends to a provider. Compare this one with the numbers of your provider. `reason` says why a call was sent:
 
 | `reason` | Calls |
 |----------|-------|

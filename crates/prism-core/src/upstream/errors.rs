@@ -120,6 +120,9 @@ const PROVIDER_MESSAGES: &[&str] = &[
     "no backend",
 ];
 
+/// End of the message for a block that exists, but that no upstream has at the moment.
+pub(super) const NOT_YET_AVAILABLE: &str = "is not available from any provider yet, try again";
+
 impl RpcErrorCategory {
     /// Classifies a JSON-RPC error code into a category.
     ///
@@ -199,6 +202,16 @@ impl RpcErrorCategory {
             Some(Self::ProviderError)
         } else {
             None
+        }
+    }
+
+    /// Returns `true` if an error in an answer means that Prism or its upstreams failed. Otherwise
+    /// the request itself caused it.
+    pub(crate) fn is_failure(code: i32, message: &str) -> bool {
+        match Self::from_code_and_message(code, message) {
+            Self::ProviderError | Self::ParseError | Self::RateLimit => true,
+            Self::RequestError => message.ends_with(NOT_YET_AVAILABLE),
+            Self::ClientError | Self::ExecutionError => false,
         }
     }
 

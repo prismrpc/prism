@@ -222,7 +222,7 @@ export function ProviderPage() {
             <Section title="Score" intro="If scoring is on, the provider with the best results gets the next request.">
               <Loaded query={metrics}>{(data) => <Score metrics={data} />}</Loaded>
             </Section>
-            <Section title="Requested methods" intro="In the time range chosen above">
+            <Section title="Requested methods" intro="Calls to answer requests, in the time range chosen above">
               <Loaded query={methods}>
                 {(data) => <Bars isCode items={methodBars(data)} empty={`No readings for ${provider.name} in this time.`} />}
               </Loaded>
