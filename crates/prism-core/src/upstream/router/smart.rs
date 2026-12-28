@@ -29,7 +29,7 @@ const MAX_ATTEMPTS: usize = 3;
 const FAILOVER_WINDOW: Duration = Duration::from_secs(45);
 
 /// How many other upstreams are asked if an answer does not match its hash.
-const MAX_OTHERS: usize = 2;
+pub(super) const MAX_OTHERS: usize = 2;
 
 /// How long another upstream may take to find what the first one does not have, or an answer that
 /// matches its hash.
@@ -474,6 +474,29 @@ impl SmartRouter {
             }
         }
         None
+    }
+
+    /// Sends the request to the best upstream that is not among the ones that were `asked`, and
+    /// adds it to them. Returns `None` if there is no other one.
+    ///
+    /// This is for answers that do not help although nothing is wrong with them as such, for
+    /// example because they contain something unknown and cannot be checked.
+    pub(super) async fn ask_next(
+        request: &JsonRpcRequest,
+        asked: &mut Vec<Arc<str>>,
+        ctx: &RoutingContext,
+    ) -> Option<Result<JsonRpcResponse, UpstreamError>> {
+        let mut others = ctx.get_capable_upstreams(request).await;
+        others.retain(|other| !asked.contains(&other.config().name));
+        if others.is_empty() {
+            // Prism may not know yet that they have the block
+            others = ctx.find_other_upstreams(request, asked).await;
+        }
+        let upstream = Self::select_upstream(&others, ctx).await?;
+        asked.push(Arc::clone(&upstream.config().name));
+        let answer = Self::send_to_upstream(&upstream, request, ctx);
+        let answer = tokio::time::timeout(SECOND_OPINION_TIMEOUT, answer).await;
+        Some(answer.unwrap_or(Err(UpstreamError::Timeout)))
     }
 
     /// Sends the request to this upstream and records the outcome for scoring.

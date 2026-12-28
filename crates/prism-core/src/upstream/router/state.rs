@@ -6,7 +6,7 @@
 //!
 //! Without a proven block, or if no upstream offers proofs, the request is answered as usual.
 
-use super::{extract_requested_block, RoutingContext, SmartRouter};
+use super::{extract_requested_block, smart::MAX_OTHERS, RoutingContext, SmartRouter};
 use crate::{
     metrics::record_checked_request,
     types::{JsonRpcRequest, JsonRpcResponse},
@@ -26,7 +26,7 @@ use tracing::debug;
 /// How many upstreams are asked for a proof.
 const MAX_ATTEMPTS: usize = 3;
 
-/// How long an upstream may take for a proof. After this time, no further one is asked.
+/// How long all upstreams together may take for a proof.
 const PROOF_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// With more slots than this, the check runs on another thread.
@@ -228,11 +228,13 @@ impl SmartRouter {
         };
         let proof_request = state_request.proof_request(number);
         let mut candidates = ctx.get_capable_upstreams(&proof_request).await;
-        candidates.retain(|upstream| upstream.offers_proofs());
+        let depth = ctx.chain_state.current_tip().saturating_sub(number);
+        candidates.retain(|upstream| upstream.offers_proofs(depth));
         let state_request = Arc::new(state_request);
         let (mut wrong, start) = (Vec::<Arc<UpstreamEndpoint>>::new(), Instant::now());
         for _ in 0..MAX_ATTEMPTS {
-            if start.elapsed() >= PROOF_TIMEOUT {
+            let left = PROOF_TIMEOUT.saturating_sub(start.elapsed());
+            if left.is_zero() {
                 break;
             }
             let Some(upstream) = Self::select_upstream(&candidates, ctx).await else {
@@ -242,7 +244,7 @@ impl SmartRouter {
             let proof =
                 Self::request_proof(&upstream, &proof_request, &state_request, state_root, ctx);
             let name = &upstream.config().name;
-            match timeout(PROOF_TIMEOUT, proof).await {
+            match timeout(left, proof).await {
                 Ok(Ok(result)) => {
                     upstream.record_proven_state();
                     // It was possible, so the others are certainly wrong
@@ -262,9 +264,14 @@ impl SmartRouter {
                     debug!(upstream = %name, block = number, %error, "upstream has no proof");
                     if error.is_method_not_offered() {
                         upstream.pause_proofs();
+                    } else if !error.is_rate_limit() {
+                        upstream.limit_proofs(depth);
                     }
                 }
-                Err(_) => debug!(upstream = %name, block = number, "upstream is slow with a proof"),
+                Err(_) => {
+                    debug!(upstream = %name, block = number, "upstream is slow with a proof");
+                    upstream.limit_proofs(depth);
+                }
             }
         }
         if wrong.is_empty() {
@@ -312,6 +319,9 @@ impl SmartRouter {
     }
 
     /// Returns the state root of a proven block. If it is not known yet, the block is requested.
+    ///
+    /// If its header cannot be read, for example because of an unknown field, other upstreams are
+    /// asked. Otherwise one upstream could prevent every proof.
     async fn state_root((number, hash): BlockId, ctx: &RoutingContext) -> Option<B256> {
         let proven = ctx.load_balancer.answer_checks().verifier().proven_blocks();
         if let Some(state_root) = proven.state_root(&hash) {
@@ -319,14 +329,26 @@ impl SmartRouter {
         }
         let params = json!([format_hex_u64(number), false]);
         let request = JsonRpcRequest::new("eth_getBlockByNumber", Some(params), json!(1));
-        // If the answer is another block, other upstreams are asked
-        let header = Self::route_with_failover(&request, ctx).await.ok()?.result?;
-        if crate::verification::block_hash(&header).map(B256::from) != Some(hash) {
-            return None;
+        let read = |header: &Value| -> Option<B256> {
+            let is_proven = crate::verification::block_hash(header).map(B256::from) == Some(hash);
+            header["stateRoot"].as_str().filter(|_| is_proven)?.parse().ok()
+        };
+        let mut asked = Vec::new();
+        let mut answer = Self::route_with_failover(&request, ctx).await;
+        for others in (0..=MAX_OTHERS).rev() {
+            if let Ok(response) = answer {
+                if let Some(state_root) = response.result.as_ref().and_then(read) {
+                    proven.remember_state_root(hash, state_root);
+                    return Some(state_root);
+                }
+                asked.extend(response.serving_upstream);
+            }
+            if others == 0 {
+                break;
+            }
+            answer = Self::ask_next(&request, &mut asked, ctx).await?;
         }
-        let state_root = header["stateRoot"].as_str()?.parse().ok()?;
-        proven.remember_state_root(hash, state_root);
-        Some(state_root)
+        None
     }
 }
 
@@ -334,6 +356,7 @@ impl SmartRouter {
 mod tests {
     use super::*;
     use crate::{
+        chain::ChainState,
         types::UpstreamConfig,
         upstream::{UpstreamManager, UpstreamManagerBuilder},
         verification::{
@@ -446,9 +469,17 @@ mod tests {
     }
 
     fn manager(state_proofs: bool, providers: &[(&str, &ServerGuard)]) -> UpstreamManager {
+        manager_with(Arc::default(), state_proofs, providers)
+    }
+
+    fn manager_with(
+        chain_state: Arc<ChainState>,
+        state_proofs: bool,
+        providers: &[(&str, &ServerGuard)],
+    ) -> UpstreamManager {
         let config = VerificationConfig { state_proofs, ..VerificationConfig::default() };
         let manager = UpstreamManagerBuilder::new()
-            .chain_state(Arc::default())
+            .chain_state(chain_state)
             .verification_config(config)
             .build()
             .unwrap();
@@ -595,5 +626,60 @@ mod tests {
             assert_eq!(answer.unwrap(), json!("0xbad"));
         }
         assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn test_old_blocks_are_not_requested_again_from_a_provider_without_their_state() {
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let asked = Arc::clone(&count);
+        let server = provider(state(), move |method, answer| {
+            if method == "eth_getProof" {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *answer = json!({"error": {"code": -32000, "message": "missing trie node"}});
+            }
+        })
+        .await;
+        let requests = || count.swap(0, std::sync::atomic::Ordering::Relaxed);
+        // The proven blocks are 90 and 100
+        for (tip, expected) in [(300, 1), (120, 3)] {
+            let chain_state = Arc::new(ChainState::new());
+            let _ = chain_state.update_tip_simple(tip).await;
+            let manager = manager_with(chain_state, true, &[("node", &server)]);
+            for _ in 0..3 {
+                let answer = ask(&manager, "eth_getBalance", json!([address(3), "0x5a"])).await;
+                assert_eq!(answer.unwrap(), json!("0xbad"));
+            }
+            assert_eq!(requests(), expected, "{tip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_an_unknown_field_does_not_prevent_a_proof() {
+        let json = include_str!("../../verification/test_data/hoodi-1049850.json");
+        let mut block = serde_json::from_str::<Value>(json).unwrap()["block"].take();
+        block["number"] = json!("0x5f");
+        block["stateRoot"] = json!(state().root());
+        block["transactions"] = json!([]);
+        block["transactionsRoot"] = json!(alloy_consensus::EMPTY_ROOT_HASH);
+        let hash = B256::from(crate::verification::block_hash(&block).unwrap());
+        block["hash"] = json!(hash);
+        let with_block = |has_unknown_field: bool| {
+            let mut block = block.clone();
+            if has_unknown_field {
+                block["unknown"] = json!("0x1");
+            }
+            provider(state(), move |method, answer| {
+                if method == "eth_getBlockByNumber" {
+                    answer["result"] = block.clone();
+                }
+            })
+        };
+        let (liar, honest) = (with_block(true).await, with_block(false).await);
+        for _ in 0..5 {
+            let manager = manager(true, &[("liar", &liar), ("honest", &honest)]);
+            manager.proven_blocks().add_older(&[(95, hash)]);
+            let answer = ask(&manager, "eth_getBalance", json!([address(3), "0x5f"])).await;
+            assert_eq!(answer.unwrap(), json!("0x3eb"));
+        }
     }
 }

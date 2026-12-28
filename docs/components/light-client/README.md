@@ -78,7 +78,7 @@ These are answered as without the setting:
 - Blocks that are not proven: a number above the newest proven block, or before the blocks that the light client knows
 - `pending`, `safe`, `earliest` and a block hash
 - `eth_getProof` with a tag, because the client compares the proof with the block that it knows
-- Requests for which no provider has a proof. If a provider does not offer `eth_getProof`, it is not asked for one again for 10 minutes. Many providers can prove the last 128 blocks, and older ones only with an archive node
+- Requests for which no provider has a proof. If a provider does not offer `eth_getProof`, it is not asked for one again for 10 minutes. Many providers can prove the last 128 blocks, and older ones only with an archive node. If one has no proof for an older block, it is not asked for blocks of this age for 10 minutes, so that the requests do not have to wait for the same error each time
 
 **A wrong proof is never used.** Up to three providers are asked. If one of them sends values that do not match, and no other one proves the right ones, the client gets an error. If another one does, the provider that was wrong gets a worse score, and for a minute it is only asked if there is no other one. With [consensus](../consensus/README.md) for these methods, a proven answer is used at once, and the providers are not compared.
 
