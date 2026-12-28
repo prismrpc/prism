@@ -311,6 +311,10 @@ impl ReorgManager {
     async fn apply_head(&self, head: Head, confirmed: Option<u64>) {
         let Head { number, hash, .. } = head;
         let tip = self.chain_state.current_tip();
+        if !self.chain_state.is_plausible_block(number) {
+            warn!(block = number, tip, "ignoring a head that is far above all known blocks");
+            return;
+        }
         let latest_known = self.latest_known_block();
 
         let first = match self.compare_with_known_blocks(&head, latest_known, confirmed) {
@@ -338,6 +342,12 @@ impl ReorgManager {
 
         self.chain_state.advance_head(number, hash).await;
         self.block_hash_history.insert(number, hash);
+        self.chain_state.parent_hashes().remove(&number);
+        if let Some((parent, parent_hash)) = number.checked_sub(1).zip(head.parent_hash) {
+            if !self.block_hash_history.contains_key(&parent) {
+                self.chain_state.parent_hashes().insert(parent, parent_hash);
+            }
+        }
         // After the hash is known, so that nothing else of a replaced block is cached
         self.cache_manager.drop_other_blocks(number, &hash).await;
         if let Some((parent, parent_hash)) = number.checked_sub(1).zip(head.parent_hash) {
@@ -422,12 +432,14 @@ impl ReorgManager {
         if self.block_hash_history.len() > max_entries {
             let cutoff = current_block.saturating_sub(self.config.max_reorg_depth);
             self.block_hash_history.retain(|number, _| *number >= cutoff);
+            self.chain_state.parent_hashes().retain(|number, _| *number >= cutoff);
         }
     }
 
     /// Drops the blocks from `first` to `last` from the cache and forgets their hashes.
     async fn invalidate_from(&self, first: u64, last: u64) {
         self.block_hash_history.retain(|number, _| *number < first);
+        self.chain_state.parent_hashes().retain(|number, _| *number < first);
         let count = last.saturating_sub(first).saturating_add(1);
         if count > MAX_INVALIDATED_BLOCKS {
             // For example after a provider has reported an impossible block number
@@ -544,6 +556,7 @@ impl ReorgManager {
             // Before the invalidation, so that nothing of the other block is stored again
             if *number >= first {
                 self.block_hash_history.insert(*number, *hash);
+                self.chain_state.parent_hashes().remove(number);
             }
             if is_other {
                 warn!(block = number, "another block was proven for this height");
@@ -605,6 +618,7 @@ impl ReorgManager {
         record_reorg(block_number, expected_tip);
         self.chain_state.reset(block_number).await;
         self.block_hash_history.clear();
+        self.chain_state.parent_hashes().clear();
         self.cache_manager
             .last_cleanup_block
             .store(block_number, std::sync::atomic::Ordering::Release);
@@ -736,6 +750,48 @@ mod tests {
         );
         let reorg_manager = ReorgManager::new(config, chain_state, cache_manager.clone());
         (reorg_manager, cache_manager)
+    }
+
+    /// The block before the new head was replaced as well, but no provider announced it.
+    #[tokio::test]
+    async fn test_the_replaced_parent_of_a_new_head_is_not_cached_again() {
+        let hash = |number: u64, chain: u8| {
+            let mut hash = [chain; 32];
+            hash[..8].copy_from_slice(&number.to_be_bytes());
+            hash
+        };
+        let head = |number, chain| Head {
+            number,
+            hash: hash(number, chain),
+            parent_hash: Some(hash(number - 1, chain)),
+        };
+        let (reorg_manager, cache) = setup_reorg_manager().await;
+        for number in 90..=100 {
+            reorg_manager.update_head(head(number, 0xA)).await;
+        }
+        reorg_manager.update_head(head(101, 0xB)).await;
+        assert!(cache.is_replaced_block(100, &hash(100, 0xA)));
+        assert!(!cache.is_replaced_block(100, &hash(100, 0xB)));
+
+        // A provider that has not noticed the reorg yet does not change this
+        reorg_manager.update_head(head(100, 0xA)).await;
+        assert_eq!(reorg_manager.get_current_tip(), 101);
+        assert!(cache.is_replaced_block(100, &hash(100, 0xA)));
+        // And the next reorg is still found
+        reorg_manager.update_head(head(102, 0xC)).await;
+        assert!(cache.is_replaced_block(101, &hash(101, 0xB)));
+        assert!(!cache.is_replaced_block(100, &hash(100, 0xA)));
+    }
+
+    #[tokio::test]
+    async fn test_a_cached_block_with_another_hash_than_the_parent_is_removed() {
+        let (reorg_manager, cache) = setup_reorg_manager().await;
+        let header = BlockHeader { number: 100, hash: [0xA; 32], ..Default::default() };
+        cache.insert_header(header).await;
+        reorg_manager
+            .update_head(Head { number: 101, hash: [2; 32], parent_hash: Some([0xB; 32]) })
+            .await;
+        assert!(cache.get_header_by_number(100).is_none());
     }
 
     // Observable Behavior Tests: Cache Invalidation

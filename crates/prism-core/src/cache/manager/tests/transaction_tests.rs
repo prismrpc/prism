@@ -1,7 +1,7 @@
 //! Tests for transaction operations.
 
 use super::*;
-use crate::cache::types::{ReceiptRecord, TransactionRecord};
+use crate::cache::types::{BlockBody, BlockHeader, ReceiptRecord, TransactionRecord};
 
 #[test]
 fn test_get_transaction_not_found() {
@@ -123,4 +123,30 @@ async fn test_insert_receipts_bulk_no_stats() {
     }];
 
     cache.insert_receipts_bulk_no_stats(receipts).await;
+}
+
+/// Two blocks of different chains can contain the same transaction.
+#[tokio::test]
+async fn test_a_block_that_was_requested_by_hash_does_not_replace_transactions() {
+    let cache = create_test_cache_manager();
+    let insert = |number: u64, hash: u8, canonical: bool| {
+        let header = BlockHeader { number, hash: [hash; 32], ..Default::default() };
+        let body = BlockBody { hash: [hash; 32], transactions: vec![[0xAA; 32]] };
+        let transaction = TransactionRecord {
+            hash: [0xAA; 32],
+            block_hash: Some([hash; 32]),
+            block_number: Some(number),
+            ..Default::default()
+        };
+        cache.insert_block(header, body, vec![transaction], canonical)
+    };
+    let block = || cache.get_transaction(&[0xAA; 32]).and_then(|found| found.block_hash);
+
+    // Useful as long as nothing else is known
+    insert(100, 0xB, false).await;
+    assert_eq!(block(), Some([0xB; 32]));
+    insert(101, 0xA, true).await;
+    assert_eq!(block(), Some([0xA; 32]));
+    insert(100, 0xB, false).await;
+    assert_eq!(block(), Some([0xA; 32]));
 }

@@ -114,6 +114,10 @@ pub struct UpstreamEndpoint {
     last_height_check: Mutex<Option<Instant>>,
     /// Whether the chain ID of the upstream was compared with the configured one
     is_chain_id_checked: AtomicBool,
+    /// The chain ID that the upstream reported if it is not the configured one, otherwise 0
+    other_chain_id: AtomicU64,
+    /// Whether the health checks found out that this upstream has another chain
+    is_excluded: AtomicBool,
 }
 
 /// Notices if a request is cancelled before the upstream has answered it.
@@ -206,6 +210,8 @@ impl UpstreamEndpoint {
             height,
             last_height_check: Mutex::new(None),
             is_chain_id_checked: AtomicBool::new(false),
+            other_chain_id: AtomicU64::new(0),
+            is_excluded: AtomicBool::new(false),
         }
     }
 
@@ -533,7 +539,9 @@ impl UpstreamEndpoint {
         // Slow path: acquire locks and update cache
         let health = self.health.read().await;
         let circuit_breaker_allows = self.circuit_breaker.can_execute().await;
-        let is_healthy = health.is_healthy && circuit_breaker_allows;
+        let is_healthy = health.is_healthy &&
+            circuit_breaker_allows &&
+            !self.is_excluded.load(Ordering::Relaxed);
 
         // Update cache (race is benign - worst case is redundant computation)
         self.cached_is_healthy.store(is_healthy, Ordering::Relaxed);
@@ -544,7 +552,9 @@ impl UpstreamEndpoint {
 
     /// Returns the current health status including response time and error count.
     pub async fn get_health(&self) -> UpstreamHealth {
-        self.health.read().await.clone()
+        let health = self.health.read().await.clone();
+        let is_excluded = self.is_excluded.load(Ordering::Relaxed);
+        UpstreamHealth { is_healthy: health.is_healthy && !is_excluded, ..health }
     }
 
     /// Invalidates the health cache, forcing the next `is_healthy()` call to recompute.
@@ -708,7 +718,34 @@ impl UpstreamEndpoint {
         }
     }
 
-    /// Asks the upstream once for its chain ID, and warns if it is not the configured one.
+    /// Returns `true` if the upstream has reported the configured chain ID.
+    pub(super) fn has_right_chain_id(&self) -> bool {
+        self.is_chain_id_checked.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if the upstream has reported another chain ID than the configured one.
+    pub(super) fn has_other_chain_id(&self) -> bool {
+        self.other_chain_id.load(Ordering::Relaxed) != 0
+    }
+
+    /// Lets the upstream get no requests until this is called again, because its blocks are not
+    /// from the same chain as those of the others. The health checks go on.
+    pub(super) fn set_excluded(&self, is_excluded: bool) {
+        if self.is_excluded.swap(is_excluded, Ordering::Relaxed) != is_excluded {
+            // The next request has to notice it
+            self.health_cache_time.store(0, Ordering::Relaxed);
+            if is_excluded {
+                tracing::error!(
+                    upstream = %self.config.name,
+                    "upstream seems to have another chain than the others, not using it"
+                );
+            } else {
+                tracing::info!(upstream = %self.config.name, "using the upstream again");
+            }
+        }
+    }
+
+    /// Asks the upstream for its chain ID until it is the configured one, and warns if it is not.
     pub(super) async fn check_chain_id(&self) {
         if self.config.chain_id == 0 || self.is_chain_id_checked.load(Ordering::Relaxed) {
             return;
@@ -717,11 +754,12 @@ impl UpstreamEndpoint {
         let Ok(response) = self.send(&request).await else {
             return;
         };
-        self.is_chain_id_checked.store(true, Ordering::Relaxed);
-
         let chain_id = response.result.as_ref().and_then(serde_json::Value::as_str);
         if let Some(chain_id) = chain_id.and_then(crate::utils::hex_buffer::parse_hex_u64) {
-            if chain_id != self.config.chain_id {
+            let is_right = chain_id == self.config.chain_id;
+            self.is_chain_id_checked.store(is_right, Ordering::Relaxed);
+            let other = if is_right { 0 } else { chain_id };
+            if self.other_chain_id.swap(other, Ordering::Relaxed) != other && !is_right {
                 tracing::error!(
                     upstream = %self.config.name,
                     chain_id,
@@ -883,6 +921,9 @@ impl UpstreamEndpoint {
     /// # Returns
     /// `true` if the upstream can serve this block, `false` otherwise
     pub async fn can_serve_block(&self, block_number: u64) -> bool {
+        if self.is_excluded.load(Ordering::Relaxed) {
+            return false;
+        }
         // If we don't have latest block info, we can't determine availability
         block_number <= self.height.load(Ordering::Relaxed) ||
             self.health

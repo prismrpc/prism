@@ -88,7 +88,16 @@ pub struct ChainState {
     ///
     /// `ReorgManager` is the only writer.
     block_hashes: Arc<DashMap<u64, [u8; 32]>>,
+
+    /// Hashes that a new block named as its parent, for heights that are not in `block_hashes`.
+    ///
+    /// They show that another block was replaced. They are separate, because a provider that has
+    /// not noticed the reorg yet would otherwise seem to report the next one.
+    parent_hashes: Arc<DashMap<u64, [u8; 32]>>,
 }
+
+/// How far a new block can be above the chain tip. If it is more, a provider is probably wrong.
+pub(crate) const MAX_TIP_JUMP: u64 = 10_000;
 
 /// Returns the current unix timestamp in seconds.
 fn current_unix_timestamp() -> u64 {
@@ -105,7 +114,15 @@ impl ChainState {
             finalized_block: Arc::new(AtomicU64::new(0)),
             last_tip_update: Arc::new(AtomicU64::new(current_unix_timestamp())),
             block_hashes: Arc::new(DashMap::new()),
+            parent_hashes: Arc::new(DashMap::new()),
         }
+    }
+
+    /// Checks if a block can exist, as far as one provider can know. The health checks compare
+    /// the providers, and accept higher blocks as well.
+    pub(crate) fn is_plausible_block(&self, block_number: u64) -> bool {
+        let tip = self.current_tip();
+        tip == 0 || block_number <= tip.saturating_add(MAX_TIP_JUMP)
     }
 
     /// Returns the current chain tip block number.
@@ -323,12 +340,20 @@ impl ChainState {
         &self.block_hashes
     }
 
+    /// Hashes of parents that no provider has reported itself, for `ReorgManager`.
+    pub(crate) fn parent_hashes(&self) -> &DashMap<u64, [u8; 32]> {
+        &self.parent_hashes
+    }
+
     /// Checks if the providers reported another block at this height.
     ///
     /// Returns `false` if the block at this height is not known.
     #[must_use]
     pub fn is_replaced_block(&self, block_number: u64, block_hash: &[u8; 32]) -> bool {
-        self.block_hashes.get(&block_number).is_some_and(|known| *known != *block_hash)
+        let known = self.block_hashes.get(&block_number);
+        known
+            .or_else(|| self.parent_hashes.get(&block_number))
+            .is_some_and(|known| *known != *block_hash)
     }
 }
 

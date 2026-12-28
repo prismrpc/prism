@@ -338,6 +338,33 @@ async fn added_upstreams_are_restored_after_a_restart() {
     let stored: Vec<_> = manager.list_dynamic_upstreams().into_iter().map(|u| u.name).collect();
     assert_eq!(stored, ["kept", "disabled"]);
 
+    // One of another chain can be stored, but not used
+    let id = &manager.get_dynamic_registry().get_by_name("disabled").expect("exists").id;
+    let stored = std::fs::read_to_string(&file).expect("file exists");
+    let mut stored: Value = serde_json::from_str(&stored).expect("JSON");
+    let find_disabled = |value: &mut Value| {
+        let items = value.as_array_mut().map(|items| items.iter_mut());
+        let mut items = items.into_iter().flatten();
+        items.find(|item| item["id"] == **id).map(|item| item["chain_id"] = 137.into())
+    };
+    let found = match &mut stored {
+        Value::Object(fields) => fields.values_mut().find_map(find_disabled),
+        list => find_disabled(list),
+    };
+    found.expect("the file contains the upstream");
+    std::fs::write(&file, stored.to_string()).expect("file can be written");
+    let other = init_core_services(&config, &shutdown_tx).expect("restart").upstream_manager;
+    let enable =
+        prism_core::upstream::UpdateUpstreamRequest { enabled: Some(true), ..Default::default() };
+    let error = other.update_dynamic_upstream(id, &enable).unwrap_err().to_string();
+    assert!(error.contains("same chain ID"), "{error}");
+    assert_eq!(other.get_all_upstreams().len(), 3);
+    let rename = prism_core::upstream::UpdateUpstreamRequest {
+        name: Some("renamed".into()),
+        ..Default::default()
+    };
+    assert!(other.update_dynamic_upstream(id, &rename).is_ok());
+
     std::fs::write(&file, "not JSON").expect("file can be written");
     let error = init_core_services(&config, &shutdown_tx).err().expect("file is invalid");
     assert!(error.to_string().contains("dynamic_upstreams.json"), "{error}");

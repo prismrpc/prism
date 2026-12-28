@@ -649,9 +649,7 @@ impl UpstreamManager {
             return Err(name_in_use(&request.name));
         }
         if let Some(chain_id) = self.other_chain_id(request.chain_id) {
-            return Err(UpstreamError::InvalidRequest(format!(
-                "All upstreams must have the same chain ID. The others have {chain_id}"
-            )));
+            return Err(other_chain(chain_id));
         }
 
         let now = chrono::Utc::now().to_rfc3339();
@@ -704,6 +702,13 @@ impl UpstreamManager {
         if let Some(name) = updates.name.as_deref() {
             if name != current.name && self.is_name_in_use(name) {
                 return Err(name_in_use(name));
+            }
+        }
+
+        let is_active = self.load_balancer.get_upstream_by_name(&current.name).is_some();
+        if updates.enabled.unwrap_or(current.enabled) && !is_active {
+            if let Some(chain_id) = self.other_chain_id(current.chain_id) {
+                return Err(other_chain(chain_id));
             }
         }
 
@@ -777,6 +782,12 @@ impl UpstreamManager {
     pub fn list_dynamic_upstreams(&self) -> Vec<DynamicUpstreamConfig> {
         self.dynamic_registry.list_all()
     }
+}
+
+fn other_chain(chain_id: u64) -> UpstreamError {
+    UpstreamError::InvalidRequest(format!(
+        "All upstreams must have the same chain ID. The others have {chain_id}"
+    ))
 }
 
 /// Request to create a new dynamic upstream.

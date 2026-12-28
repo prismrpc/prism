@@ -133,6 +133,13 @@ impl TransactionCache {
     }
 
     /// Inserts several transactions, see [`insert_transaction`](Self::insert_transaction).
+    /// Returns `true` if this transaction is cached as part of another block.
+    pub(crate) fn is_in_other_block(&self, transaction: &TransactionRecord) -> bool {
+        self.transactions_by_hash
+            .get(&transaction.hash)
+            .is_some_and(|known| known.block_hash != transaction.block_hash)
+    }
+
     pub async fn insert_transactions(&self, transactions: Vec<TransactionRecord>) {
         for transaction in transactions {
             let (Some(_), Some(block_number)) = (transaction.block_hash, transaction.block_number)

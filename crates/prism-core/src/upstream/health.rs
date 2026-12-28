@@ -1,6 +1,6 @@
 use crate::{
     cache::reorg_manager::{Head, ReorgManager},
-    chain::ChainState,
+    chain::{state::MAX_TIP_JUMP, ChainState},
     metrics::MetricsCollector,
     types::JsonRpcRequest,
     utils::hex_buffer::with_hex_u64,
@@ -8,7 +8,10 @@ use crate::{
 
 use super::{endpoint::UpstreamEndpoint, manager::UpstreamManager};
 use std::{sync::Arc, time::Duration};
-use tokio::{sync::broadcast, time::interval};
+use tokio::{
+    sync::broadcast,
+    time::{interval, Instant},
+};
 use tracing::{error, info, warn};
 
 /// Health checks that have to miss the chain tip before it is rolled back.
@@ -22,6 +25,69 @@ const CHECKS_BEFORE_RESET: u32 = 3;
 struct MissedTip {
     tip: u64,
     checks: u32,
+    /// The chain tip while a provider reports a block far above it, and since when it has not
+    /// moved
+    stuck: Option<(u64, Instant)>,
+}
+
+impl MissedTip {
+    fn restart(&mut self, tip: u64) {
+        self.tip = tip;
+        self.checks = 0;
+    }
+}
+
+/// After this time without a new block, a provider that is far above the chain tip is probably
+/// right, and the others are not.
+const STUCK_TIP_AGE: Duration = Duration::from_secs(120);
+
+/// Returns for each of these heights if it can be right.
+///
+/// It is not if two other providers are near each other, but not near this one. With only one other
+/// provider nobody knows who is right, so a height far above the chain tip has to wait until the
+/// tip does not move anymore.
+fn find_plausible_heights(
+    heights: &[u64],
+    previous_tip: u64,
+    stuck: &mut Option<(u64, Instant)>,
+) -> Vec<bool> {
+    let is_near = |a: u64, b: u64| a.abs_diff(b) <= MAX_TIP_JUMP;
+    let mut has_waiting = false;
+    let plausible = heights
+        .iter()
+        .enumerate()
+        .map(|(index, height)| {
+            let others = || {
+                let others = heights.iter().enumerate().filter(move |(other, _)| *other != index);
+                others.map(|(_, other)| *other)
+            };
+            // A provider that is behind is not wrong
+            let is_above = others().all(|other| other < *height);
+            if others().next().is_none() || others().any(|other| is_near(other, *height)) {
+                return true;
+            }
+            let highest_other = others().max().unwrap_or(0);
+            if !is_above {
+                return true;
+            }
+            if others().filter(|other| is_near(*other, highest_other)).count() > 1 {
+                return false;
+            }
+            if previous_tip == 0 || *height <= previous_tip.saturating_add(MAX_TIP_JUMP) {
+                return true;
+            }
+            has_waiting = true;
+            let since = match stuck {
+                Some((tip, since)) if *tip == previous_tip => *since,
+                _ => stuck.insert((previous_tip, Instant::now())).1,
+            };
+            since.elapsed() >= STUCK_TIP_AGE
+        })
+        .collect();
+    if !has_waiting {
+        *stuck = None;
+    }
+    plausible
 }
 
 /// Periodically monitors upstream endpoints and records health metrics.
@@ -149,8 +215,9 @@ impl HealthChecker {
         let previous_tip = reorg_manager.map(get_tip);
         let upstreams = upstream_manager.get_all_upstreams();
         let mut healthy_count = 0usize;
-        let mut max_finalized_block = 0u64;
-        let mut highest: Option<(u64, Arc<UpstreamEndpoint>)> = None;
+        let known_tip = upstream_manager.get_chain_tip();
+        // The blocks that the healthy upstreams reported, and if they are recorded already
+        let mut reported = Vec::new();
 
         for upstream in upstreams.iter() {
             let upstream_name = Arc::clone(&upstream.config().name);
@@ -175,14 +242,12 @@ impl HealthChecker {
                 }
 
                 if let Some(block) = block_number {
-                    upstream_manager.record_block_number(&upstream_name, block).await;
-                    if highest.as_ref().is_none_or(|(number, _)| block > *number) {
-                        highest = Some((block, Arc::clone(upstream)));
+                    let tip = upstream_manager.get_chain_tip();
+                    let is_usual = tip > 0 && block <= tip.saturating_add(MAX_TIP_JUMP);
+                    if is_usual && !upstream.has_other_chain_id() {
+                        upstream_manager.record_block_number(&upstream_name, block).await;
                     }
-                }
-
-                if let Some(finalized_block) = health.finalized_block {
-                    max_finalized_block = max_finalized_block.max(finalized_block);
+                    reported.push((Arc::clone(upstream), block, is_usual, health.finalized_block));
                 }
 
                 if let Some((p50, p95, p99, avg)) =
@@ -270,6 +335,38 @@ impl HealthChecker {
             }
         }
 
+        // Without an upstream of the configured chain, the configuration is probably wrong
+        let is_chain_known = upstreams.iter().any(|upstream| upstream.has_right_chain_id());
+        let (other_chain, reported): (Vec<_>, Vec<_>) = reported
+            .into_iter()
+            .partition(|(upstream, ..)| is_chain_known && upstream.has_other_chain_id());
+        let heights: Vec<u64> = reported.iter().map(|(_, block, ..)| *block).collect();
+        let plausible = find_plausible_heights(&heights, known_tip, &mut missed_tip.stuck);
+        let mut max_finalized_block = 0u64;
+        let mut highest: Option<(u64, Arc<UpstreamEndpoint>)> = None;
+        let mut excluded: Vec<_> = other_chain.into_iter().map(|(upstream, ..)| upstream).collect();
+        for ((upstream, block, is_recorded, finalized_block), is_plausible) in
+            reported.into_iter().zip(plausible)
+        {
+            if !is_plausible {
+                excluded.push(upstream);
+                continue;
+            }
+            upstream.set_excluded(false);
+            if !is_recorded || upstream.has_other_chain_id() {
+                upstream_manager.record_block_number(&upstream.config().name, block).await;
+            }
+            max_finalized_block = max_finalized_block.max(finalized_block.unwrap_or(0));
+            if highest.as_ref().is_none_or(|(number, _)| block > *number) {
+                highest = Some((block, upstream));
+            }
+        }
+        for upstream in excluded {
+            upstream.set_excluded(true);
+            healthy_count -= 1;
+            metrics_collector.record_upstream_health(&upstream.config().name, false);
+        }
+
         metrics_collector.record_healthy_upstream_count(healthy_count);
 
         if max_finalized_block > 0 {
@@ -283,19 +380,19 @@ impl HealthChecker {
         {
             // Higher block numbers have already been recorded as the new tip above
             if max_block >= previous_tip || get_tip(reorg_mgr) != previous_tip {
-                *missed_tip = MissedTip::default();
+                missed_tip.restart(0);
             } else {
                 if missed_tip.tip != previous_tip {
-                    *missed_tip = MissedTip { tip: previous_tip, checks: 0 };
+                    missed_tip.restart(previous_tip);
                 }
                 missed_tip.checks += 1;
                 // Finalized blocks are never replaced, so the providers have to be sure about it
                 let is_reset = max_block <= reorg_mgr.get_finalized_block();
                 if is_reset && missed_tip.checks >= CHECKS_BEFORE_RESET {
-                    *missed_tip = MissedTip::default();
+                    missed_tip.restart(0);
                     reorg_mgr.reset_chain(previous_tip, max_block).await;
                 } else if !is_reset && missed_tip.checks >= CHECKS_BEFORE_ROLLBACK {
-                    *missed_tip = MissedTip::default();
+                    missed_tip.restart(0);
                     reorg_mgr.roll_back(previous_tip, max_block).await;
                 } else {
                     // The provider with the latest block may just have failed or be a bit slower
@@ -707,11 +804,12 @@ mod tests {
         tip: u64,
         fork: u64,
         finalized: Option<u64>,
+        chain_id: u64,
     }
 
     impl MockChain {
         fn new(tip: u64, fork: u64) -> Self {
-            Self { tip, fork, finalized: None }
+            Self { tip, fork, finalized: None, chain_id: 1 }
         }
 
         fn hash(self, number: u64) -> [u8; 32] {
@@ -723,7 +821,7 @@ mod tests {
         fn answer(self, request: &serde_json::Value) -> serde_json::Value {
             let hex = |hash: [u8; 32]| crate::utils::hex_buffer::format_hash32(&hash);
             if request["method"] == "eth_chainId" {
-                return serde_json::json!("0x1");
+                return serde_json::json!(format!("{:#x}", self.chain_id));
             }
             let number = match (request["params"][0].as_str(), self.finalized) {
                 (None, _) => return serde_json::json!(format!("{:#x}", self.tip)),
@@ -748,26 +846,13 @@ mod tests {
         reorgs: Arc<ReorgManager>,
         cache: Arc<crate::cache::CacheManager>,
         missed_tip: MissedTip,
-        _server: mockito::ServerGuard,
+        servers: Vec<mockito::ServerGuard>,
     }
 
     impl HttpOnly {
         async fn new() -> Self {
             let chain = Arc::new(std::sync::Mutex::new(MockChain::new(100, u64::MAX)));
-            let answers = Arc::clone(&chain);
-            let mut server = mockito::Server::new_async().await;
-            server
-                .mock("POST", "/")
-                .with_body_from_request(move |request| {
-                    let request = serde_json::from_slice(request.body().unwrap()).unwrap();
-                    let result = answers.lock().unwrap().answer(&request);
-                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
-                        .to_string()
-                        .into_bytes()
-                })
-                .expect_at_least(1)
-                .create_async()
-                .await;
+            let server = Self::start(&chain).await;
 
             let (upstreams, state) = create_test_upstream_manager();
             upstreams.add_upstream(test_config("provider", &server.url()));
@@ -790,7 +875,7 @@ mod tests {
                 reorgs,
                 cache,
                 missed_tip: MissedTip::default(),
-                _server: server,
+                servers: vec![server],
             };
             setup.check().await;
             tokio::task::yield_now().await;
@@ -803,6 +888,41 @@ mod tests {
                 setup.cache.insert_header(header).await;
             }
             setup
+        }
+
+        async fn start(chain: &Arc<std::sync::Mutex<MockChain>>) -> mockito::ServerGuard {
+            let answers = Arc::clone(chain);
+            let mut server = mockito::Server::new_async().await;
+            server
+                .mock("POST", "/")
+                .with_body_from_request(move |request| {
+                    let request = serde_json::from_slice(request.body().unwrap()).unwrap();
+                    let result = answers.lock().unwrap().answer(&request);
+                    serde_json::json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                        .to_string()
+                        .into_bytes()
+                })
+                .expect_at_least(1)
+                .create_async()
+                .await;
+            server
+        }
+
+        async fn add_provider(
+            &mut self,
+            name: &str,
+            chain: MockChain,
+        ) -> Arc<std::sync::Mutex<MockChain>> {
+            let chain = Arc::new(std::sync::Mutex::new(chain));
+            let server = Self::start(&chain).await;
+            self.upstreams.add_upstream(test_config(name, &server.url()));
+            self.servers.push(server);
+            chain
+        }
+
+        async fn healthy(&self) -> Vec<String> {
+            let healthy = self.upstreams.get_healthy_upstreams().await;
+            healthy.iter().map(|upstream| upstream.config().name.to_string()).collect()
         }
 
         async fn check(&mut self) {
@@ -877,7 +997,7 @@ mod tests {
         assert_eq!(setup.state.finalized_block(), 98);
 
         // The test network was started again
-        *setup.chain.lock().unwrap() = MockChain { tip: 95, fork: 0, finalized: Some(94) };
+        *setup.chain.lock().unwrap() = MockChain { finalized: Some(94), ..MockChain::new(95, 0) };
         for _ in 0..2 {
             setup.check().await;
             assert_eq!(setup.state.current_tip(), 100);
@@ -893,6 +1013,75 @@ mod tests {
         setup.check().await;
         assert_eq!(setup.state.current_tip(), 96);
         assert_eq!(setup.state.finalized_block(), 94);
+    }
+
+    #[tokio::test]
+    async fn test_a_single_provider_cannot_set_an_impossible_tip() {
+        let mut setup = HttpOnly::new().await;
+        setup.add_provider("second", MockChain::new(100, u64::MAX)).await;
+        setup.add_provider("wrong", MockChain::new(5_000_000, u64::MAX)).await;
+        for tip in 101..=106 {
+            setup.set_chain(tip, u64::MAX);
+            setup.check().await;
+            assert_eq!(setup.state.current_tip(), tip);
+        }
+        assert_eq!(setup.cached(), (90..=100).collect::<Vec<_>>());
+    }
+
+    #[tokio::test]
+    async fn test_a_tip_far_ahead_is_used_if_it_can_be_right() {
+        // The only provider
+        let mut setup = HttpOnly::new().await;
+        setup.set_chain(5_000_000, u64::MAX);
+        setup.check().await;
+        assert_eq!(setup.state.current_tip(), 5_000_000);
+
+        // Two providers agree, for example because Prism had no connection for a while
+        let mut setup = HttpOnly::new().await;
+        setup.set_chain(5_000_000, u64::MAX);
+        setup.add_provider("second", MockChain::new(5_000_003, u64::MAX)).await;
+        setup.check().await;
+        assert_eq!(setup.state.current_tip(), 5_000_003);
+
+        // The other one still loads the chain, or is stuck
+        let mut setup = HttpOnly::new().await;
+        setup.add_provider("second", MockChain::new(5_000_000, u64::MAX)).await;
+        setup.check().await;
+        assert_eq!(setup.state.current_tip(), 100);
+        assert_eq!(setup.healthy().await, ["provider"]);
+        // The tip has not moved for a while
+        let (_, since) = setup.missed_tip.stuck.as_mut().unwrap();
+        *since = since.checked_sub(STUCK_TIP_AGE).unwrap();
+        setup.check().await;
+        assert_eq!(setup.state.current_tip(), 5_000_000);
+        assert_eq!(setup.healthy().await, ["provider", "second"]);
+    }
+
+    #[tokio::test]
+    async fn test_a_provider_of_another_chain_is_not_used() {
+        let mut setup = HttpOnly::new().await;
+        let other = MockChain { chain_id: 137, ..MockChain::new(5_000_000, u64::MAX) };
+        let other = setup.add_provider("other", other).await;
+        for _ in 0..4 {
+            setup.check().await;
+            assert_eq!(setup.healthy().await, ["provider"]);
+            assert_eq!(setup.state.current_tip(), 100);
+        }
+        // The provider was corrected
+        *other.lock().unwrap() = MockChain::new(100, u64::MAX);
+        setup.check().await;
+        setup.check().await;
+        assert_eq!(setup.healthy().await, ["provider", "other"]);
+
+        // Without a provider of the configured chain, this is probably an error in the
+        // configuration
+        let mut setup = HttpOnly::new().await;
+        setup.upstreams.remove_upstream("provider");
+        let other = MockChain { chain_id: 137, ..MockChain::new(200, u64::MAX) };
+        setup.add_provider("other", other).await;
+        setup.check().await;
+        assert_eq!(setup.healthy().await, ["other"]);
+        assert_eq!(setup.state.current_tip(), 200);
     }
 
     #[tokio::test]
