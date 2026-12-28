@@ -16,7 +16,7 @@ use super::{
     handlers::{BlocksHandler, ReceiptsFetch, RequestedBlock},
 };
 use crate::{
-    cache::reorg_manager::Head,
+    cache::{reorg_manager::Head, types::BlockHeader},
     metrics::record_checked_request,
     types::{JsonRpcRequest, JsonRpcResponse},
     upstream::errors::UpstreamError,
@@ -43,6 +43,9 @@ const RECEIPT_ATTEMPTS: usize = 3;
 
 /// How long to wait before the next attempt. After a reorg, the providers need a moment.
 const RECEIPT_PAUSE: Duration = Duration::from_millis(500);
+
+/// How many blocks of a request for logs are loaded again because they are from another chain.
+const MAX_REPLACED_BLOCKS: usize = 32;
 
 /// Why there are no checked receipts.
 enum Failure {
@@ -81,6 +84,14 @@ enum FoundReceipt {
     Checked(JsonRpcResponse),
     /// Nobody has something that can be checked
     Unchecked(JsonRpcResponse),
+}
+
+/// The logs of one block that belong to a filter.
+struct BlockLogs {
+    hash: [u8; 32],
+    /// The hash of the block before it
+    parent: [u8; 32],
+    logs: Vec<Value>,
 }
 
 /// Loads the receipts of blocks and compares them with the headers.
@@ -241,11 +252,28 @@ impl CheckedReceipts {
         self.blocks.fetch_receipts(&request).await.ok()
     }
 
-    /// Returns all receipts of a block, after they were compared with its header and transactions.
-    async fn load_receipts(&self, block: RequestedBlock) -> Result<Vec<Value>, Failure> {
-        // Only what was checked is stored
-        if let Some(Value::Array(receipts)) = self.blocks.receipts_from_cache(block) {
-            return Ok(receipts);
+    /// Returns the header of a block and its receipts, if all of them are cached. Only what was
+    /// checked is stored.
+    fn cached_receipts(&self, block: RequestedBlock) -> Option<(Arc<BlockHeader>, Vec<Value>)> {
+        let header = match block {
+            RequestedBlock::Number(number) => self.ctx.cache_manager.get_header_by_number(number),
+            RequestedBlock::Hash(hash) => self.ctx.cache_manager.get_header_by_hash(&hash),
+        }?;
+        // By its hash, because the block with this number can change
+        match self.blocks.receipts_from_cache(RequestedBlock::Hash(header.hash))? {
+            Value::Array(receipts) => Some((header, receipts)),
+            _ => None,
+        }
+    }
+
+    /// Returns the hash of a block and all of its receipts, after they were compared with its
+    /// header and transactions.
+    async fn load_receipts(
+        &self,
+        block: RequestedBlock,
+    ) -> Result<([u8; 32], Vec<Value>), Failure> {
+        if let Some((header, receipts)) = self.cached_receipts(block) {
+            return Ok((header.hash, receipts));
         }
         // Both requests at the same time save a round trip
         let (loaded, early) = tokio::join!(self.load_block(block, true), self.request_early(block));
@@ -257,7 +285,7 @@ impl CheckedReceipts {
                 match self.compare(hash, receipts).await? {
                     (ReceiptsMatch::Yes, receipts) => {
                         self.blocks.cache_receipts(&response, block, started).await;
-                        return Ok(receipts);
+                        return Ok((hash, receipts));
                     }
                     (ReceiptsMatch::Unknown, _) => asked.extend(response.serving_upstream),
                     // Now that the block is known, the router asks other providers
@@ -291,7 +319,7 @@ impl CheckedReceipts {
                 }
             }
             match result {
-                (ReceiptsMatch::Yes, receipts) => return Ok(receipts),
+                (ReceiptsMatch::Yes, receipts) => return Ok((hash, receipts)),
                 (ReceiptsMatch::No, _) => failure = Failure::wrong(number),
                 (ReceiptsMatch::Unknown, _) => {}
             }
@@ -312,7 +340,7 @@ impl CheckedReceipts {
             match self.compare_result(hash, receipts).await? {
                 (ReceiptsMatch::Yes, receipts) => {
                     self.blocks.cache_receipts(&response, block, started).await;
-                    return Ok(receipts);
+                    return Ok((hash, receipts));
                 }
                 (ReceiptsMatch::No, _) => failure = Failure::wrong(number),
                 (ReceiptsMatch::Unknown, _) => {}
@@ -415,7 +443,7 @@ impl CheckedReceipts {
                 break;
             }
             let receipts = match self.load_receipts(RequestedBlock::Number(number)).await {
-                Ok(receipts) => receipts,
+                Ok((_, receipts)) => receipts,
                 Err(Failure::Unchecked) => {
                     needs_time = false;
                     unchecked.get_or_insert((response.clone(), number));
@@ -548,29 +576,72 @@ impl CheckedReceipts {
         blocks: Vec<RequestedBlock>,
     ) -> Result<Vec<Value>, Failure> {
         let query = Arc::new(query);
-        let logs = futures::stream::iter(blocks.into_iter().map(|block| {
+        let first = blocks.first().copied();
+        let found = futures::stream::iter(blocks.into_iter().map(|block| {
             let (this, query) = (self.clone(), Arc::clone(&query));
             async move { this.logs_in_block(&query, block).await }
         }));
-        logs.buffered(PARALLEL_BLOCKS).try_concat().await
+        let mut found: Vec<BlockLogs> = found.buffered(PARALLEL_BLOCKS).try_collect().await?;
+        if let Some(RequestedBlock::Number(first)) = first {
+            self.link(&query, first, &mut found).await?;
+        }
+        Ok(found.into_iter().flat_map(|block| block.logs).collect())
+    }
+
+    /// Makes sure that these blocks, whose numbers start with `first`, are from one chain.
+    ///
+    /// Each of them was requested by its number. During a reorg, some can be from the old chain:
+    /// because it happened in the meantime, because they were cached, or because the providers do
+    /// not agree yet. The last block decides, and the ones before it are requested by the hash
+    /// that the next block names. Without a reorg, this needs no request.
+    async fn link(
+        &self,
+        query: &LogQuery,
+        first: u64,
+        found: &mut [BlockLogs],
+    ) -> Result<(), Failure> {
+        let mut replaced = 0;
+        for index in (0..found.len().saturating_sub(1)).rev() {
+            let number = first + index as u64;
+            let parent = found[index + 1].parent;
+            if found[index].hash == parent {
+                continue;
+            }
+            debug!(block = number, "a block for logs is from another chain than the next one");
+            if let Some(failure) = self.other_proven_block(RequestedBlock::Number(number), parent) {
+                return Err(failure);
+            }
+            replaced += 1;
+            if replaced > MAX_REPLACED_BLOCKS {
+                return Err(Failure::Unchecked);
+            }
+            found[index] = self.logs_in_block(query, RequestedBlock::Hash(parent)).await?;
+        }
+        Ok(())
     }
 
     async fn logs_in_block(
         &self,
         query: &LogQuery,
         block: RequestedBlock,
-    ) -> Result<Vec<Value>, Failure> {
-        if let Some(Value::Array(receipts)) = self.blocks.receipts_from_cache(block) {
-            return Ok(query.find_in(&receipts));
+    ) -> Result<BlockLogs, Failure> {
+        if let Some((header, receipts)) = self.cached_receipts(block) {
+            let logs = query.find_in(&receipts);
+            return Ok(BlockLogs { hash: header.hash, parent: header.parent_hash, logs });
         }
         // Never closed, so this cannot fail
         let _permit = self.loading.acquire().await;
         // The header says if the block can have such logs, and is much smaller than the block
-        let (_, hash) = self.load_block(block, false).await?;
-        if !self.verifier().may_have_logs(hash.into(), query) {
-            return Ok(Vec::new());
+        let (_, mut hash) = self.load_block(block, false).await?;
+        let mut logs = Vec::new();
+        if self.verifier().may_have_logs(hash.into(), query) {
+            // After a reorg, this can be another block than before
+            let (loaded, receipts) = self.load_receipts(block).await?;
+            hash = loaded;
+            logs = query.find_in(&receipts);
         }
-        Ok(query.find_in(&self.load_receipts(block).await?))
+        let parent = self.verifier().parent_of(hash.into()).ok_or(Failure::Unchecked)?;
+        Ok(BlockLogs { hash, parent: parent.0, logs })
     }
 }
 
@@ -583,9 +654,56 @@ mod tests {
         chain::ChainState,
         metrics::MetricsCollector,
         types::UpstreamConfig,
-        upstream::UpstreamManagerBuilder,
+        upstream::{UpstreamManager, UpstreamManagerBuilder},
         verification::{block_hash, VerificationConfig},
     };
+
+    fn checked_receipts(
+        upstreams: Arc<UpstreamManager>,
+        state: Arc<ChainState>,
+    ) -> CheckedReceipts {
+        let cache = CacheManager::new(&CacheManagerConfig::default(), state).unwrap();
+        CheckedReceipts::new(Arc::new(SharedContext {
+            cache_manager: Arc::new(cache),
+            upstream_manager: upstreams,
+            metrics_collector: Arc::new(MetricsCollector::new().unwrap()),
+            alert_manager: Arc::new(AlertManager::new()),
+        }))
+    }
+
+    /// The next block names another one than the light client has proven.
+    #[tokio::test]
+    async fn test_a_proven_block_is_not_replaced_by_the_one_that_the_next_block_names() {
+        for (strict, is_final) in [(false, false), (false, true), (true, false)] {
+            let config = VerificationConfig { strict, logs: true, ..Default::default() };
+            let state = Arc::new(ChainState::new());
+            let builder = UpstreamManagerBuilder::new().verification_config(config);
+            let upstreams = Arc::new(builder.chain_state(Arc::clone(&state)).build().unwrap());
+            let blocks = upstreams.proven_blocks();
+            if is_final {
+                blocks.finalize((100, [1; 32].into())).unwrap();
+            } else {
+                blocks.finalize((99, [9; 32].into())).unwrap();
+                assert!(blocks.add_head((100, [1; 32].into()), [9; 32].into()));
+            }
+            let checked = checked_receipts(upstreams, state);
+            let query = LogQuery::read(&json!({})).unwrap();
+            let block = |hash, parent| BlockLogs {
+                hash: [hash; 32],
+                parent: [parent; 32],
+                logs: Vec::new(),
+            };
+            let same_chain = &mut [block(1, 9), block(2, 1)];
+            assert!(checked.link(&query, 100, same_chain).await.is_ok());
+            let result = checked.link(&query, 100, &mut [block(1, 9), block(3, 7)]).await;
+            if strict || is_final {
+                assert!(matches!(result, Err(Failure::Wrong(_))));
+            } else {
+                // This can be a reorg, so the request is answered as usual
+                assert!(matches!(result, Err(Failure::Unchecked)));
+            }
+        }
+    }
 
     /// The only provider returns a block without logs, but another one is proven.
     #[tokio::test]
@@ -631,13 +749,7 @@ mod tests {
                     assert!(blocks.add_head((NUMBER, proven.into()), [1; 32].into()));
                 }
             }
-            let cache = CacheManager::new(&CacheManagerConfig::default(), state).unwrap();
-            let checked = CheckedReceipts::new(Arc::new(SharedContext {
-                cache_manager: Arc::new(cache),
-                upstream_manager: upstreams,
-                metrics_collector: Arc::new(MetricsCollector::new().unwrap()),
-                alert_manager: Arc::new(AlertManager::new()),
-            }));
+            let checked = checked_receipts(upstreams, state);
             let filter = json!([{"fromBlock": "0x64", "toBlock": "0x64"}]);
             let request = JsonRpcRequest::new("eth_getLogs", Some(filter), json!(1));
             let result = checked.find_logs(&request).await;

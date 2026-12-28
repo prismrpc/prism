@@ -65,7 +65,12 @@ export function EditProvider({ provider, onClose }: { provider: Provider; onClos
       const weight = Number(form.get("weight"))
       if (isFixed) return api.setWeight(provider.id, weight)
       // The URL shown is masked. Sending it back would replace the real one, so only a new one is sent.
-      return api.updateProvider(provider.id, { name: text(form, "name"), url: text(form, "url") || undefined, weight })
+      return api.updateProvider(provider.id, {
+        name: text(form, "name"),
+        url: text(form, "url") || undefined,
+        wsUrl: text(form, "wsUrl") || undefined,
+        weight,
+      })
     },
     done: "Changes saved",
     refresh: [["providers"], ["provider"], ["rules"]],
@@ -88,6 +93,22 @@ export function EditProvider({ provider, onClose }: { provider: Provider; onClos
               <>
                 Leave this empty to keep <span className="code">{provider.url}</span>
               </>
+            }
+          />
+          <Field
+            label="New WebSocket URL"
+            name="wsUrl"
+            type="url"
+            autoComplete="off"
+            placeholder="wss://"
+            hint={
+              provider.wsUrl ? (
+                <>
+                  Leave this empty to keep <span className="code">{provider.wsUrl}</span>. If you enter a new URL above, enter this one again too, because the old one is removed then.
+                </>
+              ) : (
+                "Optional. Prism then hears about new blocks sooner."
+              )
             }
           />
         </>

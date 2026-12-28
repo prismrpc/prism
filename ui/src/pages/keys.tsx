@@ -1,12 +1,13 @@
 import { useQuery } from "@tanstack/react-query"
 import { useEffect, useRef, useState } from "react"
+import { Ago } from "@/components/ago"
 import { Bars, methodBars } from "@/components/charts"
 import { Dialog } from "@/components/dialog"
 import { Field } from "@/components/field"
 import { Figures, Loaded, PageHeader, Section, TableScroll } from "@/components/page"
 import { Status } from "@/components/status"
 import { api, ApiError } from "@/lib/api"
-import { ago, count, date, plural } from "@/lib/format"
+import { count, date, plural } from "@/lib/format"
 import { useAction } from "@/lib/queries"
 import { methodChoices } from "@/lib/methods"
 import type { ApiKey, CreatedKey } from "@/lib/types"
@@ -26,16 +27,15 @@ function MethodPicker({ selected }: { selected: string[] }) {
         <input type="radio" name="methodMode" value="some" checked={isLimited} onChange={() => setLimited(true)} className="size-4.5 accent-link" />
         Only these
       </label>
-      {isLimited && (
-        <div className="grid gap-x-4 gap-y-2 pl-7 sm:grid-cols-2">
-          {methodChoices(selected).map((method) => (
-            <label key={method} className="flex items-center gap-2.5">
-              <input type="checkbox" name="method" value={method} defaultChecked={selected.includes(method)} className="size-4.5 shrink-0 accent-link" />
-              <span className="code">{method}</span>
-            </label>
-          ))}
-        </div>
-      )}
+      {/* Stays there, so that the choice is not lost. Fields that are disabled are not sent. */}
+      <fieldset disabled={!isLimited} hidden={!isLimited} aria-label="Allowed methods" className="grid gap-x-4 gap-y-2 pl-7 sm:grid-cols-2">
+        {methodChoices(selected).map((method) => (
+          <label key={method} className="flex items-center gap-2.5">
+            <input type="checkbox" name="method" value={method} defaultChecked={selected.includes(method)} className="size-4.5 shrink-0 accent-link" />
+            <span className="code">{method}</span>
+          </label>
+        ))}
+      </fieldset>
     </fieldset>
   )
 }
@@ -173,7 +173,8 @@ type Open = { kind: "create" } | { kind: "edit" | "revoke" | "usage"; key: ApiKe
 export function Keys() {
   const keys = useQuery({ queryKey: ["keys"], queryFn: api.keys, refetchInterval: 30_000 })
   const [open, setOpen] = useState<Open>(null)
-  const [created, setCreated] = useState<CreatedKey | null>(null)
+  // Each one can only be seen here, so a new one must not replace the others
+  const [created, setCreated] = useState<CreatedKey[]>([])
   const close = () => setOpen(null)
 
   // Without [auth], Prism does not have these endpoints at all
@@ -204,7 +205,9 @@ export function Keys() {
         </p>
       </PageHeader>
 
-      {created && <NewKey created={created} onClose={() => setCreated(null)} />}
+      {created.map((key) => (
+        <NewKey key={key.id} created={key} onClose={() => setCreated((all) => all.filter(({ id }) => id !== key.id))} />
+      ))}
 
       <Section title="Keys">
         <Loaded query={keys}>
@@ -239,7 +242,7 @@ export function Keys() {
                             {count(key.rateLimitRefillRate)} per second
                             {key.dailyRequestLimit !== null && <span className="block text-muted">{count(key.dailyRequestLimit)} per day</span>}
                           </td>
-                          <td className="whitespace-nowrap">{key.lastUsedAt ? ago(key.lastUsedAt) : "Never"}</td>
+                          <td className="whitespace-nowrap">{key.lastUsedAt ? <Ago time={key.lastUsedAt} /> : "Never"}</td>
                           <td className="whitespace-nowrap">{date(key.createdAt)}</td>
                           <td className="number">
                             <span className="inline-flex gap-6">
@@ -271,7 +274,7 @@ export function Keys() {
       </Section>
 
       {open?.kind === "usage" && <Usage apiKey={open.key} onClose={close} />}
-      {open?.kind === "create" && <CreateKey onCreated={setCreated} onClose={close} />}
+      {open?.kind === "create" && <CreateKey onCreated={(key) => setCreated((all) => [key, ...all])} onClose={close} />}
       {open?.kind === "edit" && <EditKey apiKey={open.key} onClose={close} />}
       {open?.kind === "revoke" && <RevokeKey apiKey={open.key} onClose={close} />}
     </>

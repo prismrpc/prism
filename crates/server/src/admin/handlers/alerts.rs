@@ -9,13 +9,22 @@ use axum::{
     Json,
 };
 use prism_core::{
-    alerts::{Alert, AlertCondition, AlertRule, AlertSeverity, AlertStatus},
+    alerts::{Alert, AlertCondition, AlertManager, AlertRule, AlertSeverity, AlertStatus},
     upstream::UpstreamManager,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 
-use crate::admin::{audit, types::AdminApiError, AdminState};
+use crate::admin::{
+    audit,
+    types::{AdminApiError, Changed},
+    AdminState,
+};
+
+/// Adds to the answer whether the changes of the rules could be stored.
+fn changed<T>(alerts: &AlertManager, result: T) -> Json<Changed<T>> {
+    Json(Changed { result, unsaved_changes: alerts.has_unsaved_changes() })
+}
 
 /// Maximum length for alert rule names.
 const MAX_ALERT_RULE_NAME_LENGTH: usize = 256;
@@ -409,7 +418,7 @@ pub async fn list_rules(State(state): State<AdminState>) -> impl IntoResponse {
     tag = "Alerts",
     request_body = CreateAlertRuleRequest,
     responses(
-        (status = 200, description = "Alert rule created", body = AlertRule),
+        (status = 200, description = "Alert rule created", body = Changed<AlertRule>),
         (status = 400, description = "Invalid rule, for example for an unknown upstream", body = crate::admin::types::AdminApiError),
         (status = 409, description = "Rule with same ID already exists", body = crate::admin::types::AdminApiError)
     )
@@ -419,7 +428,7 @@ pub async fn create_rule(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<CreateAlertRuleRequest>,
-) -> Result<Json<AlertRule>, crate::admin::types::AdminApiErrorResponse> {
+) -> Result<Json<Changed<AlertRule>>, crate::admin::types::AdminApiErrorResponse> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
     let alert_manager = &state.proxy_engine.get_alert_manager();
 
@@ -453,7 +462,7 @@ pub async fn create_rule(
             "created alert rule"
         );
 
-        Ok(Json(rule))
+        Ok(changed(alert_manager, rule))
     } else {
         Err(AdminApiError::rule_conflict())
     }
@@ -471,7 +480,7 @@ pub async fn create_rule(
     ),
     request_body = UpdateAlertRuleRequest,
     responses(
-        (status = 200, description = "Alert rule updated", body = AlertRule),
+        (status = 200, description = "Alert rule updated", body = Changed<AlertRule>),
         (status = 400, description = "Invalid rule, for example for an unknown upstream", body = crate::admin::types::AdminApiError),
         (status = 404, description = "Alert rule not found", body = crate::admin::types::AdminApiError)
     )
@@ -482,7 +491,7 @@ pub async fn update_rule(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(rule_id): Path<String>,
     Json(payload): Json<UpdateAlertRuleRequest>,
-) -> Result<Json<AlertRule>, crate::admin::types::AdminApiErrorResponse> {
+) -> Result<Json<Changed<AlertRule>>, crate::admin::types::AdminApiErrorResponse> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
     let alert_manager = &state.proxy_engine.get_alert_manager();
 
@@ -521,7 +530,7 @@ pub async fn update_rule(
             "updated alert rule"
         );
 
-        Ok(Json(rule))
+        Ok(changed(alert_manager, rule))
     } else {
         Err(AdminApiError::rule_not_found(&rule_id))
     }
@@ -538,7 +547,7 @@ pub async fn update_rule(
         ("id" = String, Path, description = "Alert rule ID")
     ),
     responses(
-        (status = 200, description = "Alert rule deleted", body = SuccessResponse),
+        (status = 200, description = "Alert rule deleted", body = Changed<SuccessResponse>),
         (status = 404, description = "Alert rule not found", body = crate::admin::types::AdminApiError)
     )
 )]
@@ -547,7 +556,7 @@ pub async fn delete_rule(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(rule_id): Path<String>,
-) -> Result<Json<SuccessResponse>, crate::admin::types::AdminApiErrorResponse> {
+) -> Result<Json<Changed<SuccessResponse>>, crate::admin::types::AdminApiErrorResponse> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
     let alert_manager = &state.proxy_engine.get_alert_manager();
 
@@ -561,7 +570,8 @@ pub async fn delete_rule(
             "deleted alert rule"
         );
 
-        Ok(Json(SuccessResponse { success: true, message: Some("Rule deleted".to_string()) }))
+        let message = Some("Rule deleted".to_string());
+        Ok(changed(alert_manager, SuccessResponse { success: true, message }))
     } else {
         Err(AdminApiError::rule_not_found(&rule_id))
     }
@@ -578,7 +588,7 @@ pub async fn delete_rule(
         ("id" = String, Path, description = "Alert rule ID")
     ),
     responses(
-        (status = 200, description = "Alert rule toggled", body = ToggleResponse),
+        (status = 200, description = "Alert rule toggled", body = Changed<ToggleResponse>),
         (status = 404, description = "Alert rule not found", body = crate::admin::types::AdminApiError)
     )
 )]
@@ -586,7 +596,7 @@ pub async fn toggle_rule(
     State(state): State<AdminState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(rule_id): Path<String>,
-) -> Result<Json<ToggleResponse>, crate::admin::types::AdminApiErrorResponse> {
+) -> Result<Json<Changed<ToggleResponse>>, crate::admin::types::AdminApiErrorResponse> {
     let alert_manager = &state.proxy_engine.get_alert_manager();
 
     alert_manager
@@ -595,7 +605,7 @@ pub async fn toggle_rule(
             // Audit log the rule toggle
             let details = serde_json::json!({"enabled": enabled});
             audit::log_update("alert_rule", &rule_id, Some(addr), Some(details));
-            Json(ToggleResponse { enabled })
+            changed(alert_manager, ToggleResponse { enabled })
         })
         .ok_or_else(|| AdminApiError::rule_not_found(&rule_id))
 }

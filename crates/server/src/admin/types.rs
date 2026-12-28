@@ -121,6 +121,8 @@ pub struct Upstream {
     pub id: String,
     pub name: String,
     pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ws_url: Option<String>,
     /// Whether the upstream is used. Disabled upstreams are always `unhealthy`.
     pub enabled: bool,
     pub status: UpstreamStatus,
@@ -366,6 +368,25 @@ pub struct SuccessResponse {
     pub success: bool,
 }
 
+/// Answer to a change that is stored in a file, so that it is still there after a restart.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Changed<T> {
+    #[serde(flatten)]
+    pub result: T,
+    /// The change is in use, but the file could not be written, so a restart undoes it.
+    pub unsaved_changes: bool,
+}
+
+/// Answer after the circuit breaker of an upstream was reset.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct CircuitBreakerResetResponse {
+    /// The circuit breaker is closed.
+    pub success: bool,
+    /// Whether the upstream passed the health check after that. Otherwise it gets no requests.
+    pub healthy: bool,
+}
+
 /// Health check result for a single upstream.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -452,12 +473,26 @@ fn default_timeout() -> u64 {
     30
 }
 
+/// Reads a field that is there, also if it is `null`. Without it, the default applies.
+fn present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(deserializer).map(Some)
+}
+
 /// Request to update an existing upstream.
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateUpstreamRequest {
     pub name: Option<String>,
     pub url: Option<String>,
+    /// The new WebSocket URL, or `null` to remove it. Without this field it stays, unless `url`
+    /// changes: then it is removed, because it belongs to the old URL.
+    #[serde(default, deserialize_with = "present")]
+    #[schema(value_type = Option<String>)]
+    pub ws_url: Option<Option<String>>,
     pub weight: Option<u32>,
     pub enabled: Option<bool>,
 }

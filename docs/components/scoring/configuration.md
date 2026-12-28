@@ -116,7 +116,7 @@ Minimum number of latency samples required before scoring becomes active for an 
 min_samples = 20  # Require more samples for reliability
 ```
 
-**Important**: Upstreams with fewer than `min_samples` are excluded from scoring and won't appear in `get_ranked_upstreams()` results.
+**Important**: Upstreams with fewer than `min_samples` have no score and won't appear in `get_ranked_upstreams()` results. They still get requests: they compete with the average score of the others, reduced by their own errors, rate limits and block lag. If no upstream has a score, the fastest one is used.
 
 ---
 

@@ -424,6 +424,15 @@ impl BlockCache {
         self.bodies_by_hash.get(block_hash).map(|b| Arc::clone(&b))
     }
 
+    /// Counts whether the cache could answer the request of a client.
+    ///
+    /// The lookups do not count themselves, because Prism also makes them for its own purposes, and
+    /// because a client can want more than the cache has, for example the full transactions.
+    pub fn record_request(&self, is_hit: bool) {
+        let counter = if is_hit { &self.hits } else { &self.misses };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn get_block_by_number(
         &self,
@@ -432,13 +441,7 @@ impl BlockCache {
         let header = self.get_header_by_number(block_number);
         let body = header.as_ref().and_then(|h| self.get_body_by_hash(&h.hash));
 
-        if let (Some(h), Some(b)) = (header, body) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            Some((h, b))
-        } else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            None
-        }
+        header.zip(body)
     }
 
     #[must_use]
@@ -449,13 +452,7 @@ impl BlockCache {
         let header = self.get_header_by_hash(block_hash);
         let body = header.as_ref().and_then(|_| self.get_body_by_hash(block_hash));
 
-        if let (Some(h), Some(b)) = (header, body) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            Some((h, b))
-        } else {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            None
-        }
+        header.zip(body)
     }
 
     /// Removes a block from all caches, typically called during chain reorganizations.
@@ -1096,42 +1093,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_hit_miss_tracking_accuracy() {
-        let config = BlockCacheConfig::default();
-        let cache = BlockCache::new(&config).expect("valid config");
-
-        // Initial state
-        assert_eq!(cache.hit_count(), 0);
-        assert_eq!(cache.miss_count(), 0);
-
-        // Insert a complete block
-        let header = create_test_header(1000, 1);
-        let body = create_test_body(1, 2);
-        cache.insert_header(header).await;
-        cache.insert_body(body).await;
-
-        // Hit: both header and body exist
-        let result = cache.get_block_by_number(1000);
-        assert!(result.is_some());
-        assert_eq!(cache.hit_count(), 1);
-        assert_eq!(cache.miss_count(), 0);
-
-        // Miss: a header alone is not a complete block
+    async fn test_only_requests_of_clients_are_counted() {
+        let cache = BlockCache::new(&BlockCacheConfig::default()).expect("valid config");
+        cache.insert_header(create_test_header(1000, 1)).await;
+        cache.insert_body(create_test_body(1, 2)).await;
         cache.insert_header(create_test_header(2000, 2)).await;
+
+        assert!(cache.get_block_by_number(1000).is_some());
+        assert!(cache.get_block_by_hash(&[1u8; 32]).is_some());
+        // A header alone is not a complete block
         assert!(cache.get_block_by_number(2000).is_none());
         assert!(cache.get_block_by_hash(&[2u8; 32]).is_none());
-        assert_eq!(cache.hit_count(), 1);
-        assert_eq!(cache.miss_count(), 2);
+        assert_eq!((cache.hit_count(), cache.miss_count()), (0, 0));
 
-        // Miss: header doesn't exist at all
-        assert!(cache.get_block_by_number(3000).is_none());
-        assert_eq!(cache.hit_count(), 1);
-        assert_eq!(cache.miss_count(), 3);
-
-        // Another hit on the original block
-        assert!(cache.get_block_by_hash(&[1u8; 32]).is_some());
-        assert_eq!(cache.hit_count(), 2);
-        assert_eq!(cache.miss_count(), 3);
+        cache.record_request(true);
+        cache.record_request(false);
+        cache.record_request(true);
+        assert_eq!((cache.hit_count(), cache.miss_count()), (2, 1));
     }
 
     #[tokio::test]

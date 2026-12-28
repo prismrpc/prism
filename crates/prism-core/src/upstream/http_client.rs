@@ -355,7 +355,7 @@ impl HttpClient {
     ///
     /// Some providers answer invalid requests, reverted calls or ranges that are too large with
     /// HTTP 400 or 500. The client needs the JSON-RPC error, and the provider works. Some also
-    /// refuse single methods with HTTP 403 or 404.
+    /// refuse single methods or old blocks with HTTP 403 or 404.
     fn is_error_about_request(status: reqwest::StatusCode, body: &[u8]) -> bool {
         // These are about the access to the provider, whatever the body says
         if matches!(status.as_u16(), 401 | 429) {
@@ -369,7 +369,8 @@ impl HttpClient {
         };
         // With any other message, these can mean a wrong API key or URL
         if matches!(status.as_u16(), 403 | 404) {
-            return RpcErrorCategory::is_method_not_offered(error.code, &error.message);
+            return RpcErrorCategory::is_method_not_offered(error.code, &error.message) ||
+                RpcErrorCategory::is_old_data_refused(error.code, &error.message);
         }
         match RpcErrorCategory::recognize(error.code, &error.message) {
             Some(

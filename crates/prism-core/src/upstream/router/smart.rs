@@ -565,7 +565,9 @@ impl SmartRouter {
         ctx: &RoutingContext,
     ) {
         if let Some(block) = extract_block_number(request, response) {
-            let _ = ctx.chain_state.update_tip_simple(block).await;
+            if ctx.chain_state.is_plausible_block(block) {
+                let _ = ctx.chain_state.update_tip_simple(block).await;
+            }
             ctx.scoring_engine.observe_block(upstream_name, block, asks_for_head(request));
         }
     }
@@ -589,14 +591,16 @@ impl SmartRouter {
         let primary_name = Arc::clone(&primary.config().name);
         let known = Self::names(&upstreams);
         let start = Instant::now();
-        let Hedged { result, running, asked } =
-            ctx.hedger.hedge(&Arc::new(request.clone()), &upstreams).await;
+        let Hedged { result, running, asked } = ctx
+            .hedger
+            .hedge(&Arc::new(request.clone()), &upstreams, Some(&ctx.scoring_engine))
+            .await;
 
-        let serving_name = match &result {
-            Ok(response) => response.serving_upstream.as_ref().unwrap_or(&primary_name),
-            Err(_) => &primary_name,
-        };
-        Self::record_outcome(serving_name, request, start.elapsed(), result.as_ref(), ctx).await;
+        // Everything else is recorded by the hedger, for each upstream that was asked
+        if let Ok(response) = &result {
+            let serving_name = response.serving_upstream.as_ref().unwrap_or(&primary_name);
+            Self::record_block(serving_name, request, response, ctx).await;
+        }
         let result = match result {
             Err(UpstreamError::HashMismatch(first)) => {
                 let others = upstreams.split_off(asked);

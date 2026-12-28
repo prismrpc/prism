@@ -17,7 +17,7 @@ use crate::{
     upstream::{
         consensus::ConsensusEngine,
         endpoint::{UpstreamEndpoint, HEIGHT_CHECK_INTERVAL},
-        errors::UpstreamError,
+        errors::{UpstreamError, NOT_YET_AVAILABLE},
         hedging::HedgeExecutor,
         load_balancer::LoadBalancer,
         scoring::ScoringEngine,
@@ -115,13 +115,25 @@ impl RoutingContext {
     /// logs. The upstreams get a moment to catch up, and if none of them does, the result is empty.
     /// `unavailable_error` is the error for this case.
     ///
+    /// Logs up to the newest block need an upstream that has this block.
+    ///
     /// Upstreams that should be avoided at the moment come last.
     pub async fn get_capable_upstreams(
         &self,
         request: &JsonRpcRequest,
     ) -> Vec<Arc<UpstreamEndpoint>> {
+        self.find_capable_upstreams(request, 1).await
+    }
+
+    /// Same as [`Self::get_capable_upstreams`] if `count` upstreams have to agree. Then the newest
+    /// block is the newest one that this many of them have.
+    async fn find_capable_upstreams(
+        &self,
+        request: &JsonRpcRequest,
+        count: usize,
+    ) -> Vec<Arc<UpstreamEndpoint>> {
         let mut upstreams = self.load_balancer.get_healthy_upstreams().await;
-        if let Some(block) = extract_requested_block(request) {
+        if let Some(block) = self.required_block(request, count).await {
             let mut capable = Vec::new();
             for upstream in &upstreams {
                 if upstream.can_serve_block(block).await {
@@ -134,13 +146,22 @@ impl RoutingContext {
             if capable.is_empty() && may_exist {
                 capable.extend(Self::find_block(&upstreams, block).await);
             }
-            if capable.is_empty() && self.logs_of_known_block(request).await.is_some() {
+            if capable.is_empty() && self.logs_of_known_block(request, block).await {
                 // They are not asked again before this time
                 tokio::time::sleep(HEIGHT_CHECK_INTERVAL).await;
                 capable.extend(Self::find_block(&upstreams, block).await);
                 if capable.is_empty() {
                     tracing::warn!(block, "no healthy upstream has the block of a log request");
                     return capable;
+                }
+            }
+            if capable.is_empty() && request.method == "eth_getLogs" {
+                // The block does not exist yet, so the answer ends with the newest one
+                let newest = self.newest_available_block(count).await;
+                for upstream in &upstreams {
+                    if upstream.can_serve_block(newest).await {
+                        capable.push(Arc::clone(upstream));
+                    }
                 }
             }
             if capable.is_empty() {
@@ -153,34 +174,49 @@ impl RoutingContext {
         upstreams
     }
 
-    /// Returns the last requested block if this is a request for logs and the block exists.
+    /// Returns the block that an upstream needs for this request, if there is one.
+    ///
+    /// This is the requested block. For logs up to the newest block, it is the newest one that
+    /// `count` healthy upstreams are known to have: one that lags behind returns the logs it has
+    /// without an error, and the client would never see the ones that are missing.
+    async fn required_block(&self, request: &JsonRpcRequest, count: usize) -> Option<u64> {
+        if !asks_for_newest_logs(request) {
+            return extract_requested_block(request);
+        }
+        let from_block = request.params.as_ref()?.get(0)?.get("fromBlock");
+        let from_block = from_block.and_then(parse_block_param).unwrap_or(0);
+        let newest = self.newest_available_block(count).await;
+        Some(newest.max(from_block)).filter(|block| *block > 0)
+    }
+
+    /// Returns `true` if this is a request for logs and its last block exists.
     ///
     /// The chain tip alone does not show this: it is rolled back if no working upstream has the
     /// newest block for a while. So blocks that a failed upstream had also exist.
-    async fn logs_of_known_block(&self, request: &JsonRpcRequest) -> Option<u64> {
+    async fn logs_of_known_block(&self, request: &JsonRpcRequest, block: u64) -> bool {
         if request.method != "eth_getLogs" {
-            return None;
+            return false;
         }
-        let block = extract_requested_block(request)?;
         if block <= self.chain_state.current_tip() {
-            return Some(block);
+            return true;
         }
         for upstream in self.load_balancer.get_all_upstreams().iter() {
             if upstream.can_serve_block(block).await {
-                return Some(block);
+                return true;
             }
         }
-        None
+        false
     }
 
     /// Returns the error for a request for which [`Self::get_capable_upstreams`] found nothing.
     pub(super) async fn unavailable_error(&self, request: &JsonRpcRequest) -> UpstreamError {
-        match self.logs_of_known_block(request).await {
-            Some(block) if self.has_healthy_upstreams().await => UpstreamError::RpcError(
-                -32000,
-                format!("block {block} is not available from any provider yet, try again"),
-                None,
-            ),
+        match self.required_block(request, 1).await {
+            Some(block)
+                if self.logs_of_known_block(request, block).await &&
+                    self.has_healthy_upstreams().await =>
+            {
+                UpstreamError::RpcError(-32000, format!("block {block} {NOT_YET_AVAILABLE}"), None)
+            }
             _ => UpstreamError::NoHealthyUpstreams,
         }
     }
@@ -213,7 +249,7 @@ impl RoutingContext {
         request: &JsonRpcRequest,
         known: &[Arc<str>],
     ) -> Vec<Arc<UpstreamEndpoint>> {
-        let Some(block) = extract_requested_block(request) else {
+        let Some(block) = self.required_block(request, 1).await else {
             return Vec::new();
         };
         let mut others = self.load_balancer.get_healthy_upstreams().await;
@@ -239,12 +275,12 @@ impl RoutingContext {
         &self,
         request: &JsonRpcRequest,
     ) -> (Vec<Arc<UpstreamEndpoint>>, Vec<Arc<UpstreamEndpoint>>) {
-        let mut upstreams = self.get_capable_upstreams(request).await;
+        let engine = &self.consensus_engine;
+        let config = engine.get_config().await;
+        let mut upstreams = self.find_capable_upstreams(request, config.min_count).await;
         let Some(block) = extract_requested_block(request) else {
             return (upstreams, Vec::new());
         };
-        let engine = &self.consensus_engine;
-        let config = engine.get_config().await;
         let known = engine.filter_available_upstreams(upstreams.clone()).await.len();
         let mut others = self.load_balancer.get_healthy_upstreams().await;
         others.retain(|other| !upstreams.iter().any(|upstream| Arc::ptr_eq(upstream, other)));
@@ -289,14 +325,20 @@ impl RoutingContext {
         (upstreams, unchecked)
     }
 
-    /// Returns the newest block that a healthy upstream is known to have.
+    /// Returns the newest block that `count` healthy upstreams are known to have, or all of them
+    /// if there are fewer.
     ///
     /// It is never above the chain tip: a reorg lowers the tip at once, but the known heights only
     /// with the next health check.
-    async fn newest_available_block(&self) -> u64 {
-        let upstreams = self.load_balancer.get_healthy_upstreams().await;
-        let heights = join_all(upstreams.iter().map(|upstream| upstream.known_height())).await;
-        heights.into_iter().max().unwrap_or(0).min(self.chain_state.current_tip())
+    async fn newest_available_block(&self, count: usize) -> u64 {
+        let mut upstreams = self.load_balancer.get_healthy_upstreams().await;
+        if count > 1 {
+            upstreams = self.consensus_engine.filter_available_upstreams(upstreams).await;
+        }
+        let mut heights = join_all(upstreams.iter().map(|upstream| upstream.known_height())).await;
+        heights.sort_unstable_by(|a, b| b.cmp(a));
+        let height = heights.get(count.saturating_sub(1)).or(heights.last());
+        height.copied().unwrap_or(0).min(self.chain_state.current_tip())
     }
 
     /// Returns the newest block that a healthy upstream has, if this response is about the newest
@@ -310,7 +352,7 @@ impl RoutingContext {
             return None;
         }
         let answer = extract_block_number(request, response)?;
-        let newest = self.newest_available_block().await;
+        let newest = self.newest_available_block(1).await;
         if newest <= answer {
             return None;
         }
@@ -440,6 +482,18 @@ pub fn extract_requested_block(request: &JsonRpcRequest) -> Option<u64> {
         }
         _ => None,
     }
+}
+
+/// Returns `true` if this is a request for logs up to the newest block.
+fn asks_for_newest_logs(request: &JsonRpcRequest) -> bool {
+    let filter = request.params.as_ref().and_then(|params| params.get(0)?.as_object());
+    let Some(filter) = filter.filter(|_| request.method == "eth_getLogs") else {
+        return false;
+    };
+    let field = |name| filter.get(name).filter(|value| !value.is_null());
+    let is_newest =
+        field("toBlock").is_none_or(|to| matches!(to.as_str(), Some("latest" | "pending")));
+    is_newest && field("blockHash").is_none()
 }
 
 /// Length of a block hash as a hex string with `0x`.

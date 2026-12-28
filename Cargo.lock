@@ -1476,7 +1476,7 @@ checksum = "b94f61472cee1439c0b966b47e3aca9ae07e45d070759512cd390ea2bebc6675"
 
 [[package]]
 name = "cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "chrono",
  "clap",
@@ -4156,7 +4156,7 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "ahash",
  "alloy-consensus",
@@ -5177,7 +5177,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5185,6 +5185,8 @@ dependencies = [
  "chrono",
  "dashmap",
  "futures",
+ "hyper",
+ "hyper-util",
  "lru",
  "parking_lot",
  "prism-core",
@@ -5760,7 +5762,7 @@ dependencies = [
 
 [[package]]
 name = "tests"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "axum",

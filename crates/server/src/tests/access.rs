@@ -303,3 +303,86 @@ async fn admin_api_rejects_keys_that_cannot_work() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{request}");
     }
 }
+
+/// Collects what is logged.
+#[derive(Clone, Default)]
+struct LogText(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogText {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("no panic").write(text)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn api_keys_cannot_read_the_admin_token() {
+    let servers = Servers::start(true, Some(TOKEN)).await;
+    let key = servers
+        .add_key(&[], |key| {
+            key.name = "contractor".to_string();
+            key.scope = ApiKeyScope::Admin;
+        })
+        .await;
+
+    for (header, include_secrets, expected) in [
+        (("X-API-Key", key.as_str()), true, "***"),
+        (("X-API-Key", key.as_str()), false, "***"),
+        (("X-Admin-Token", TOKEN), true, TOKEN),
+        (("X-Admin-Token", TOKEN), false, "***"),
+    ] {
+        let log = LogText::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let path = format!("/admin/config/export?format=json&includeSecrets={include_secrets}");
+        let (status, export) = servers.admin(Method::GET, &path, header, None).await;
+        drop(guard);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(export["admin"]["admin_token"], expected, "{} {include_secrets}", header.0);
+
+        let log = String::from_utf8(log.0.lock().expect("no panic").clone()).expect("text");
+        let audit: Vec<_> = log.lines().filter(|line| line.contains(" audit: ")).collect();
+        assert_eq!(audit.len(), usize::from(include_secrets), "{log}");
+        if let [line] = audit[..] {
+            assert!(line.contains("Export") && line.contains("127.0.0.1"), "{line}");
+            assert_eq!(line.contains("contractor"), header.0 == "X-API-Key", "{line}");
+        }
+        assert!(!log.contains(TOKEN), "{log}");
+    }
+}
+
+#[tokio::test]
+async fn requests_are_counted_if_the_client_gives_up() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.expect("free port");
+    let servers = Servers::start(true, Some(TOKEN)).await;
+    servers
+        .engine
+        .get_upstream_manager()
+        .add_upstream(prism_core::types::UpstreamConfig {
+            url: format!("http://{}/", provider.local_addr().expect("bound")),
+            ..Default::default()
+        });
+    let key = servers.add_key(&[], |_| {}).await;
+    let token = ("X-Admin-Token", TOKEN);
+
+    let request =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{}, "latest"]});
+    // The first request takes longer, because the key is verified
+    assert_eq!(servers.rpc(&key, &json!({})).await.0, StatusCode::BAD_REQUEST);
+    let answer = tokio::time::timeout(Duration::from_millis(3500), servers.rpc(&key, &request));
+    answer.await.expect_err("the provider does not answer");
+
+    let totals = servers.engine.get_metrics_collector().request_totals();
+    assert_eq!((totals.requests, totals.failed), (1, 1));
+    let (_, usage) = servers.admin(Method::GET, "/admin/apikeys/1/usage", token, None).await;
+    assert_eq!(usage["totalRequests"], 1, "{usage}");
+    assert!(usage.to_string().contains("eth_call"), "{usage}");
+}

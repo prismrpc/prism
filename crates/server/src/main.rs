@@ -20,7 +20,11 @@ use prism_core::{
     },
 };
 use rustls::crypto::{aws_lc_rs::default_provider, CryptoProvider};
-use server::{admin, middleware, router};
+use server::{
+    admin,
+    connections::{self, IDLE_TIMEOUT},
+    middleware, router,
+};
 use std::{future::Future, net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
     net::TcpListener,
@@ -326,14 +330,13 @@ async fn run_servers(
     let mut running = JoinSet::new();
     for (name, listener, app) in servers {
         let mut stop_rx = stop_rx.clone();
-        let app = app.into_make_service_with_connect_info::<SocketAddr>();
         running.spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    let _ = stop_rx.wait_for(|stop| *stop).await;
-                })
-                .await
-                .map_err(|e| anyhow::anyhow!("{name} server failed: {e}"))
+            let stop = async move {
+                let _ = stop_rx.wait_for(|stop| *stop).await;
+            };
+            connections::serve(listener, app, IDLE_TIMEOUT, stop).await;
+            debug!(server = name, "server stopped");
+            Ok(())
         });
     }
 
@@ -396,14 +399,14 @@ fn create_app_with_security(
         .layer(propagate_request_id_public)
         .layer(set_request_id_public);
 
-    let mut rpc =
-        Router::new()
-            .route("/", post(router::handle_rpc))
-            .with_state(router::RpcState::new(
-                proxy_engine.clone(),
-                config.server.max_concurrent_requests,
-                config.request_timeout(),
-            ));
+    let mut rpc = Router::new().route("/", post(router::handle_rpc)).with_state(
+        router::RpcState::new(
+            proxy_engine.clone(),
+            config.server.max_concurrent_requests,
+            config.request_timeout(),
+        )
+        .with_max_batch_size(config.max_response_size()),
+    );
 
     if let Some(api_auth) = api_key_auth {
         rpc = rpc

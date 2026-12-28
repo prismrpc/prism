@@ -111,7 +111,7 @@ export const api = {
   deleteProvider: (id: string) => json(upstream(id), { method: "DELETE" }),
   checkProvider: (id: string) => json<T.HealthCheckResult>(`${upstream(id)}/health-check`, { method: "POST" }),
   checkAllProviders: () => json<{ results: T.HealthCheckResult[] }>("/upstreams/health-check", { method: "POST" }),
-  resetBreaker: (id: string) => json(`${upstream(id)}/circuit-breaker/reset`, { method: "PUT" }),
+  resetBreaker: (id: string) => json<{ healthy: boolean }>(`${upstream(id)}/circuit-breaker/reset`, { method: "PUT" }),
 
   cacheStats: () => json<T.CacheStats>("/cache/stats"),
   cacheMemory: () => json<T.CacheMemory[]>("/cache/memory-allocation"),
@@ -129,7 +129,7 @@ export const api = {
   toggleRule: (id: string) => json(`/alerts/rules/${id}/toggle`, { method: "PUT" }),
   deleteRule: (id: string) => json(`/alerts/rules/${id}`, { method: "DELETE" }),
 
-  logs: (filter: T.LogFilter, offset: number, limit: number) => json<T.LogPage>(`/logs${query({ ...filter, offset, limit })}`),
+  logs: (filter: T.LogFilter, page: T.LogPosition, limit: number) => json<T.LogPage>(`/logs${query({ ...filter, ...page, limit })}`),
   logSources: () => json<{ services: string[] }>("/logs/services"),
   exportLogs: async (filter: T.LogFilter) => (await send(`/logs/export${query({ ...filter, limit: 100_000 })}`)).blob(),
 

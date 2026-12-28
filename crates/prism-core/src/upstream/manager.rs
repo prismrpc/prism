@@ -12,7 +12,7 @@ use crate::{
     verification::{proven::ProvenBlocks, VerificationConfig, Verifier},
 };
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{watch, RwLock};
 use tracing::{error, info, warn};
 
@@ -234,6 +234,17 @@ impl UpstreamManager {
         let upstreams = self.load_balancer.get_all_upstreams();
         let upstream = upstreams.iter().find(|u| u.config().name.as_ref() == upstream_name)?;
         upstream.get_health().await.latest_block
+    }
+
+    /// Returns the newest block that each upstream is known to have, by its name.
+    pub(crate) async fn get_latest_blocks(&self) -> HashMap<Arc<str>, u64> {
+        let mut blocks = HashMap::new();
+        for upstream in self.load_balancer.get_all_upstreams().iter() {
+            if let Some(block) = upstream.get_health().await.latest_block {
+                blocks.insert(Arc::clone(&upstream.config().name), block);
+            }
+        }
+        blocks
     }
 
     /// Returns only the healthy upstream endpoints.
@@ -638,9 +649,7 @@ impl UpstreamManager {
             return Err(name_in_use(&request.name));
         }
         if let Some(chain_id) = self.other_chain_id(request.chain_id) {
-            return Err(UpstreamError::InvalidRequest(format!(
-                "All upstreams must have the same chain ID. The others have {chain_id}"
-            )));
+            return Err(other_chain(chain_id));
         }
 
         let now = chrono::Utc::now().to_rfc3339();
@@ -696,12 +705,26 @@ impl UpstreamManager {
             }
         }
 
+        let is_active = self.load_balancer.get_upstream_by_name(&current.name).is_some();
+        if updates.enabled.unwrap_or(current.enabled) && !is_active {
+            if let Some(chain_id) = self.other_chain_id(current.chain_id) {
+                return Err(other_chain(chain_id));
+            }
+        }
+
+        let is_other_url = updates.url.as_ref().is_some_and(|url| *url != current.url);
+        if is_other_url && updates.ws_url.is_none() && current.ws_url.is_some() {
+            warn!(
+                name = %current.name,
+                "provider has a new URL, so its old WebSocket URL is not used anymore"
+            );
+        }
         let registry_update = DynamicUpstreamUpdate {
             name: updates.name.clone(),
             url: updates.url.clone(),
+            ws_url: updates.ws_url.clone().or_else(|| is_other_url.then_some(None)),
             weight: updates.weight,
             enabled: updates.enabled,
-            ..Default::default()
         };
         self.dynamic_registry
             .update(id, registry_update)
@@ -710,8 +733,9 @@ impl UpstreamManager {
             UpstreamError::InvalidRequest("Failed to retrieve updated config".to_string())
         })?;
 
-        let is_same_server =
-            updated_config.name == current.name && updated_config.url == current.url;
+        let is_same_server = updated_config.name == current.name &&
+            updated_config.url == current.url &&
+            updated_config.ws_url == current.ws_url;
         if current.enabled && updated_config.enabled && is_same_server {
             if let Some(upstream) = self.load_balancer.get_upstream_by_name(&current.name) {
                 upstream.set_weight(updated_config.weight);
@@ -768,6 +792,12 @@ impl UpstreamManager {
     }
 }
 
+fn other_chain(chain_id: u64) -> UpstreamError {
+    UpstreamError::InvalidRequest(format!(
+        "All upstreams must have the same chain ID. The others have {chain_id}"
+    ))
+}
+
 /// Request to create a new dynamic upstream.
 #[derive(Debug, Clone)]
 pub struct CreateUpstreamRequest {
@@ -784,6 +814,9 @@ pub struct CreateUpstreamRequest {
 pub struct UpdateUpstreamRequest {
     pub name: Option<String>,
     pub url: Option<String>,
+    /// The new WebSocket URL, or `Some(None)` to remove it. With `None` it stays, unless `url`
+    /// changes: the old one belongs to another server or has an old API key, so it is removed.
+    pub ws_url: Option<Option<String>>,
     pub weight: Option<u32>,
     pub enabled: Option<bool>,
 }
@@ -843,6 +876,11 @@ fn validate_upstream_updates(updates: &UpdateUpstreamRequest) -> Result<(), Upst
     if let Some(ref url) = updates.url {
         if url::Url::parse(url).is_err() {
             return Err(UpstreamError::InvalidRequest("Invalid URL".to_string()));
+        }
+    }
+    if let Some(Some(ref ws_url)) = updates.ws_url {
+        if url::Url::parse(ws_url).is_err() {
+            return Err(UpstreamError::InvalidRequest("Invalid WebSocket URL".to_string()));
         }
     }
 

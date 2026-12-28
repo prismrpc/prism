@@ -191,6 +191,8 @@ Aggregates multiple upstream providers. The proxy engine uses this list for load
 
 `max_response_size_mb` keeps very large answers out of the memory of the server. Prism stops reading an answer as soon as it is larger, and compressed answers count with their unpacked size. The client then gets an error with code -32602 that tells it to ask for less, for example for a smaller block range. The provider stays in use. The request is not sent to another one, because its answer would be just as large. Only methods whose result is always small, such as `eth_getBalance` or `eth_sendRawTransaction`, go to the next provider. The warning `answer is too large` in the log shows when this happens.
 
+The answers of one batch cannot be larger than this together either. The requests after that get the same error code, and are not sent to a provider.
+
 The default is far above what providers send: the receipts of a block of 200 million gas are smaller than 200 MB, even if it contains nothing but the cheapest logs. The logs of 10,000 blocks, the longest range that Prism accepts, fit with about 80 token transfers per block. Set a lower limit on servers with little memory. The limit only counts the answer itself. Parsing it takes several times as much: with logs, the answer and its parsed form together took about 4 times the size in a measurement. An answer that consists of nothing but tiny values takes far more, up to about 100 times its size. So the limit is no complete protection from a provider that sends harmful answers on purpose. Several large answers can also arrive at the same time. `config/docker.toml` sets 128 MB for a container with 2 GB of memory.
 
 ### CacheConfig
@@ -668,8 +670,8 @@ The method uses `Environment::with_prefix("PRISM").separator("__")` which means:
 
 **Error Handling:**
 Returns `ConfigError` if:
-- File parsing fails (invalid TOML syntax)
-- Type conversion fails (e.g., string where number expected)
+- File parsing fails (invalid TOML syntax). The error has the line and column, but not the text of the line, because it can contain an API key
+- Type conversion fails (e.g., string where number expected). The error names the setting, but not the text
 - A required setting is missing, for example the `name` of a provider
 - An environment variable in the file is missing or empty, see below
 

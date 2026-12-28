@@ -176,9 +176,31 @@ fn show(parts: &[Part]) -> String {
 }
 
 impl Replaced {
-    /// Hides the values of variables in an error, which can quote a setting that has the wrong
-    /// type.
+    /// Hides the values of settings in an error, which can quote a setting that has the wrong type.
+    ///
+    /// The names of variables are shown instead of their values. Texts that are written directly
+    /// into the file or into a variable such as `PRISM_UPSTREAMS__PROVIDERS` are left out.
     pub(super) fn hide_in(&self, error: ConfigError) -> ConfigError {
+        let is_only_a_variable = |quoted: &str| {
+            self.0.iter().any(|ReplacedText { text, shown }| {
+                let is_name = shown
+                    .strip_prefix("${")
+                    .and_then(|rest| rest.strip_suffix('}'))
+                    .is_some_and(is_variable_name);
+                let is_text = [text.clone(), text.to_lowercase()]
+                    .iter()
+                    .any(|text| format!("{text:?}") == quoted);
+                is_name && is_text
+            })
+        };
+        let message = error.to_string();
+        let without_texts = remove_texts(&message, is_only_a_variable);
+        let error = if without_texts == message {
+            error
+        } else {
+            ConfigError::Message(without_texts)
+        };
+
         let mut forms = Vec::new();
         for ReplacedText { text, shown } in &self.0 {
             // Some errors have the text as `{:?}`, and those about booleans have it in lowercase
@@ -202,6 +224,34 @@ impl Replaced {
             ConfigError::Message(hidden)
         }
     }
+}
+
+/// Removes the texts that an error about a wrong type quotes, except for those to `keep`.
+///
+/// Such errors look like `invalid type: string "abc", expected an integer`.
+fn remove_texts(message: &str, keep: impl Fn(&str) -> bool) -> String {
+    const START: &str = "string \"";
+    let mut result = String::new();
+    let mut rest = message;
+    while let Some(position) = rest.find(START) {
+        let quoted = &rest[position + START.len() - 1..];
+        let mut is_escaped = false;
+        let end = quoted[1..].find(|c: char| {
+            let is_end = c == '"' && !is_escaped;
+            is_escaped = c == '\\' && !is_escaped;
+            is_end
+        });
+        let (quoted, after) = quoted.split_at(end.map_or(quoted.len(), |end| end + 2));
+
+        result.push_str(&rest[..position]);
+        result.push_str("string");
+        if keep(quoted) {
+            result.push(' ');
+            result.push_str(quoted);
+        }
+        rest = after;
+    }
+    result + rest
 }
 
 /// Replaces `word` where it is not a part of a longer one, because a value can be a single letter.
@@ -374,7 +424,7 @@ mod tests {
         )
         .unwrap();
         let error = replaced.hide_in(file.try_deserialize::<AppConfig>().unwrap_err()).to_string();
-        assert!(error.contains("\"${HOST}-${KEY}\""), "{error}");
+        assert!(error.starts_with("invalid type: string, expected"), "{error}");
 
         assert_eq!(
             replace_word("invalid \"a\" for `a_b`, a", "a", "${X}"),

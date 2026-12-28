@@ -197,6 +197,51 @@ async fn test_valid_request_passes_validation() {
     assert!(result.is_ok(), "Valid request should pass validation: {result:?}");
 }
 
+/// Sends a request to a provider that answers with this error. Returns how many requests were
+/// counted, and how many of them as failed.
+async fn count_with_error(code: i32, message: &str) -> (u64, u64) {
+    let mut provider = RpcMockBuilder::new().await;
+    provider.mock_rpc_error("eth_call", code, message);
+    let engine = create_test_proxy_engine(&provider.url());
+    let request = JsonRpcRequest::new("eth_call", Some(json!([{}, "latest"])), json!(1));
+
+    let response = engine.process_request(request).await.expect("errors are forwarded");
+    assert_eq!(response.error.expect("an error").code, code);
+    let totals = engine.get_metrics_collector().request_totals();
+    (totals.requests, totals.failed)
+}
+
+#[tokio::test]
+async fn test_errors_of_providers_count_as_failed_requests() {
+    for (code, message, failed) in [
+        (-32005, "daily request count exceeded, request rate limited", 1),
+        (-32603, "internal error", 1),
+        (3, "execution reverted", 0),
+        (-32000, "execution reverted", 0),
+        (-32602, "invalid argument 0", 0),
+        (-32000, "missing trie node", 0),
+        (-32000, "block 5 is not available from any provider yet, try again", 1),
+    ] {
+        assert_eq!(count_with_error(code, message).await, (1, failed), "{code} {message}");
+    }
+}
+
+#[tokio::test]
+async fn test_mistakes_of_clients_are_not_counted_as_requests() {
+    let provider = RpcMockBuilder::new().await;
+    let engine = create_test_proxy_engine(&provider.url());
+    for (method, params) in [
+        ("eth_getTransactionReceipt", json!(["0x12"])),
+        ("eth_getBlockByNumber", json!([5, false])),
+    ] {
+        let request = JsonRpcRequest::new(method, Some(params), json!(1));
+        let error = engine.process_request(request).await.expect_err("invalid");
+        assert!(matches!(error, ProxyError::InvalidParams(_)), "{error}");
+    }
+    let totals = engine.get_metrics_collector().request_totals();
+    assert_eq!((totals.requests, totals.failed), (0, 0));
+}
+
 #[tokio::test]
 async fn test_client_is_told_that_an_answer_is_too_large() {
     let mut mock = RpcMockBuilder::new().await;
@@ -561,9 +606,9 @@ fn mock_block(upstream: &mut RpcMockBuilder, block: &str, result: &Value) -> moc
         .get_server()
         .mock("POST", "/")
         .match_body(Matcher::PartialJson(
-            json!({"id": 7, "method": "eth_getBlockByNumber", "params": [block, true]}),
+            json!({"id": 1, "method": "eth_getBlockByNumber", "params": [block, true]}),
         ))
-        .with_body(json!({"jsonrpc": "2.0", "id": 7, "result": result}).to_string())
+        .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string())
         .create()
 }
 
@@ -650,8 +695,8 @@ async fn test_receipts_of_the_latest_block_do_not_lag_behind_another_provider() 
     let _ = chain_state.update_tip_simple(1000).await;
     let mut mock_receipts = |lags: bool, tag: Value, number: &str| {
         let upstream = if lags { &mut lagging } else { &mut current };
-        let request = json!({"id": 7, "method": "eth_getBlockReceipts", "params": [tag]});
-        let answer = json!({"jsonrpc": "2.0", "id": 7, "result": [{"blockNumber": number}]});
+        let request = json!({"id": 1, "method": "eth_getBlockReceipts", "params": [tag]});
+        let answer = json!({"jsonrpc": "2.0", "id": 1, "result": [{"blockNumber": number}]});
         upstream
             .get_server()
             .mock("POST", "/")
@@ -684,8 +729,8 @@ fn mock_block_receipts(upstream: &mut RpcMockBuilder, receipts: &Value) -> mocki
     upstream
         .get_server()
         .mock("POST", "/")
-        .match_body(Matcher::PartialJson(json!({"id": 7, "method": "eth_getBlockReceipts"})))
-        .with_body(json!({"jsonrpc": "2.0", "id": 7, "result": receipts}).to_string())
+        .match_body(Matcher::PartialJson(json!({"id": 1, "method": "eth_getBlockReceipts"})))
+        .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": receipts}).to_string())
         .create()
 }
 
@@ -1310,6 +1355,139 @@ async fn test_range_with_an_unreadable_log_is_not_cached_as_complete() {
         assert_eq!(blocks, vec![100, 101, 102]);
         assert_ne!(status, CacheStatus::Full, "the cache does not have the log of block 101");
     }
+}
+
+#[tokio::test]
+#[serial]
+async fn test_logs_up_to_the_newest_block_come_from_a_provider_that_has_it() {
+    for filter in [
+        json!({"fromBlock": "0x3e8", "toBlock": "latest"}),
+        json!({"fromBlock": "0x384", "toBlock": "latest"}),
+        json!({"fromBlock": "0x384", "toBlock": null}),
+        json!({"fromBlock": "0x384"}),
+        json!({"fromBlock": "0x384", "toBlock": "pending"}),
+        json!({}),
+        // Above the newest block
+        json!({"fromBlock": "0x384", "toBlock": "0x7d0"}),
+    ] {
+        let (engine, chain_state, mut lagging, mut current) =
+            create_engine_with_lagging_upstream().await;
+        let _ = chain_state.update_tip_simple(1000).await;
+        // An upstream that lags behind does not return an error
+        mock_logs_for_filter(&mut lagging, &json!({}), &[]);
+        mock_logs_for_filter(&mut current, &json!({}), &create_test_logs(1000, 1000, 1));
+        assert_eq!(get_logs(&engine, filter.clone()).await.1, vec![1000], "{filter}");
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn test_other_log_filters_do_not_need_the_newest_block() {
+    let (engine, chain_state, mut lagging, _current) = create_engine_with_lagging_upstream().await;
+    let _ = chain_state.update_tip_simple(1000).await;
+    mock_logs_for_filter(&mut lagging, &json!({}), &create_test_logs(880, 880, 1));
+    let hash = format!("0x{:064x}", 7);
+    for filter in [
+        json!({"fromBlock": "0x370", "toBlock": "finalized"}),
+        json!({"fromBlock": "0x370", "toBlock": "safe"}),
+        json!({"blockHash": hash}),
+    ] {
+        assert_eq!(get_logs(&engine, filter.clone()).await.1, vec![880], "{filter}");
+    }
+}
+
+/// Caches a log of a finalized block, and returns an engine whose first provider has lost it.
+async fn create_engine_that_lost_a_log(
+    logs_of_other: Option<&[serde_json::Value]>,
+) -> (ProxyEngine, RpcMockBuilder, RpcMockBuilder) {
+    let mut first = RpcMockBuilder::new().await;
+    let mut other = RpcMockBuilder::new().await;
+    let (engine, chain_state) = create_engine_at_tip(&mut first, 1000).await;
+    chain_state.update_finalized(900).await;
+    let logs = create_logs_of(ADDRESS_A, 500, 500, 0);
+    let filter = create_log_filter_with_address(495, 505, ADDRESS_A);
+    mock_logs_for_filter(&mut first, &filter, &logs);
+    assert_eq!(get_logs(&engine, filter).await.1, vec![500]);
+
+    first.get_server().reset();
+    mock_logs_for_filter(&mut first, &json!({}), &[]);
+    if let Some(logs) = logs_of_other {
+        other.mock_block_number(1000);
+        mock_logs_for_filter(&mut other, &json!({}), logs);
+        let manager = engine.get_upstream_manager();
+        // The first one is still preferred
+        let config = upstream_config("other", &other.url());
+        manager.add_upstream(prism_core::types::UpstreamConfig { weight: 0, ..config });
+        let upstreams = manager.get_all_upstreams();
+        let other = upstreams.iter().find(|u| &*u.config().name == "other").expect("added");
+        assert!(other.health_check().await);
+    }
+    (engine, first, other)
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_provider_without_old_logs_does_not_remove_them_from_the_cache() {
+    let logs = create_logs_of(ADDRESS_A, 500, 500, 0);
+    let (engine, _first, _other) = create_engine_that_lost_a_log(Some(&logs)).await;
+    // Not covered, because the first request was only about one address
+    assert_eq!(get_logs(&engine, create_log_filter(495, 505)).await.1, vec![500]);
+    let filter = create_log_filter_with_address(495, 505, ADDRESS_A);
+    assert_eq!(get_logs(&engine, filter).await, (CacheStatus::Full, vec![500]));
+}
+
+#[tokio::test]
+#[serial]
+async fn test_a_cached_log_is_removed_if_nobody_else_has_it() {
+    for other in [Some(&[] as &[serde_json::Value]), None] {
+        let (engine, _first, _other) = create_engine_that_lost_a_log(other).await;
+        assert!(get_logs(&engine, create_log_filter(495, 505)).await.1.is_empty());
+        let filter = create_log_filter_with_address(495, 505, ADDRESS_A);
+        assert_eq!(get_logs(&engine, filter).await, (CacheStatus::Empty, vec![]));
+    }
+}
+
+#[tokio::test]
+#[serial]
+async fn test_blocks_that_a_provider_gets_during_the_request_are_not_covered() {
+    use axum::{routing::post, Json, Router};
+    use std::{
+        sync::atomic::{AtomicU64, Ordering},
+        time::Duration,
+    };
+    let height = Arc::new(AtomicU64::new(900));
+    let head = Arc::clone(&height);
+    let respond = move |Json(request): Json<serde_json::Value>| {
+        let head = head.load(Ordering::SeqCst);
+        async move {
+            let result = if request["method"] == "eth_getLogs" {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                json!([])
+            } else {
+                json!(format!("{head:#x}"))
+            };
+            Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+        }
+    };
+    let app = Router::new().route("/", post(respond));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let chain_state = Arc::new(ChainState::new());
+    let engine = create_test_proxy_engine_with_chain_state(&url, chain_state.clone());
+    let upstreams = engine.get_upstream_manager().get_all_upstreams();
+    assert!(upstreams[0].health_check().await);
+    let _ = chain_state.update_tip_simple(1000).await;
+    let health_check = async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        height.store(950, Ordering::SeqCst);
+        assert!(upstreams[0].health_check().await);
+    };
+    let _ = tokio::join!(get_logs(&engine, create_log_filter(850, 1010)), health_check);
+    // It did not have these when it answered
+    let (status, _) = get_logs(&engine, create_log_filter(901, 950)).await;
+    assert_eq!(status, CacheStatus::Miss);
 }
 
 /// Mocks the logs of every `eth_getLogs` request whose parameters are exactly the given filter.

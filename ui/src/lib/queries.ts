@@ -1,12 +1,18 @@
 import { keepPreviousData, QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query"
 import { useSearchParams } from "react-router"
 import { api, ApiError } from "@/lib/api"
+import { unsavedWarning } from "@/lib/providers"
 import { notify } from "@/lib/toasts"
 import type { TimeRange } from "@/lib/types"
 
 export const queryClient = new QueryClient({
   defaultOptions: {
+    // Prism can be on this machine or in this network, so it does not matter if the browser is
+    // offline. By default, everything would wait without a message, and an action that someone has
+    // cancelled in the meantime would still be sent later
+    mutations: { networkMode: "always" },
     queries: {
+      networkMode: "always",
       staleTime: 5_000,
       // An answer such as "not found" stays the same if Prism is asked again
       retry: (failures, error) => failures < 1 && !(error instanceof ApiError && error.status > 0),
@@ -56,6 +62,8 @@ export function useAction<V = void, R = unknown>({ run, done, refresh, quiet }: 
     mutationFn: run,
     onSuccess: async (result, variables) => {
       if (done) notify(typeof done === "string" ? done : done(result, variables))
+      const warning = unsavedWarning(result)
+      if (warning) notify(warning, "error")
       await Promise.all(refresh.map((queryKey) => client.invalidateQueries({ queryKey })))
     },
     onError: (error) => {

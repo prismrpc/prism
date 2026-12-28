@@ -8,6 +8,7 @@ test("percent never makes a small share look like nothing, or almost all like al
 test("numbers get a unit that fits their size", () => {
   expect([0, 4.25, 151.4, 1000, 8240, 13_600].map(milliseconds)).toEqual(["0 ms", "4.3 ms", "151 ms", "1 s", "8.2 s", "14 s"])
   expect([0, 1.5, 1.876, 24.36, 1234].map(perSecond)).toEqual(["0/s", "1.5/s", "1.88/s", "24.4/s", "1,234/s"])
+  expect([0.0033, 0.005, 0.01, 0.015, 0.0167, 0.02].map(perSecond)).toEqual(["0.0033/s", "0.005/s", "0.01/s", "0.015/s", "0.017/s", "0.02/s"])
   expect([12, 2048, 1.5 * 1024 ** 2, 24 * 1024 ** 2].map(bytes)).toEqual(["12 B", "2 KB", "1.5 MB", "24 MB"])
   expect([892, 1722, 2_400_000].map(count)).toEqual(["892", "1,722", "2.4M"])
 })

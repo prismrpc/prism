@@ -185,7 +185,7 @@ A running server notices changes made with the CLI after up to a minute.
 
 The name of a revoked key can be used again. The revoked one is then renamed to `production-api (revoked #12)`, where 12 is its id, and keeps its usage statistics.
 
-The keys are stored in `sqlite://db/auth.db`. Use `--database` or the environment variable `DATABASE_URL` for another place.
+The keys are stored in `sqlite://db/auth.db`, or in the `database_url` that is set in `[auth]`. The CLI reads the same configuration as the server, so run it in the working directory of the server and with the same environment variables, or choose the database with `--database` or the environment variable `DATABASE_URL`. It prints which file it uses. Only `auth create` creates a new one.
 
 ## Admin UI and API
 

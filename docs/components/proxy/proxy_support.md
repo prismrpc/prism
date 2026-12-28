@@ -149,7 +149,7 @@ pub enum ProxyError {
 
 ### Error Code Mapping
 
-`ProxyError::json_rpc_code` returns the code. It is the same for single requests and in batches.
+`ProxyError::json_rpc_code` returns the code, and `ProxyError::http_status` the HTTP status. The code is the same for single requests and in batches.
 
 | Problem | HTTP status | JSON-RPC code |
 |---------|-------------|---------------|
@@ -160,7 +160,10 @@ pub enum ProxyError {
 | `MethodNotSupported`, or `Validation` because of the method | 400 | -32601 |
 | `InvalidParams`, or `Validation` because of the parameters | 400 | -32602 |
 | `Upstream`, because the answer is too large | 400 | -32602 |
-| Other `Upstream`, `Internal` | 400 | -32603 |
+| `Upstream`, because no provider is available, or too many requests are running | 503 | -32603 |
+| `Upstream`, because a provider took too long | 504 | -32603 |
+| `Upstream`, because the providers failed, or do not agree | 502 | -32603 |
+| `Internal` | 500 | -32603 |
 | The request took longer than `server.request_timeout_seconds` | 504 | -32002 |
 | Limit of the API key reached | 429 | -32005 |
 | Method not allowed for the API key | 403 | -32001 |

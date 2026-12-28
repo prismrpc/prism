@@ -387,12 +387,58 @@ pub(crate) fn record_hedge_skip(reason: &'static str) {
     counter!("rpc_hedge_skipped_total", "reason" => reason).increment(1);
 }
 
+/// Records how long an upstream took for a call that a client caused, also if it failed.
+pub(crate) fn record_upstream_call_duration(upstream: &str, duration: Duration) {
+    histogram!("rpc_upstream_call_duration_seconds", "upstream" => upstream_to_static(upstream))
+        .record(duration.as_secs_f64());
+}
+
+/// From this time on, a request counts as failed if the client did not wait for the answer. Before,
+/// it says nothing about Prism, because the client may have asked several servers at once.
+pub const UNANSWERED_AFTER: Duration = Duration::from_secs(3);
+
+/// A request that is being processed. It is counted when it ends, also if it is cancelled because
+/// the client closed the connection.
+pub struct RunningRequest<'a> {
+    metrics: &'a MetricsCollector,
+    method: &'a str,
+    // Follows the clock of the tests, unlike the one of `std`
+    start: tokio::time::Instant,
+}
+
+impl RunningRequest<'_> {
+    /// Counts the request with the source of the answer.
+    pub fn finish(self, upstream: &str, success: bool) {
+        self.count(upstream, success);
+        self.ignore();
+    }
+
+    /// Does not count the request.
+    pub fn ignore(self) {
+        std::mem::forget(self);
+    }
+
+    fn count(&self, upstream: &str, success: bool) {
+        let latency_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.metrics.count_request(self.method, upstream, success, latency_ms);
+    }
+}
+
+impl Drop for RunningRequest<'_> {
+    fn drop(&mut self) {
+        if self.start.elapsed() >= UNANSWERED_AFTER {
+            self.count("upstream", false);
+        }
+    }
+}
+
 /// Totals of all requests since the start.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RequestTotals {
     /// Finished requests.
     pub requests: u64,
-    /// Requests that ended with an error of Prism instead of an answer.
+    /// Requests that got no answer because of Prism or the providers. Errors that the request
+    /// itself caused, for example a reverted call, are answers.
     pub failed: u64,
     /// Requests that were answered from the cache, completely or partly.
     pub cache_hits: u64,
@@ -484,6 +530,16 @@ impl MetricsCollector {
         success: bool,
         latency_ms: u64,
     ) {
+        self.count_request(method, upstream, success, latency_ms);
+    }
+
+    /// Starts to measure a request, see [`RunningRequest`].
+    #[must_use]
+    pub fn start_request<'a>(&'a self, method: &'a str) -> RunningRequest<'a> {
+        RunningRequest { metrics: self, method, start: tokio::time::Instant::now() }
+    }
+
+    fn count_request(&self, method: &str, upstream: &str, success: bool, latency_ms: u64) {
         // Hot path: lock-free Prometheus metrics (always recorded)
         // Use interned strings to eliminate allocations
         let method_cow = counted_method(method);
@@ -680,13 +736,15 @@ impl MetricsCollector {
     // Health Check Metrics
 
     /// Record health check response time
-    pub fn record_health_check(&self, upstream: &str, success: bool, response_time_ms: u64) {
-        #[allow(clippy::cast_precision_loss)]
-        histogram!(
-            "rpc_health_check_duration_seconds",
-            "upstream" => upstream.to_string()
-        )
-        .record(response_time_ms as f64 / 1000.0);
+    pub fn record_health_check(&self, upstream: &str, success: bool, latency_ms: Option<u64>) {
+        if let Some(latency_ms) = latency_ms {
+            #[allow(clippy::cast_precision_loss)]
+            histogram!(
+                "rpc_health_check_duration_seconds",
+                "upstream" => upstream.to_string()
+            )
+            .record(latency_ms as f64 / 1000.0);
+        }
 
         if success {
             counter!(
@@ -1101,32 +1159,22 @@ impl MetricsCollector {
     /// Get metrics summary
     #[allow(clippy::cast_precision_loss)]
     pub async fn get_metrics_summary(&self) -> MetricsSummary {
-        let metrics = self.metrics.read().await;
-        let total_requests: u64 = metrics.requests_total.values().sum();
-        let total_cache_hits: u64 = metrics.cache_hits_total.values().sum();
-        let cache_hit_rate = if total_requests > 0 {
-            total_cache_hits as f64 / total_requests as f64
-        } else {
-            0.0
-        };
-        let avg_latency = if metrics.latency_histogram.is_empty() {
-            0.0
-        } else {
-            let total_latency: u64 = metrics.latency_histogram.values().flatten().sum();
-            let total_responses: usize =
-                metrics.latency_histogram.values().map(std::collections::VecDeque::len).sum();
-            if total_responses > 0 {
-                total_latency as f64 / total_responses as f64
+        let totals = self.request_totals();
+        let per_request = |sum: u64| {
+            if totals.requests > 0 {
+                sum as f64 / totals.requests as f64
             } else {
                 0.0
             }
         };
+        // Incomplete under load, unlike the totals
+        let metrics = self.metrics.read().await;
         MetricsSummary {
-            total_requests,
-            total_cache_hits,
-            failed_requests: self.failed_requests.load(Ordering::Relaxed),
-            cache_hit_rate,
-            average_latency_ms: avg_latency,
+            total_requests: totals.requests,
+            total_cache_hits: totals.cache_hits,
+            failed_requests: totals.failed,
+            cache_hit_rate: per_request(totals.cache_hits),
+            average_latency_ms: per_request(totals.latency_ms),
             // Convert &'static str keys to String for serialization at the API boundary
             requests_by_method: metrics
                 .requests_total
@@ -1153,7 +1201,7 @@ impl MetricsCollector {
 pub struct MetricsSummary {
     pub total_requests: u64,
     pub total_cache_hits: u64,
-    /// Requests that ended with an error of Prism instead of an answer.
+    /// See [`RequestTotals::failed`].
     pub failed_requests: u64,
     pub cache_hit_rate: f64,
     pub average_latency_ms: f64,
@@ -1444,6 +1492,37 @@ requests{upstream="gone"} 7
     // MetricsCollector Recording Tests
 
     #[tokio::test]
+    #[allow(clippy::float_cmp)]
+    async fn test_every_request_counts_the_same_in_the_summary() {
+        let collector = MetricsCollector::new().unwrap();
+        for _ in 0..50_000 {
+            collector.count_request("eth_blockNumber", "cache", true, 0);
+        }
+        for _ in 0..10_000 {
+            collector.count_request("eth_getLogs", "a", true, 420);
+        }
+        let blocked = collector.block_summary().await;
+        collector.record_cache_hit("eth_blockNumber");
+        drop(blocked);
+
+        let summary = collector.get_metrics_summary().await;
+        assert_eq!(summary.average_latency_ms, 70.0);
+        assert_eq!((summary.total_requests, summary.total_cache_hits), (60_000, 1));
+    }
+
+    #[test]
+    fn test_requests_that_nobody_waited_for() {
+        let collector = MetricsCollector::new().unwrap();
+        for (seconds, expected) in [(2, 0), (4, 1)] {
+            let mut running = collector.start_request("eth_call");
+            running.start -= Duration::from_secs(seconds);
+            drop(running);
+            let RequestTotals { requests, failed, .. } = collector.request_totals();
+            assert_eq!((requests, failed), (expected, expected), "after {seconds} s");
+        }
+    }
+
+    #[tokio::test]
     async fn test_record_multiple_requests() {
         let collector = MetricsCollector::new().unwrap();
 
@@ -1588,8 +1667,8 @@ requests{upstream="gone"} 7
     fn test_record_health_check() {
         let collector = MetricsCollector::new().unwrap();
 
-        collector.record_health_check("upstream-1", true, 50);
-        collector.record_health_check("upstream-1", false, 5000);
+        collector.record_health_check("upstream-1", true, Some(50));
+        collector.record_health_check("upstream-1", false, Some(5000));
     }
 
     #[test]

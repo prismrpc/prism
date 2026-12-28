@@ -73,10 +73,11 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Type**: String (optional)
 - **Default**: `None` (no authentication)
 - **Required**: No
-- **Description**: Authentication token required for all Admin API requests. When set, clients must include the `X-Admin-Token: <token>` header with every request. If API key authentication is enabled (`auth.enabled`), an API key with the scope `admin` or `full` in the `X-API-Key` header is accepted as well. The Admin API accepts all requests only when no token is set and API key authentication is disabled.
+- **Description**: Authentication token required for all Admin API requests. When set, clients must include the `X-Admin-Token: <token>` header with every request. If API key authentication is enabled (`auth.enabled`), an API key with the scope `admin` or `full` in the `X-API-Key` header is accepted as well. Such a key cannot read the `admin_token`: it is masked in the configuration export, also with `includeSecrets=true`. The Admin API accepts all requests only when no token is set and API key authentication is disabled.
 - **Security Warning**: If neither is set in production, a warning is logged at startup. Always set this in production environments.
 - **Validation**:
   - Must not be empty or whitespace-only
+  - Must not be `***`, which a configuration export contains instead of the token
   - Should be at least 16 characters (warning logged if shorter)
 - **Example**:
   ```toml
@@ -161,7 +162,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Type**: String
 - **Default**: `db/dynamic_upstreams.json`
 - **Required**: No
-- **Description**: File in which Prism stores upstreams that were added via `POST /admin/upstreams`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart.
+- **Description**: File in which Prism stores upstreams that were added via `POST /admin/upstreams`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart. If the file cannot be written, a change still applies, and the answer has `"unsavedChanges": true`.
 - **Notes**:
   - The file contains the full URLs of these upstreams, which often include API keys. Only its owner can read it. Environment variables such as `${ALCHEMY_KEY}` only work in the configuration file, not here
   - A stored upstream is deleted at the start if the configuration has one with the same name
@@ -173,7 +174,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Type**: String
 - **Default**: `db/alert_rules.json`
 - **Required**: No
-- **Description**: File in which Prism stores the rules from `/admin/alerts/rules`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart. Alerts themselves are not stored.
+- **Description**: File in which Prism stores the rules from `/admin/alerts/rules`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart. If the file cannot be written, a change still applies, and the answer has `"unsavedChanges": true`. Alerts themselves are not stored.
 - **Notes**:
   - Prism does not start if the file is not valid
   - In Docker, `/app/db` has to be a volume
@@ -410,6 +411,7 @@ The Admin API itself doesn't implement TLS. For production deployments:
 2. **Audit configuration changes**
    - Review settings updates via `/admin/system/settings`
    - Track upstream modifications
+   - Look for `Export` with the log target `audit`: somebody read the configuration with its secrets. If an API key was used, its name is in `details`
    - Monitor cache clear operations
 
 ## Validation Rules

@@ -527,6 +527,13 @@ impl ScoringEngine {
         )
     }
 
+    /// Returns how many blocks an upstream was behind the chain tip when it last reported a block,
+    /// or `None` if it has not reported one yet.
+    #[must_use]
+    pub fn get_block_lag(&self, upstream_name: &str) -> Option<u64> {
+        self.metrics.get(upstream_name)?.block_lag()
+    }
+
     /// Records the newest block of an upstream and updates the chain tip.
     ///
     /// The chain state update is async, but the metric recording is lock-free.
@@ -608,6 +615,19 @@ impl ScoringEngine {
             total_requests,
             last_updated: Instant::now(),
         })
+    }
+
+    /// Returns what is known about an upstream that has no score yet, from 0.0 (worst) to 1.0.
+    ///
+    /// This leaves out the latency, because there are too few samples for it.
+    pub(super) fn factor_without_score(&self, upstream_name: &str) -> f64 {
+        let Some(metrics) = self.metrics.get(upstream_name) else {
+            return 1.0;
+        };
+        let config = self.config.load();
+        Self::calculate_error_rate_factor(metrics.error_rate(), &config) *
+            Self::calculate_throttle_factor(metrics.throttle_rate(), &config) *
+            Self::calculate_block_lag_factor(metrics.block_lag().unwrap_or(0), &config)
     }
 
     /// Calculates latency factor using P90 latency with logarithmic scaling.
@@ -733,6 +753,18 @@ mod tests {
         assert_eq!(weights.throttle_rate, 3.0);
         assert_eq!(weights.block_head_lag, 2.0);
         assert_eq!(weights.total_requests, 1.0);
+    }
+
+    #[tokio::test]
+    async fn test_block_lag_does_not_grow_between_two_reports() {
+        let engine = ScoringEngine::new(ScoringConfig::default(), Arc::new(ChainState::new()));
+        assert_eq!(engine.get_block_lag("a"), None);
+        engine.record_block_number("a", 100).await;
+        engine.record_block_number("b", 105).await;
+        // Nobody has asked the first one again, so it is not known to be behind
+        assert_eq!(engine.get_block_lag("a"), Some(0));
+        engine.record_block_number("a", 103).await;
+        assert_eq!(engine.get_block_lag("a"), Some(2));
     }
 
     #[tokio::test]

@@ -7,3 +7,4 @@
 .vscode
 /codeql-db-rust
 /coverage
+/config/sample.toml

@@ -587,6 +587,11 @@ impl Verifier {
         (!with_transactions || self.memory.transactions(&hash).is_some()).then_some(block.number)
     }
 
+    /// Returns the hash of the block before this one, if this one is remembered.
+    pub(crate) fn parent_of(&self, hash: B256) -> Option<B256> {
+        self.memory.block(&hash).map(|block| block.parent)
+    }
+
     /// Returns `false` if this block certainly has no log that belongs to the filter.
     pub(crate) fn may_have_logs(&self, hash: B256, query: &LogQuery) -> bool {
         self.memory.block(&hash).is_none_or(|block| block.may_have_logs(query))

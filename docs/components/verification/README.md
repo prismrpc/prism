@@ -71,6 +71,8 @@ max_log_blocks = 100   # Default
 
 **`logs`**: for `eth_getLogs`, Prism does not ask for the logs. It requests the header of each block, which says if the block can have such logs. If so, it requests the block and its receipts, compares them, and takes the logs from there. So no log can be changed, invented or left out. If the receipts do not match, the client gets an error.
 
+All blocks in the answer are from one chain. Each block names the hash of the one before it, and Prism compares them. After a reorg, some blocks can be from the old chain, because they are still in the cache or because the providers do not agree yet. The last block of the range decides then, and the ones that do not fit are requested by their hash. If no provider has them, or if the last block contradicts a block that the light client has proven, the request is answered as without the setting. For a finalized block or with `strict = true`, the client gets an error in the second case.
+
 If an answer cannot be checked, for example because of an unknown field, up to two other providers are asked. So a single provider cannot avoid the check. This also applies to `gasUsed`, `effectiveGasPrice`, `blobGasUsed` and `blockTimestamp`: no hash covers them, but Prism calculates them, and prefers a provider that has them right.
 
 As for all other checks, this shows that the content belongs to the block. That the block is part of the chain needs the [light client](../light-client/README.md) or [consensus](../consensus/README.md).

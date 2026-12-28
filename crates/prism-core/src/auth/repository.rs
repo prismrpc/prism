@@ -5,7 +5,13 @@ use super::{
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{sqlite::SqliteConnectOptions, Pool, Row, Sqlite, SqlitePool};
-use std::{collections::HashMap, path::Path, str::FromStr};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    str::FromStr,
+    sync::Arc,
+};
+use tokio::sync::Semaphore;
 
 /// Tables and indexes of the API key database.
 const SCHEMA: &str = include_str!("../../../../db/init.sql");
@@ -126,7 +132,13 @@ pub trait ApiKeyRepository: Send + Sync {
 
 pub struct SqliteRepository {
     pool: Pool<Sqlite>,
+    /// Limits how many keys are verified at the same time
+    verifications: Arc<Semaphore>,
 }
+
+/// How many keys are verified at the same time. Each one needs 64 MB of memory for a moment, and
+/// several threads.
+const MAX_VERIFICATIONS: usize = 4;
 
 impl SqliteRepository {
     /// Opens the API key database. Creates the file and its tables if they do not exist yet.
@@ -135,15 +147,7 @@ impl SqliteRepository {
     /// Returns `AuthError::DatabaseError` if the database cannot be opened or created, or if it
     /// has tables from an old schema that this version cannot use.
     pub async fn new(database_url: &str) -> Result<Self, AuthError> {
-        // sqlx takes every unknown URL for a file name, which would be created below
-        if database_url.contains("://") && !database_url.starts_with("sqlite://") {
-            return Err(AuthError::DatabaseError(
-                "the database URL must start with sqlite://".to_string(),
-            ));
-        }
-
-        let options = SqliteConnectOptions::from_str(database_url)?.create_if_missing(true);
-
+        let options = Self::options(database_url)?.create_if_missing(true);
         if let Some(dir) = options.get_filename().parent().filter(|d| *d != Path::new("")) {
             std::fs::create_dir_all(dir).map_err(|e| {
                 AuthError::DatabaseError(format!("cannot create directory {}: {e}", dir.display()))
@@ -153,7 +157,28 @@ impl SqliteRepository {
         let pool = SqlitePool::connect_with(options).await?;
         Self::ensure_schema(&pool).await?;
 
-        Ok(Self { pool })
+        Ok(Self { pool, verifications: Arc::new(Semaphore::new(MAX_VERIFICATIONS)) })
+    }
+
+    /// Returns the absolute path of the database file.
+    ///
+    /// # Errors
+    /// Returns `AuthError::DatabaseError` if this is not the URL of an `SQLite` database.
+    pub fn file_of(database_url: &str) -> Result<PathBuf, AuthError> {
+        let options = Self::options(database_url)?;
+        std::path::absolute(options.get_filename())
+            .map_err(|e| AuthError::DatabaseError(format!("invalid path in the database URL: {e}")))
+    }
+
+    fn options(database_url: &str) -> Result<SqliteConnectOptions, AuthError> {
+        // sqlx takes every unknown URL for a file name, which would be created below
+        if database_url.contains("://") && !database_url.starts_with("sqlite://") {
+            return Err(AuthError::DatabaseError(
+                "the database URL must start with sqlite://".to_string(),
+            ));
+        }
+
+        Ok(SqliteConnectOptions::from_str(database_url)?)
     }
 
     /// Creates the tables in a new database and rejects databases with an outdated schema.
@@ -307,12 +332,15 @@ impl ApiKeyRepository for SqliteRepository {
             Some(key) => {
                 // Argon2 is slow on purpose, so keep it off the threads that serve requests
                 let (plaintext_key, hash) = (plaintext_key.to_string(), key.key_hash.clone());
-                let verified =
-                    tokio::task::spawn_blocking(move || ApiKey::verify_key(&plaintext_key, &hash))
-                        .await
-                        .map_err(|e| {
-                            AuthError::DatabaseError(format!("key verification failed: {e}"))
-                        })?;
+                // Never closed, so this cannot fail
+                let permit = Arc::clone(&self.verifications).acquire_owned().await;
+                let verified = tokio::task::spawn_blocking(move || {
+                    // Kept until the end, also if the client does not wait for the answer
+                    let _permit = permit;
+                    ApiKey::verify_key(&plaintext_key, &hash)
+                })
+                .await
+                .map_err(|e| AuthError::DatabaseError(format!("key verification failed: {e}")))?;
 
                 if verified {
                     Ok(Some(key))

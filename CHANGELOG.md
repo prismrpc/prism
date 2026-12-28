@@ -9,6 +9,71 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Released]
 
+## [Version 0.6.0](https://github.com/prismrpc/prism/releases/tag/v0.6.0)
+
+### Changed
+Most of this version fixes bugs. These changes can matter for your setup, with details below:
+* Outages of the providers have the HTTP status 502, 503 or 504, and not 400 anymore
+* Connections without a request are closed after 120 seconds. If a load balancer in front of Prism keeps them open for longer, set its limit below this
+* The answers of a batch together can have at most `max_response_size_mb`, 512 MB by default
+* In the admin API, a new `url` of a provider removes its old WebSocket URL, unless the request has a `wsUrl`. Adding or changing a provider also checks it, which takes up to 10 seconds
+* `prism-cli auth` uses the `database_url` of the configuration
+* In `docker/docker-compose.prod.yml`, Grafana and Prometheus only accept connections from the same machine
+* Alerts and charts for errors can go up, because failed requests that were missing in the metrics now count
+* The Linux binaries need glibc 2.28 instead of 2.38, so they run on older systems
+
+### Fixed
+* With `logs = true` in `[verification]`, the answer to `eth_getLogs` could contain logs from two chains for a short time after a reorg: for some blocks those of the old chain, and for others those of the new one. This happened if some of the blocks were still in the cache, or if the providers did not agree yet. Now Prism makes sure that each block follows the one before it, and requests the ones that do not fit again. Without a reorg, this needs no additional requests. Without `logs = true`, one provider answers for all new blocks, so this did not happen
+* "Blocks behind" in the admin UI showed up to 5 blocks for providers that were not behind, because it compared the newest block with the last health check of the provider, which can be a minute ago. It now shows how far the provider was behind when it reported its block. The same applies to `blockLag` in the admin API
+* `eth_getLogs` up to `latest`, without `toBlock`, or with a `toBlock` above the newest block could go to a provider that lags behind. It returned the logs it had without an error, so the logs of a block that `eth_blockNumber` had already returned could be missing. Now a provider that has the newest block is asked. With consensus, this is the newest block that `min_count` providers have
+* If a provider returned no logs for old blocks, for example because it does not keep their receipts, Prism took this for a reorg and removed the correct logs from the cache. For finalized blocks, it now asks another provider, and uses the answer that contains the cached logs
+* If a provider got new blocks while it answered `eth_getLogs`, these blocks could be cached as blocks without logs. This needed a provider that was far behind
+* A client could take providers out of use for everyone with a request id that they do not support, for example `1.5`, because their answer looked like a failure. Prism now uses its own ids. An id that is not a string, a number or `null` is an error
+* The answers of a batch had no limit together, so a small request could use up the memory of the server. `max_response_size_mb` in `[upstreams]` now also applies to a whole batch. The requests after that get an error with code -32602, and are not sent to a provider
+* Connections without a request are closed after 120 seconds. They stayed open forever before, also if the client was gone. If a load balancer in front of Prism keeps connections open for longer, set its limit below this
+* With many API keys, each one was verified again every minute, which needs 64 MB of memory and a lot of time. This is now only done once for each key, and for at most four keys at the same time
+* An API key worked for up to a minute after its expiry date
+* A transaction without a request id was not sent, but Prism answered with a success status. It is sent now, still without an answer
+* A provider of another chain was used although Prism had noticed it, so clients could get data of the wrong chain. It gets no requests now, as long as another provider has the configured chain. A disabled provider of another chain can no longer be enabled in the admin API
+* A provider that reported a much too high block number set the newest block for everyone. Prism now compares the providers. If two others are at about the same height, one that is more than 10,000 blocks above them gets no requests until this changes. With only one other provider, its blocks are used if the other one has had no new block for two minutes
+* After a reorg, a provider that had not noticed it yet could put a replaced block into the cache again, where it stayed. This needed a reorg that also replaced the block before the new one
+* A replaced block that was requested by its hash with full transactions could overwrite the transactions of the current block in the cache
+* The admin API shows the URL of a provider without its API key. If a client sent this URL back, for example to change the weight, it replaced the real one, and the key was lost. Now the real URL stays. Other URLs with hidden parts are an error, also in the configuration file
+* An API key with the scope `admin` or `full` could read the `admin_token` in a configuration export with `includeSecrets=true`, and so keep its access after it expired or was revoked. The token is now hidden from API keys. If you gave such a key to someone else, change the token
+* Configuration exports with secrets are in the audit log, with the address of the client and the name of the API key
+* If the configuration could not be loaded, the error could contain an API key or the `admin_token`, because it showed the line of the file or the value. It now has the position or the name of the setting instead
+* `prism-cli auth` did not use the `database_url` of the configuration. In the wrong directory, it created a new, empty database without a message, so new keys did not work and existing ones could not be revoked. It now reads the same configuration as the server and prints which file it uses. Only `auth create` creates a new database, with a warning
+* The Linux binaries did not start on Debian 12, Ubuntu 22.04, RHEL 9 or Amazon Linux 2023, because they needed glibc 2.38. They now need glibc 2.28 from 2018. The Docker image and the musl binary were not affected
+* `docker/docker-compose.prod.yml` with `--profile monitoring` made Grafana with the password `admin` and Prometheus without a login available to other machines. Both now only accept connections from the same machine. If you used it on a server, change the password in Grafana
+* The `docker run` command in the deployment guide did not work for users with another ID than 1000, for example root, because Prism could not create the key database
+* `cargo make cli-config-generate` replaced `config/config.toml` without asking. It now writes to `config/sample.toml`
+* A new release was visible before its files, so for some minutes the download link in the README did not work. It is now published when everything is built
+* The error rate stayed at 0% if all providers answered with an error, for example because their quota was used up, so the alert for it did not fire. These requests now count as failed. Errors that the request itself caused, such as reverted calls, do not
+* Requests with invalid parameters counted as failed, so one client with a mistake could cause an alert. They are not counted anymore, like other invalid requests
+* Requests that ended while they waited for others to finish were missing in the metrics. They now count as failed. The same applies to requests whose client closed the connection after more than 3 seconds, also in the statistics of API keys
+* The average time to answer in the admin UI was much too high if there were many fast and few slow requests. It now includes every request. The number of requests and the hit rate in the same place are complete under load as well
+* The page of a provider in the admin UI only showed calls whose answer was used. It now includes calls that failed or were reverted, with the new metric `rpc_upstream_call_duration_seconds`. The chart for the time to answer is empty for the time before the update
+* The WebSocket URL of a provider that was added in the admin UI could not be changed. After a change of its URL, Prism still used the old one, which can have another server or an old API key. There is a field for it now, and `wsUrl` in `PUT /admin/upstreams/{id}`. If only the URL changes, the old WebSocket URL is removed. `null` removes it as well
+* Admin UI: a second new API key replaced the first one on the page, although each can only be seen once. The button for the new one said "Copied" already
+* Admin UI: if the browser was offline, the page stopped to update without a message, although Prism can be on the same machine. Actions that were cancelled in this time were sent later
+* Admin UI: errors were hidden once a page had shown something, so a provider that was deleted in the meantime still looked healthy
+* Admin UI: the share of the cache on the overview looked as if it was for all requests. It is for blocks, transactions, receipts and logs, and says so now. The time range can be chosen as well if there were none of these requests in this time
+* Admin UI: times such as "just now" did not change while the page was open
+* Admin UI: "End the pause" said that a provider gets requests again, also if it was still down. `PUT /admin/upstreams/{id}/circuit-breaker/reset` now returns `healthy`
+* Admin UI: "Pause updates" did not stop all updates of the logs, and further entries could appear twice. Small request rates were shown as 0/s. The choice of methods for an API key was lost after a switch to all methods. Screen readers did not say the values of the charts
+* The configuration export has the current weights of all providers
+* If no provider could answer a request, Prism returned the HTTP status 400, which means that the request was wrong. Clients and load balancers then did not try it again. The status is now 503 if no provider is available, 504 if they took too long, 502 if they failed or do not agree, and 500 for an error in Prism. The JSON-RPC error stays the same
+* A provider that got no requests because of its errors could stay unused for up to two health checks after it worked again, instead of `circuit_breaker_timeout_seconds`
+* A Besu node could be taken out of use by requests for old blocks, because "World state unavailable" counted as a failure of the node. The same applies to providers that refuse old blocks with HTTP 403. Another provider is asked, as for other nodes without old data
+* A provider that was added, renamed, turned on or got a new URL was shown as healthy for up to two health checks, also if it did not work. If all providers were down, this also ended the alert, and `/health` returned 200. It is now checked at once
+* If Prism could not write its files, for example because the disk was full, changes of providers and alert rules looked as if they were saved, but were undone by a restart. The admin UI now shows a warning, and the answers of the admin API have `unsavedChanges`
+* With `[scoring]`, one provider got nearly all requests for the first minutes, and new providers got none, until the health checks had collected `min_samples` answers. The fastest one is now used until there are scores, and providers without a score get a share of the requests
+* With `[hedging]`, errors and long waiting times of a provider were missing in its statistics, or counted for the backup that answered instead
+* `rpc_health_check_duration_seconds` had the duration of the last request instead of the health check. It now has the real one, and nothing if the provider was not asked
+* The memory shown for the log cache only had its indexes, and not the logs, which need much more. The admin UI and API now show both. The maximum is gone, because all logs of the newest `retain_blocks` blocks are kept, however many there are
+* Charts for 7 days and longer only had 5 minutes of every hour, so they did not show what happened in the other 55. Each point is now the average since the one before
+* The hit rate of the block cache also counted Prism's own lookups for new blocks as misses, so it was far too low with few requests. Requests for full transactions counted as hits if only the block was cached. Now it only has what clients requested, and whether the cache could answer it
+
 ## [Version 0.5.0](https://github.com/prismrpc/prism/releases/tag/v0.5.0)
 
 ### Added

@@ -1,5 +1,6 @@
 import type { UseQueryResult } from "@tanstack/react-query"
 import { useEffect, useId, type ReactNode } from "react"
+import { isUnreachable } from "@/lib/api"
 
 export function PageHeader({ title, children, actions }: { title: string; children?: ReactNode; actions?: ReactNode }) {
   useEffect(() => {
@@ -36,16 +37,33 @@ export function Section({ title, intro, actions, children, className = "" }: Sec
   )
 }
 
-/** Shows what a query returned, or why there is nothing. */
+/** Shows what a query returned, or why there is nothing or nothing new. */
 export function Loaded<T>({ query, children }: { query: UseQueryResult<T>; children: (data: T) => ReactNode }) {
-  if (query.data !== undefined) return children(query.data)
-  if (query.isError) {
+  // Both are read in any case, so that the component is rendered again when one of them changes
+  const { data, error } = query
+  const again = (
+    <button type="button" className="text-link font-semibold" onClick={() => query.refetch()}>
+      Try again
+    </button>
+  )
+  if (data !== undefined) {
+    // If Prism is not answering at all, the layout says so once for the whole page
+    const isOutdated = error !== null && !isUnreachable(error)
+    return (
+      <>
+        {isOutdated && (
+          <p role="alert" className="mb-4">
+            <strong className="font-semibold">This could not be updated.</strong> {error.message} {again}
+          </p>
+        )}
+        {children(data)}
+      </>
+    )
+  }
+  if (error) {
     return (
       <p role="alert">
-        {query.error.message}{" "}
-        <button type="button" className="text-link font-semibold" onClick={() => query.refetch()}>
-          Try again
-        </button>
+        {error.message} {again}
       </p>
     )
   }

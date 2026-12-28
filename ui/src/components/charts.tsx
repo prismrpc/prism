@@ -20,13 +20,22 @@ function useCursor(times: number[], start: number, end: number) {
     setIndex(nearest)
   }
   const onKeyDown = (event: KeyboardEvent) => {
-    const step = { ArrowLeft: -1, ArrowRight: 1, Home: -last, End: last }[event.key]
+    const step = { ArrowLeft: -1, ArrowDown: -1, ArrowRight: 1, ArrowUp: 1, Home: -last, End: last }[event.key]
     if (step === undefined) return
     event.preventDefault()
     setIndex(Math.max(0, Math.min(last, (selected ?? last) + step)))
   }
   const clear = () => setIndex(null)
-  return { selected, handlers: { onPointerMove, onPointerLeave: clear, onKeyDown, onBlur: clear, tabIndex: 0 } }
+  // Screen readers say the text of a slider whenever its value changes
+  const slider = (label: string, textOf: (index: number) => string) => ({
+    role: "slider",
+    "aria-label": label,
+    "aria-valuemin": 0,
+    "aria-valuemax": last,
+    "aria-valuenow": selected ?? last,
+    "aria-valuetext": textOf(selected ?? last),
+  })
+  return { selected, slider, handlers: { onPointerMove, onPointerLeave: clear, onKeyDown, onBlur: clear, tabIndex: 0 } }
 }
 
 const timesOf = (points: { timestamp: string }[]) => points.map((point) => new Date(point.timestamp).getTime())
@@ -129,7 +138,7 @@ export function CacheBand({ points, range }: { points: HitRatePoint[]; range: Ti
   const end = Math.max(Date.now(), times[times.length - 1])
   const start = end - RANGE_MS[range]
   const step = stepOf(times)
-  const { selected, handlers } = useCursor(times, start, end)
+  const { selected, slider, handlers } = useCursor(times, start, end)
   const shown = points[selected ?? points.length - 1]
   const x = (time: number) => ((time - start) / (end - start)) * 1000
   const width = (step / (end - start)) * 1000
@@ -144,8 +153,10 @@ export function CacheBand({ points, range }: { points: HitRatePoint[]; range: Ti
   return (
     <div>
       <div
-        role="img"
-        aria-label={`Share of requests answered from the cache. Latest reading: ${percent(points[points.length - 1].hit)}. Use the arrow keys to read other times.`}
+        {...slider("Requests for blocks, transactions, receipts and logs, by who answered them", (i) => {
+          const { timestamp, hit, partial, miss } = points[i]
+          return `${dateTime(timestamp)}: ${percent(hit)} from the cache, ${percent(partial)} partly, ${percent(miss)} from a provider`
+        })}
         className={`${BAND} cursor-crosshair -outline-offset-4`}
         style={{ backgroundImage: SPECTRUM }}
         {...handlers}
@@ -170,7 +181,17 @@ export function CacheBand({ points, range }: { points: HitRatePoint[]; range: Ti
         <div className="band-light" />
       </div>
       <TimeAxis start={start} end={end} range={range} inset="px-gutter" />
-      <BandKey point={shown}>{selected === null ? "in the latest reading" : `at ${range === "1h" ? clock(shown.timestamp) : dateTime(shown.timestamp)}`}</BandKey>
+      <BandKey point={shown}>
+        of the requests for blocks, transactions, receipts and logs{" "}
+        {selected === null ? "in the latest reading" : `at ${range === "1h" ? clock(shown.timestamp) : dateTime(shown.timestamp)}`}
+      </BandKey>
+      <div className="px-gutter">
+        <ValueTable
+          label="Share of the cache, values"
+          head={["Time", "From the cache", "Partly", "From a provider"]}
+          rows={points.map((point) => [dateTime(point.timestamp), percent(point.hit), percent(point.partial), percent(point.miss)]).reverse()}
+        />
+      </div>
     </div>
   )
 }
@@ -213,7 +234,7 @@ export function LineChart<K extends string>({ label, points, series, format, ran
   const end = Math.max(Date.now(), times[times.length - 1])
   const start = end - RANGE_MS[range]
   const step = stepOf(times)
-  const { selected, handlers } = useCursor(times, start, end)
+  const { selected, slider, handlers } = useCursor(times, start, end)
   const shown = selected ?? points.length - 1
 
   const max = Math.max(...points.flatMap((point) => series.map(({ key }) => point[key] as number))) || 1
@@ -255,7 +276,12 @@ export function LineChart<K extends string>({ label, points, series, format, ran
             </span>
           ))}
         </div>
-        <div ref={ref} role="img" aria-label={`${label}. Use the arrow keys to read the values.`} className="min-w-0 cursor-crosshair" {...handlers}>
+        <div
+          ref={ref}
+          {...slider(label, (i) => `${dateTime(points[i].timestamp)}: ${series.map(({ key, name }) => `${name} ${format(points[i][key])}`).join(", ")}`)}
+          className="min-w-0 cursor-crosshair"
+          {...handlers}
+        >
           <svg width={width} height={HEIGHT} className="block overflow-visible">
             {ticks.map((value) => (
               <line key={value} x2={width} y1={y(value)} y2={y(value)} stroke="var(--border)" shapeRendering="crispEdges" />

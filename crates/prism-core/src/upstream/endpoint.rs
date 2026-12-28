@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     cache::{reorg_manager::ReorgManager, CacheManager},
-    metrics::record_upstream_error,
+    metrics::{record_upstream_call_duration, record_upstream_error, UNANSWERED_AFTER},
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig, UpstreamHealth},
     upstream::{
         answers::{AnswerCheck, AnswerChecks, CheckedResponse, Consequences},
@@ -29,6 +29,15 @@ use super::{errors::UpstreamError, router::extract_block_number};
 pub struct HealthCheckResult {
     pub is_healthy: bool,
     pub block_number: Option<u64>,
+    /// How long the upstream took to answer or to fail. `None` if it was not asked, for example
+    /// because its circuit breaker is open.
+    pub latency_ms: Option<u64>,
+}
+
+impl HealthCheckResult {
+    fn not_asked(is_healthy: bool) -> Self {
+        Self { is_healthy, block_number: None, latency_ms: None }
+    }
 }
 
 /// Entry in the health history log.
@@ -49,9 +58,6 @@ const HEALTH_CACHE_TTL_MS: u64 = 100;
 /// How long an upstream is avoided, if there are others, after it reported a rate limit or took
 /// too long for an expensive request.
 const PAUSE_MS: u64 = 5_000;
-
-/// A request that is cancelled after this time counts as a timeout. See [`UnansweredRequest`]
-const CANCELLED_AS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long an answer to [`UpstreamEndpoint::has_block`] is valid.
 pub(super) const HEIGHT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
@@ -114,6 +120,10 @@ pub struct UpstreamEndpoint {
     last_height_check: Mutex<Option<Instant>>,
     /// Whether the chain ID of the upstream was compared with the configured one
     is_chain_id_checked: AtomicBool,
+    /// The chain ID that the upstream reported if it is not the configured one, otherwise 0
+    other_chain_id: AtomicU64,
+    /// Whether the health checks found out that this upstream has another chain
+    is_excluded: AtomicBool,
 }
 
 /// Notices if a request is cancelled before the upstream has answered it.
@@ -123,22 +133,51 @@ pub struct UpstreamEndpoint {
 /// would get the same upstream with every further attempt.
 struct UnansweredRequest<'a> {
     upstream: &'a UpstreamEndpoint,
+    reason: CallReason,
     sent: Instant,
 }
 
 impl UnansweredRequest<'_> {
     /// The request was answered or failed.
     fn finished(self) {
+        self.record_duration();
         std::mem::forget(self);
+    }
+
+    fn record_duration(&self) {
+        if self.reason == CallReason::Client {
+            record_upstream_call_duration(&self.upstream.config.name, self.sent.elapsed());
+        }
     }
 }
 
 impl Drop for UnansweredRequest<'_> {
     fn drop(&mut self) {
-        if self.sent.elapsed() >= CANCELLED_AS_TIMEOUT {
+        if self.sent.elapsed() >= UNANSWERED_AFTER {
             self.upstream.avoid_for_a_moment();
             self.upstream.count_error(&UpstreamError::Timeout);
+            self.record_duration();
         }
+    }
+}
+
+/// A request as it is sent to a provider, with an id of Prism.
+///
+/// Some providers refuse ids that JSON-RPC allows, in a way that looks like a failure of the
+/// provider. A client must not be able to cause this.
+#[derive(serde::Serialize)]
+struct SentRequest<'a> {
+    jsonrpc: &'a str,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'a serde_json::Value>,
+    id: u8,
+}
+
+impl<'a> SentRequest<'a> {
+    fn new(request: &'a JsonRpcRequest) -> Self {
+        let JsonRpcRequest { jsonrpc, method, params, .. } = request;
+        Self { jsonrpc, method, params: params.as_ref(), id: 1 }
     }
 }
 
@@ -186,6 +225,8 @@ impl UpstreamEndpoint {
             height,
             last_height_check: Mutex::new(None),
             is_chain_id_checked: AtomicBool::new(false),
+            other_chain_id: AtomicU64::new(0),
+            is_excluded: AtomicBool::new(false),
         }
     }
 
@@ -387,7 +428,7 @@ impl UpstreamEndpoint {
         let is_cheap = Self::is_cheap_method(&request.method);
         let timeout = self.get_timeout_for_method(&request.method);
 
-        let body = serde_json::to_vec(request).map_err(|e| {
+        let body = serde_json::to_vec(&SentRequest::new(request)).map_err(|e| {
             UpstreamError::InvalidRequest(format!("Failed to serialize request: {e}"))
         })?;
 
@@ -395,7 +436,7 @@ impl UpstreamEndpoint {
         let permit = self.http_client.wait_for_permit(&self.config.url).await?;
         let call = Call::new(&self.config.name, &request.method, reason);
         let start_time = Instant::now();
-        let unanswered = UnansweredRequest { upstream: self, sent: start_time };
+        let unanswered = UnansweredRequest { upstream: self, reason, sent: start_time };
         let result = self
             .http_client
             .send_with_permit(permit, call, &self.config.url, bytes::Bytes::from(body), timeout)
@@ -414,7 +455,7 @@ impl UpstreamEndpoint {
         let response_time = elapsed_ms as u64;
 
         let json_response: JsonRpcResponse = match serde_json::from_slice(&response_bytes) {
-            Ok(r) => r,
+            Ok(response) => JsonRpcResponse { id: Arc::clone(&request.id), ..response },
             Err(e) => {
                 let error = UpstreamError::InvalidResponse(format!("Invalid JSON: {e}"));
                 self.record_error(&error, is_cheap).await;
@@ -513,7 +554,9 @@ impl UpstreamEndpoint {
         // Slow path: acquire locks and update cache
         let health = self.health.read().await;
         let circuit_breaker_allows = self.circuit_breaker.can_execute().await;
-        let is_healthy = health.is_healthy && circuit_breaker_allows;
+        let is_healthy = health.is_healthy &&
+            circuit_breaker_allows &&
+            !self.is_excluded.load(Ordering::Relaxed);
 
         // Update cache (race is benign - worst case is redundant computation)
         self.cached_is_healthy.store(is_healthy, Ordering::Relaxed);
@@ -524,7 +567,9 @@ impl UpstreamEndpoint {
 
     /// Returns the current health status including response time and error count.
     pub async fn get_health(&self) -> UpstreamHealth {
-        self.health.read().await.clone()
+        let health = self.health.read().await.clone();
+        let is_excluded = self.is_excluded.load(Ordering::Relaxed);
+        UpstreamHealth { is_healthy: health.is_healthy && !is_excluded, ..health }
     }
 
     /// Invalidates the health cache, forcing the next `is_healthy()` call to recompute.
@@ -563,14 +608,26 @@ impl UpstreamEndpoint {
     /// Updates the internal health status based on the result. Marks the upstream
     /// unhealthy after 2 consecutive failures or if the circuit breaker opens.
     pub async fn health_check(&self) -> bool {
-        self.health_check_with_block_number().await.0
+        self.health_check_with_details().await.is_healthy
     }
 
-    /// Performs an active health check and returns both the result and block number.
+    /// Finds out if a new upstream works. A single failed health check would not change anything.
+    pub async fn first_health_check(&self) -> bool {
+        self.health_check().await || self.health_check().await
+    }
+
+    /// Lets the upstream get no requests until it has answered a health check. This is for one
+    /// that replaces another one that was down.
+    pub async fn wait_for_health_check(&self) {
+        self.health.write().await.is_healthy = false;
+        self.invalidate_health_cache();
+    }
+
+    /// Performs an active health check and returns the result with the block number and the time
+    /// that the upstream took for it.
     ///
-    /// Returns a tuple of (`is_healthy`, `Option<block_number>`). The block number is
-    /// extracted from the `eth_blockNumber` response and can be used for scoring
-    /// to track which upstreams are closest to the chain tip.
+    /// The block number is extracted from the `eth_blockNumber` response and can be used for
+    /// scoring to track which upstreams are closest to the chain tip.
     ///
     /// Also queries the finalized block number if available and updates the health status.
     ///
@@ -578,7 +635,7 @@ impl UpstreamEndpoint {
     /// already in-flight, callers will wait for and share the result instead of making
     /// duplicate requests. If the running check is cancelled, one of the waiting callers starts
     /// a new one.
-    pub async fn health_check_with_block_number(&self) -> (bool, Option<u64>) {
+    pub async fn health_check_with_details(&self) -> HealthCheckResult {
         let finished = self.health_checks_finished.load(Ordering::Acquire);
         let mut last_health_check = self.last_health_check.lock().await;
 
@@ -588,33 +645,31 @@ impl UpstreamEndpoint {
                     upstream = %self.config.name,
                     "singleflight: reusing in-flight health check result"
                 );
-                return (result.is_healthy, result.block_number);
+                return result.clone();
             }
         }
 
-        let (is_healthy, block_number) = self.do_health_check().await;
-        *last_health_check = Some(HealthCheckResult { is_healthy, block_number });
+        let result = self.do_health_check().await;
+        *last_health_check = Some(result.clone());
         self.health_checks_finished.fetch_add(1, Ordering::Release);
 
-        (is_healthy, block_number)
+        result
     }
 
     /// Internal implementation of health check logic.
     ///
     /// This is the actual health check implementation, separated from the singleflight
-    /// coordination in `health_check_with_block_number`.
-    async fn do_health_check(&self) -> (bool, Option<u64>) {
+    /// coordination in `health_check_with_details`.
+    async fn do_health_check(&self) -> HealthCheckResult {
         let start_time = Instant::now();
 
         if !self.circuit_breaker.can_execute().await {
-            let mut health = self.health.write().await;
-            health.is_healthy = false;
-
-            // Record failure in history
+            // The upstream was not asked, so this does not change its health. Otherwise it would
+            // get no requests until the next health check, also if the circuit breaker allows them
             self.record_health_history(false, None, Some("Circuit breaker open".to_string()))
                 .await;
 
-            return (false, None);
+            return HealthCheckResult::not_asked(false);
         }
 
         let health_request =
@@ -645,7 +700,11 @@ impl UpstreamEndpoint {
                 // Record success in history
                 self.record_health_history(true, Some(latency_ms), None).await;
 
-                (true, latest_block_number)
+                HealthCheckResult {
+                    is_healthy: true,
+                    block_number: latest_block_number,
+                    latency_ms: Some(latency_ms),
+                }
             }
             Err(e) => {
                 #[allow(clippy::cast_possible_truncation)]
@@ -658,7 +717,7 @@ impl UpstreamEndpoint {
                 if e.is_rate_limit() || matches!(e, UpstreamError::ConcurrencyLimit(_)) {
                     let is_healthy = health.is_healthy;
                     self.record_health_history(is_healthy, None, Some(e.to_string())).await;
-                    return (is_healthy, None);
+                    return HealthCheckResult::not_asked(is_healthy);
                 }
 
                 health.error_count += 1;
@@ -683,12 +742,43 @@ impl UpstreamEndpoint {
                 // Record failure in history
                 self.record_health_history(false, Some(latency_ms), Some(error_msg)).await;
 
-                (false, None)
+                HealthCheckResult {
+                    is_healthy: false,
+                    block_number: None,
+                    latency_ms: Some(latency_ms),
+                }
             }
         }
     }
 
-    /// Asks the upstream once for its chain ID, and warns if it is not the configured one.
+    /// Returns `true` if the upstream has reported the configured chain ID.
+    pub(super) fn has_right_chain_id(&self) -> bool {
+        self.is_chain_id_checked.load(Ordering::Relaxed)
+    }
+
+    /// Returns `true` if the upstream has reported another chain ID than the configured one.
+    pub(super) fn has_other_chain_id(&self) -> bool {
+        self.other_chain_id.load(Ordering::Relaxed) != 0
+    }
+
+    /// Lets the upstream get no requests until this is called again, because its blocks are not
+    /// from the same chain as those of the others. The health checks go on.
+    pub(super) fn set_excluded(&self, is_excluded: bool) {
+        if self.is_excluded.swap(is_excluded, Ordering::Relaxed) != is_excluded {
+            // The next request has to notice it
+            self.health_cache_time.store(0, Ordering::Relaxed);
+            if is_excluded {
+                tracing::error!(
+                    upstream = %self.config.name,
+                    "upstream seems to have another chain than the others, not using it"
+                );
+            } else {
+                tracing::info!(upstream = %self.config.name, "using the upstream again");
+            }
+        }
+    }
+
+    /// Asks the upstream for its chain ID until it is the configured one, and warns if it is not.
     pub(super) async fn check_chain_id(&self) {
         if self.config.chain_id == 0 || self.is_chain_id_checked.load(Ordering::Relaxed) {
             return;
@@ -697,11 +787,12 @@ impl UpstreamEndpoint {
         let Ok(response) = self.send(&request).await else {
             return;
         };
-        self.is_chain_id_checked.store(true, Ordering::Relaxed);
-
         let chain_id = response.result.as_ref().and_then(serde_json::Value::as_str);
         if let Some(chain_id) = chain_id.and_then(crate::utils::hex_buffer::parse_hex_u64) {
-            if chain_id != self.config.chain_id {
+            let is_right = chain_id == self.config.chain_id;
+            self.is_chain_id_checked.store(is_right, Ordering::Relaxed);
+            let other = if is_right { 0 } else { chain_id };
+            if self.other_chain_id.swap(other, Ordering::Relaxed) != other && !is_right {
                 tracing::error!(
                     upstream = %self.config.name,
                     chain_id,
@@ -863,6 +954,9 @@ impl UpstreamEndpoint {
     /// # Returns
     /// `true` if the upstream can serve this block, `false` otherwise
     pub async fn can_serve_block(&self, block_number: u64) -> bool {
+        if self.is_excluded.load(Ordering::Relaxed) {
+            return false;
+        }
         // If we don't have latest block info, we can't determine availability
         block_number <= self.height.load(Ordering::Relaxed) ||
             self.health
@@ -1077,5 +1171,60 @@ mod tests {
 
         let result3 = endpoint.send_request(&request).await;
         assert!(matches!(result3, Err(UpstreamError::CircuitBreakerOpen)));
+    }
+
+    /// A provider that answers every request with this result.
+    async fn provider(result: &str) -> mockito::ServerGuard {
+        let mut server = mockito::Server::new_async().await;
+        let answer = serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result});
+        let mock = server.mock("POST", "/").with_body(answer.to_string());
+        mock.expect_at_least(0).create_async().await;
+        server
+    }
+
+    fn endpoint(url: String) -> UpstreamEndpoint {
+        let config = UpstreamConfig {
+            url,
+            name: Arc::from("provider"),
+            circuit_breaker_threshold: 1,
+            circuit_breaker_timeout_seconds: 1,
+            ..UpstreamConfig::default()
+        };
+        UpstreamEndpoint::new(config, Arc::new(HttpClient::new().unwrap()))
+    }
+
+    #[tokio::test]
+    async fn test_health_check_with_an_open_circuit_breaker_does_not_extend_the_pause() {
+        let server = provider("0x5").await;
+        let endpoint = endpoint(server.url());
+        endpoint.circuit_breaker().on_failure().await;
+
+        let result = endpoint.health_check_with_details().await;
+        assert!(!result.is_healthy);
+        assert_eq!(result.latency_ms, None, "nothing was sent");
+        endpoint.invalidate_health_cache();
+        assert!(!endpoint.is_healthy().await);
+
+        // The next request finds out if it works again
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        endpoint.invalidate_health_cache();
+        assert!(endpoint.is_healthy().await);
+    }
+
+    #[tokio::test]
+    async fn test_first_health_check_notices_a_provider_that_does_not_work() {
+        let dead = UpstreamEndpoint::new(
+            UpstreamConfig { url: "http://127.0.0.1:1".into(), ..UpstreamConfig::default() },
+            Arc::new(HttpClient::new().unwrap()),
+        );
+        assert!(!dead.first_health_check().await);
+        assert!(!dead.is_healthy().await);
+
+        let server = provider("0x5").await;
+        let endpoint = endpoint(server.url());
+        endpoint.wait_for_health_check().await;
+        assert!(!endpoint.is_healthy().await);
+        assert!(endpoint.first_health_check().await);
+        assert!(endpoint.is_healthy().await);
     }
 }

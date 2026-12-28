@@ -61,57 +61,6 @@ jobs:
           fi
 
   # ---------------------------------------------------------------------------
-  # Create GitHub Release (skip during dry run)
-  # ---------------------------------------------------------------------------
-  create-release:
-    name: Create Release
-    needs: get-version
-    if: ${{ needs.get-version.outputs.dry_run != 'true' }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.get-version.outputs.version }}
-          name: Prism v${{ needs.get-version.outputs.version }}
-          draft: false
-          prerelease: ${{ contains(needs.get-version.outputs.version, '-rc') || contains(needs.get-version.outputs.version, '-beta') || contains(needs.get-version.outputs.version, '-alpha') }}
-          generate_release_notes: true
-          body: |
-            ## Prism RPC Aggregator v${{ needs.get-version.outputs.version }}
-
-            High-performance Ethereum RPC aggregator with intelligent caching and load balancing.
-
-            ### Installation
-
-            **Docker (Recommended):**
-            ```bash
-            docker pull ghcr.io/prismrpc/prism:${{ needs.get-version.outputs.version }}
-            ```
-
-            **Binary:**
-            Download the appropriate binary for your platform below, and extract it:
-            ```bash
-            tar xzf prism-<platform>.tar.gz
-            mkdir -p config && cp config.example.toml config/config.toml
-            ```
-            Set the URLs of your providers in `config/config.toml`, then run:
-            ```bash
-            ./prism-server
-            ```
-
-            ### Quick Start
-
-            See the [Deployment Guide](https://github.com/prismrpc/prism/blob/main/docs/deployment.md) for complete instructions.
-
-            ### Checksums
-
-            Each binary archive has a corresponding `.sha256` file for verification.
-
-  # ---------------------------------------------------------------------------
   # Build Admin UI (once, all binaries contain the same files)
   # ---------------------------------------------------------------------------
   build-ui:
@@ -152,9 +101,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Linux x86_64 (glibc)
+          # Linux with glibc. The binaries need at least the glibc of the system that builds them,
+          # so this happens in an image with glibc 2.28 from 2018, which is still maintained
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
             name: linux-x86_64
             archive: prism-linux-x86_64.tar.gz
 
@@ -164,9 +115,9 @@ jobs:
             name: linux-x86_64-musl
             archive: prism-linux-x86_64-musl.tar.gz
 
-          # Linux ARM64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
             name: linux-arm64
             archive: prism-linux-arm64.tar.gz
 
@@ -183,6 +134,7 @@ jobs:
             archive: prism-darwin-arm64.tar.gz
 
     runs-on: ${{ matrix.os }}
+    container: ${{ matrix.container }}
 
     steps:
       - name: Checkout code
@@ -194,14 +146,11 @@ jobs:
           toolchain: nightly-2026-12-15
           targets: ${{ matrix.target }}
 
-      - name: Install cross-compilation dependencies (Linux)
-        if: matrix.os == 'ubuntu-latest'
+      - name: Install musl
+        if: endsWith(matrix.target, '-musl')
         run: |
           sudo apt-get update
           sudo apt-get install -y musl-tools
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            sudo apt-get install -y gcc-aarch64-linux-gnu
-          fi
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.9
@@ -214,15 +163,9 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "release-${{ matrix.target }}"
+          # Objects of C code from another system could need a newer glibc
+          shared-key: "release-${{ matrix.target }}-${{ matrix.container && 'glibc-2.28' || matrix.os }}"
           cache-on-failure: true
-
-      - name: Configure cross-compilation
-        if: matrix.cross == true
-        run: |
-          mkdir -p .cargo
-          echo '[target.aarch64-unknown-linux-gnu]' >> .cargo/config.toml
-          echo 'linker = "aarch64-linux-gnu-gcc"' >> .cargo/config.toml
 
       # The server is built with the files in this folder
       - name: Download UI
@@ -240,6 +183,15 @@ jobs:
           GIT_COMMIT: ${{ github.sha }}
         run: BUILD_DATE=$(date -u +%F) cargo build --release --target ${{ matrix.target }} --bin server --bin cli
 
+      - name: Check the needed glibc version
+        if: matrix.container
+        run: |
+          for binary in server cli; do
+            needed=$(objdump -T "target/${{ matrix.target }}/release/$binary" | grep -oP 'GLIBC_\K[0-9.]+' | sort -Vu | tail -n 1)
+            echo "$binary needs glibc $needed"
+            test "$(printf '%s\n' "$needed" 2.28 | sort -V | tail -n 1)" = 2.28
+          done
+
       - name: Create archive
         shell: bash
         run: |
@@ -254,23 +206,14 @@ jobs:
           cd ..
           sha256sum ${{ matrix.archive }} > ${{ matrix.archive }}.sha256
 
-      - name: Upload build artifacts (dry run)
-        if: ${{ needs.get-version.outputs.dry_run == 'true' }}
+      - name: Upload archive
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.name }}
+          name: prism-${{ matrix.name }}
           path: |
             ${{ matrix.archive }}
             ${{ matrix.archive }}.sha256
-
-      - name: Upload Release Assets
-        if: ${{ needs.get-version.outputs.dry_run != 'true' }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.get-version.outputs.version }}
-          files: |
-            ${{ matrix.archive }}
-            ${{ matrix.archive }}.sha256
+          if-no-files-found: error
 
   # ---------------------------------------------------------------------------
   # Build Docker Images (native runners for each arch - much faster than QEMU)
@@ -354,11 +297,88 @@ jobs:
           fi
 
   # ---------------------------------------------------------------------------
+  # Create the GitHub release as a draft (skip during dry run). Only maintainers see
+  # it, so nothing is public yet if this fails
+  # ---------------------------------------------------------------------------
+  draft-release:
+    name: Draft Release
+    needs: [get-version, build-binaries, build-docker]
+    if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: prism-*
+          merge-multiple: true
+
+      - name: Check that every archive is there
+        working-directory: dist
+        run: |
+          for name in linux-x86_64 linux-x86_64-musl linux-arm64 darwin-x86_64 darwin-arm64; do
+            sha256sum -c "prism-$name.tar.gz.sha256"
+          done
+
+      - name: Create draft
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.get-version.outputs.version }}
+          name: Prism v${{ needs.get-version.outputs.version }}
+          draft: true
+          prerelease: ${{ contains(needs.get-version.outputs.version, '-rc') || contains(needs.get-version.outputs.version, '-beta') || contains(needs.get-version.outputs.version, '-alpha') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*
+          body: |
+            ## Prism RPC Aggregator v${{ needs.get-version.outputs.version }}
+
+            High-performance Ethereum RPC aggregator with intelligent caching and load balancing.
+
+            ### Installation
+
+            **Docker (Recommended):**
+            ```bash
+            docker pull ghcr.io/prismrpc/prism:${{ needs.get-version.outputs.version }}
+            ```
+
+            **Binary:**
+            Download the appropriate binary for your platform below, and extract it:
+            ```bash
+            tar xzf prism-<platform>.tar.gz
+            mkdir -p config && cp config.example.toml config/config.toml
+            ```
+            Set the URLs of your providers in `config/config.toml`, then run:
+            ```bash
+            ./prism-server
+            ```
+
+            ### Quick Start
+
+            See the [Deployment Guide](https://github.com/prismrpc/prism/blob/main/docs/deployment.md) for complete instructions.
+
+            ### Checksums
+
+            Each binary archive has a corresponding `.sha256` file for verification.
+
+      - name: Check the files of the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "v${{ needs.get-version.outputs.version }}" --json isDraft,assets \
+            --jq 'if .isDraft then .assets[].name else error("the release is already public") end' | sort > uploaded
+          ls dist | sort | diff - uploaded
+
+  # ---------------------------------------------------------------------------
   # Merge Docker Manifests (combines amd64 + arm64 into multi-arch image)
   # ---------------------------------------------------------------------------
   merge-docker:
     name: Merge Docker Manifests
-    needs: [get-version, build-docker]
+    # Also moves the tag "latest", so it waits for the draft with all files
+    needs: [get-version, build-docker, draft-release]
     if: ${{ needs.get-version.outputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     permissions:
@@ -411,11 +431,29 @@ jobs:
           echo "Platforms: linux/amd64, linux/arm64" >> $GITHUB_STEP_SUMMARY
 
   # ---------------------------------------------------------------------------
+  # Make the draft public (skip during dry run). "releases/latest" points to the
+  # new release from then on
+  # ---------------------------------------------------------------------------
+  publish-release:
+    name: Publish Release
+    needs: [get-version, merge-docker]
+    if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "v${{ needs.get-version.outputs.version }}" --draft=false
+
+  # ---------------------------------------------------------------------------
   # Generate and Upload SBOM
   # ---------------------------------------------------------------------------
   docker-sbom:
     name: Generate SBOM
-    needs: [get-version, merge-docker]
+    needs: [get-version, publish-release]
     if: ${{ needs.get-version.outputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     permissions:

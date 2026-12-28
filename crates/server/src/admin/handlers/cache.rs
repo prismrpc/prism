@@ -47,6 +47,11 @@ fn estimate_tx_cache_memory(tx_count: usize, receipt_count: usize) -> usize {
         receipt_count * memory_estimation::RECEIPT_BYTES
 }
 
+/// Returns how much memory the logs and their indexes take.
+fn log_cache_memory(stats: &prism_core::cache::types::CacheStats) -> usize {
+    stats.bitmap_memory_usage + stats.log_store_memory
+}
+
 /// Formats bytes into human-readable string.
 fn format_bytes(bytes: usize) -> String {
     const KB: usize = 1024;
@@ -131,7 +136,7 @@ pub async fn get_stats(State(state): State<AdminState>) -> impl IntoResponse {
         log_cache: LogCacheStats {
             chunk_count: cache_stats_raw.exact_result_count,
             indexed_blocks: cache_stats_raw.log_store_size,
-            memory_usage: format_bytes(cache_stats_raw.bitmap_memory_usage),
+            memory_usage: format_bytes(log_cache_memory(&cache_stats_raw)),
             partial_fulfillment: log_partial_rate,
         },
         transaction_cache: TransactionCacheStats {
@@ -303,7 +308,7 @@ pub async fn get_memory_allocation(State(state): State<AdminState>) -> impl Into
         },
         MemoryAllocation {
             label: "Log Cache".to_string(),
-            value: cache_stats_raw.bitmap_memory_usage as u64,
+            value: log_cache_memory(&cache_stats_raw) as u64,
             color: "bg-accent".to_string(),
         },
         MemoryAllocation {
@@ -338,15 +343,11 @@ pub async fn get_settings(State(state): State<AdminState>) -> impl IntoResponse 
         config.transaction_cache.max_receipts,
     );
 
-    // Log cache: rough estimate based on bitmap entries and exact results
-    // Each exact result ~1KB, each bitmap entry ~100 bytes
-    let log_max_bytes =
-        config.log_cache.max_exact_results * 1024 + config.log_cache.max_bitmap_entries * 100;
-
     let settings = CacheSettingsResponse {
         retain_blocks: config.retain_blocks as usize,
         block_cache_max_size: format_bytes(block_max_bytes),
-        log_cache_max_size: format_bytes(log_max_bytes),
+        // It has all logs of the newest blocks, and there is no limit for their number
+        log_cache_max_size: "No fixed limit".to_string(),
         transaction_cache_max_size: format_bytes(tx_max_bytes),
         cleanup_interval: config.cleanup_interval_seconds,
     };

@@ -10,7 +10,7 @@ use crate::{
     types::{JsonRpcRequest, JsonRpcResponse},
     upstream::{
         answers::CheckedResponse, endpoint::UpstreamEndpoint, errors::UpstreamError,
-        latency_tracker::LatencyTracker,
+        latency_tracker::LatencyTracker, scoring::ScoringEngine,
     },
 };
 use arc_swap::ArcSwap;
@@ -227,16 +227,19 @@ impl HedgeExecutor {
         request: Arc<JsonRpcRequest>,
         upstreams: Vec<Arc<UpstreamEndpoint>>,
     ) -> Result<JsonRpcResponse, UpstreamError> {
-        let Hedged { result, running, .. } = self.hedge(&request, &upstreams).await;
+        let Hedged { result, running, .. } = self.hedge(&request, &upstreams, None).await;
         running.finish_in_background();
         result
     }
 
     /// Like [`Self::execute_hedged`], but also returns the requests that are still running.
+    ///
+    /// The outcome of each request is recorded in `scoring` for the upstream that got it.
     pub(super) async fn hedge(
         &self,
         request: &Arc<JsonRpcRequest>,
         upstreams: &[Arc<UpstreamEndpoint>],
+        scoring: Option<&Arc<ScoringEngine>>,
     ) -> Hedged {
         let Some(primary) = upstreams.first() else {
             let result = Err(UpstreamError::NoHealthyUpstreams);
@@ -248,7 +251,7 @@ impl HedgeExecutor {
             if config.enabled {
                 record_hedge_skip("single_upstream");
             }
-            let result = self.start(primary, request).await.map(|answer| answer.response);
+            let result = self.start(primary, request, scoring).await.map(|answer| answer.response);
             return Hedged { result, running: RunningRequests::default(), asked: 1 };
         }
 
@@ -265,19 +268,29 @@ impl HedgeExecutor {
             max_parallel = max_parallel,
             "executing hedged request"
         );
-        self.execute_with_hedging(request, upstreams, max_parallel, delay).await
+        self.execute_with_hedging(request, upstreams, max_parallel, delay, scoring)
+            .await
     }
 
     /// Prepares a request to this upstream. The result is recorded even if nobody waits for it.
-    fn start(&self, upstream: &Arc<UpstreamEndpoint>, request: &Arc<JsonRpcRequest>) -> Attempt {
+    fn start(
+        &self,
+        upstream: &Arc<UpstreamEndpoint>,
+        request: &Arc<JsonRpcRequest>,
+        scoring: Option<&Arc<ScoringEngine>>,
+    ) -> Attempt {
         let upstream = Arc::clone(upstream);
         let request = Arc::clone(request);
         let trackers = Arc::clone(&self.latency_trackers);
+        let scoring = scoring.map(Arc::clone);
 
         async move {
             let name = &upstream.config().name;
             let start = Instant::now();
             let mut result = upstream.send_checked(&request).await;
+            if let Some(scoring) = scoring {
+                scoring.record_outcome(name, start.elapsed(), result.as_ref().err());
+            }
             match &mut result {
                 Ok(answer) => {
                     let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -306,12 +319,15 @@ impl HedgeExecutor {
         upstreams: &[Arc<UpstreamEndpoint>],
         max_parallel: usize,
         hedge_delay: Option<Duration>,
+        scoring: Option<&Arc<ScoringEngine>>,
     ) -> Hedged {
         let start = Instant::now();
         let limit = upstreams.len().min(MAX_ATTEMPTS.max(max_parallel));
         let mut next = upstreams[..limit].iter();
         let mut running = RunningRequests::default();
-        running.0.extend(next.next().map(|upstream| self.start(upstream, request)));
+        running
+            .0
+            .extend(next.next().map(|upstream| self.start(upstream, request, scoring)));
         let mut hedge_delay = std::pin::pin!(sleep_or_never(hedge_delay));
         let mut waiting_for_hedge = true;
         let mut is_hedged = false;
@@ -329,7 +345,7 @@ impl HedgeExecutor {
                     {
                         last_error = last_error.or_more_useful(e);
                         if start.elapsed() < FAILOVER_WINDOW {
-                            running.0.extend(next.next().map(|next| self.start(next, request)));
+                            running.0.extend(next.next().map(|next| self.start(next, request, scoring)));
                         }
                     }
                     // Says nothing about the requests that are still running
@@ -358,7 +374,7 @@ impl HedgeExecutor {
                         if let Some(primary) = primary {
                             record_hedged_request(primary, &upstream.config().name);
                         }
-                        running.0.push(self.start(upstream, request));
+                        running.0.push(self.start(upstream, request, scoring));
                     }
                 }
             }

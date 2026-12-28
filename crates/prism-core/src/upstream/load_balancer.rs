@@ -356,8 +356,11 @@ impl LoadBalancer {
     /// Returns the next upstream from a pre-filtered list using multi-factor score-based selection.
     ///
     /// Similar to `get_next_by_score` but operates on an already-filtered list of upstreams
-    /// (e.g., upstreams filtered by block availability). Falls back to the first upstream
-    /// in the provided list if scoring is disabled or insufficient data is available.
+    /// (e.g., upstreams filtered by block availability).
+    ///
+    /// An upstream without a score, for example a new one, competes with the average score of the
+    /// others. It would get no requests otherwise, and so no score. If none of the upstreams has a
+    /// score, the one with the lowest response time is selected.
     #[allow(clippy::cast_precision_loss)]
     pub async fn get_next_by_score_from(
         &self,
@@ -379,14 +382,8 @@ impl LoadBalancer {
         }
 
         let ranked = scoring_engine.get_ranked_upstreams();
-        if ranked.is_empty() {
-            tracing::debug!(
-                "no scored upstreams available, falling back to first from provided list"
-            );
-            return upstreams.first().cloned();
-        }
-
-        let mut valid_candidates: Vec<(Arc<UpstreamEndpoint>, f64)> = Vec::with_capacity(top_n);
+        let mut valid_candidates: Vec<(Arc<UpstreamEndpoint>, f64)> =
+            Vec::with_capacity(upstreams.len());
 
         for (name, score) in &ranked {
             if valid_candidates.len() >= top_n {
@@ -402,8 +399,19 @@ impl LoadBalancer {
         }
 
         if valid_candidates.is_empty() {
-            tracing::debug!("no valid scored candidates in provided list, using first available");
-            return upstreams.first().cloned();
+            tracing::debug!("no scored candidates, falling back to response-time selection");
+            return self.get_next_by_response_time_from(upstreams).await;
+        }
+
+        let total: f64 = valid_candidates.iter().map(|(_, score)| score).sum();
+        let average = (total / valid_candidates.len() as f64).max(1.0);
+        for upstream in upstreams {
+            let name = &upstream.config().name;
+            let has_score = ranked.iter().any(|(ranked, _)| ranked.as_str() == &**name);
+            if !has_score && upstream.is_healthy().await {
+                let score = average * scoring_engine.factor_without_score(name);
+                valid_candidates.push((Arc::clone(upstream), score));
+            }
         }
 
         self.select_by_weighted_score(&valid_candidates, "from filtered list")

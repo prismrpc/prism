@@ -213,7 +213,7 @@ Returns a clone of the current health information.
 Performs an active health check by sending an `eth_blockNumber` request.
 
 **Process:**
-1. Checks circuit breaker state
+1. Checks circuit breaker state. If it is open, nothing is sent, the result is `false`, and the health does not change
 2. Sends `eth_blockNumber` RPC request
 3. Updates health based on result
 
@@ -226,6 +226,8 @@ Performs an active health check by sending an `eth_blockNumber` request.
 - Sets `is_healthy = false` if `error_count >= 2` OR circuit breaker is open
 - Logs warning with error details
 - Keeps the previous health if the upstream reports a rate limit, or if Prism's own limit for concurrent requests is reached
+
+A provider that was added in the admin API, or has a new name or URL, is checked right away, and a second time if this fails. If it replaces one that was down, it gets no requests until a check succeeds.
 
 Simultaneous calls share one check. If the caller that runs the check is cancelled, the next one starts a new check.
 
@@ -647,7 +649,7 @@ if endpoint.config().supports_websocket {
 
 1. **Immediate Blocking:** When the circuit breaker opens, requests are rejected immediately without attempting to contact the upstream. This returns `UpstreamError::CircuitBreakerOpen`.
 
-2. **Health Check Interaction:** Health checks respect the circuit breaker state. If the circuit is open, `health_check()` immediately marks the endpoint as unhealthy without sending a request.
+2. **Health Check Interaction:** Health checks respect the circuit breaker state. If the circuit is open, `health_check()` returns `false` without sending a request. The health of the endpoint stays the same, so that it can be tested by the next request as soon as the timeout is over.
 
 3. **Recovery:** The circuit breaker automatically attempts recovery after `circuit_breaker_timeout_seconds`. The next request will test if the upstream has recovered (half-open state).
 
@@ -730,6 +732,21 @@ Detects chain reorganizations and coordinates cache cleanup. Gets new heads from
 3. **Circuit Breaker Fast Path:** When a circuit breaker is open, request rejection happens before any network I/O, making it extremely fast (<1μs).
 
 4. **Memory Usage:** Each `UpstreamEndpoint` maintains minimal state (~200 bytes). The system scales efficiently to hundreds of upstream endpoints.
+
+## Providers of Another Chain
+
+**Location**: `check_all_upstreams()` in `health.rs`
+
+The health checks compare the providers with each other. One that is not on the same chain gets no requests, and its blocks do not count as the newest ones. The health checks go on, so it is used again as soon as its answers fit.
+
+| Finding | Effect |
+|---------|--------|
+| `eth_chainId` is not the configured `chain_id` | Not used, as long as another provider has the configured one. If none has it, the configuration is probably wrong: there is an error in the log, and the providers are used |
+| More than 10,000 blocks above all others, and at least two others are near each other | Not used |
+| The same, but there is only one other provider | Not used at first. If the chain tip does not move for two minutes, the other one is probably stuck, and this one is used |
+| More than 10,000 blocks behind | Used as any provider that lags behind |
+
+New heads from WebSocket connections and answers to clients cannot move the chain tip by more than 10,000 blocks. Only the health checks can.
 
 ## Related Documentation
 

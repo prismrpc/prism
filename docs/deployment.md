@@ -20,7 +20,7 @@ The fastest way to get Prism running:
 
 ```bash
 # Pull the Docker image
-docker pull ghcr.io/prismrpc/prism:0.5.0
+docker pull ghcr.io/prismrpc/prism:0.6.0
 
 # Create a config file, then replace the example provider URLs in it with yours
 curl -o config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config/docker.toml
@@ -31,7 +31,7 @@ docker run -d \
   -p 3030:3030 \
   -v $(pwd)/config.toml:/app/config/config.toml:ro \
   -v prism-db:/app/db \
-  ghcr.io/prismrpc/prism:0.5.0
+  ghcr.io/prismrpc/prism:0.6.0
 
 # Create an API key. It is shown only once
 docker exec prism prism-cli auth create --name my-app
@@ -58,14 +58,11 @@ curl -X POST http://localhost:3030/ \
 
 ```bash
 # Pull the image
-docker pull ghcr.io/prismrpc/prism:0.5.0
+docker pull ghcr.io/prismrpc/prism:0.6.0
 
-# Create directories
-mkdir -p config db
-
-# Copy and edit configuration
-cp config/docker.toml config/config.toml
-# Edit config/config.toml with your RPC endpoints
+# Create a config file, then replace the example provider URLs in it with yours
+mkdir -p config
+curl -o config/config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config/docker.toml
 
 # Run the container
 docker run -d \
@@ -73,9 +70,11 @@ docker run -d \
   --restart unless-stopped \
   -p 3030:3030 \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
-  -v $(pwd)/db:/app/db \
-  ghcr.io/prismrpc/prism:0.5.0
+  -v prism-db:/app/db \
+  ghcr.io/prismrpc/prism:0.6.0
 ```
+
+Docker creates the volume `prism-db` for the API keys and the providers that you add in the admin UI. To use a directory instead, make it writable for the user of the container, which has the ID 1000: `mkdir db && sudo chown 1000:1000 db`. Prism does not start if it cannot write there.
 
 ### Using Docker Compose
 
@@ -127,10 +126,10 @@ Download from [GitHub Releases](https://github.com/prismrpc/prism/releases):
 
 ```bash
 # Linux x86_64
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.5.0/prism-linux-x86_64.tar.gz
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.6.0/prism-linux-x86_64.tar.gz
 
 # Verify checksum
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.5.0/prism-linux-x86_64.tar.gz.sha256
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.6.0/prism-linux-x86_64.tar.gz.sha256
 sha256sum -c prism-linux-x86_64.tar.gz.sha256
 
 # Extract
@@ -144,9 +143,9 @@ mkdir -p config && cp config.example.toml config/config.toml
 ```
 
 Available platforms:
-- `prism-linux-x86_64.tar.gz` - Linux x86_64 (glibc)
-- `prism-linux-x86_64-musl.tar.gz` - Linux x86_64 (static, musl)
-- `prism-linux-arm64.tar.gz` - Linux ARM64
+- `prism-linux-x86_64.tar.gz` - Linux x86_64 with glibc 2.28 or newer, for example Debian 10, Ubuntu 20.04 or RHEL 8
+- `prism-linux-x86_64-musl.tar.gz` - Linux x86_64 (static, musl), for example Alpine
+- `prism-linux-arm64.tar.gz` - Linux ARM64 with glibc 2.28 or newer
 - `prism-darwin-x86_64.tar.gz` - macOS Intel
 - `prism-darwin-arm64.tar.gz` - macOS Apple Silicon
 
@@ -294,7 +293,7 @@ cargo run --bin cli -- config validate
 # Or with Docker
 docker run --rm --entrypoint prism-cli \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
-  ghcr.io/prismrpc/prism:0.5.0 \
+  ghcr.io/prismrpc/prism:0.6.0 \
   config validate
 ```
 
@@ -327,6 +326,7 @@ rpc_cache_misses_total{method}
 
 # Upstream metrics
 rpc_upstream_calls_total{upstream,method,reason}
+rpc_upstream_call_duration_seconds_bucket{upstream,le}   # Only calls for clients, also failed ones
 rpc_upstream_health{upstream}         # 1 = healthy, 0 = unhealthy
 rpc_healthy_upstreams
 rpc_circuit_breaker_state{upstream}   # 0 = closed, 0.5 = half-open, 1 = open
@@ -346,6 +346,8 @@ rpc_checked_requests_total{method,outcome}   # checked, not_checked or wrong
 
 Methods that Prism does not support are counted as `method="unsupported"`.
 
+`rpc_requests_error_total` counts requests that got no answer because of Prism or the providers: no provider works, they are out of quota, or the answer took too long, also while the request waited for others to finish. The alert for the error rate uses the same rule. Errors that the request itself caused, such as a reverted call or a block range that is too large, are not failures.
+
 `outcome="conflict"` means that providers contradict each other, so one of them has wrong data. The log then contains a warning with their names. See [consensus](./components/consensus/README.md#key-metrics-to-track) for the other values.
 
 `outcome="wrong"` means that a provider returned a block, transaction or receipts that do not match their hash, while another one had content that does. See [verification](./components/verification/README.md). With `check="chain"`, the block is not the one that the [light client](./components/light-client/README.md) has proven.
@@ -358,7 +360,7 @@ histogram_quantile(0.95, sum by (le) (rate(rpc_request_duration_seconds_bucket[5
 
 #### Calls to Providers
 
-`rpc_requests_total` counts every request of a client once, also if the cache answers it. A request counts when it is finished. If the client gives up before, it is missing here, but the calls that were already sent for it count. Requests that Prism rejects, such as those with an unsupported method, are not included either. `rpc_upstream_calls_total` counts what Prism really sends to a provider. Compare this one with the numbers of your provider. `reason` says why a call was sent:
+`rpc_requests_total` counts every request of a client once, also if the cache answers it. A request counts when it is finished. If the client closes the connection before, it counts as failed after 3 seconds, and is missing here if it was shorter. The calls that were already sent for it count in any case. Requests that Prism rejects, such as those with an unsupported method or invalid parameters, are not included. `upstream` is the provider whose answer was used, `cache` or `cache_partial`. It is `upstream` if no single provider had an answer, for example after an error. `rpc_upstream_calls_total` counts what Prism really sends to a provider. Compare this one with the numbers of your provider. `reason` says why a call was sent:
 
 | `reason` | Calls |
 |----------|-------|
@@ -387,8 +389,8 @@ The admin API has the totals since Prism started, also without Prometheus: for a
 
 When using Docker Compose with monitoring profile:
 
-1. Access Grafana at http://localhost:3001
-2. Login: admin/admin (change on first login)
+1. Set the password with the environment variable `GRAFANA_PASSWORD` before the first start. Without it, the login is admin/admin, and Grafana asks for a new password
+2. Access Grafana at http://localhost:3001. Grafana and Prometheus (port 9091) only accept connections from the same machine. From another one, use an SSH tunnel: `ssh -L 3001:localhost:3001 user@your-server`
 3. Navigate to Dashboards > Prism
 
 ---
@@ -436,6 +438,8 @@ prism-cli auth create \
   --rate-limit 100 \
   --daily-limit 100000
 ```
+
+Run it in the working directory of the server and with the same environment variables, so that it finds the same database, for example `cd /opt/prism` for the systemd service. Or use `--database sqlite:///opt/prism/db/auth.db`. The command prints which file it uses.
 
 Prism enforces these limits for every key. Requests over a limit get HTTP 429. If you run several Prism instances, each of them counts on its own.
 
@@ -554,7 +558,7 @@ prism-cli config test-upstreams
 **High memory usage:**
 - Reduce cache sizes in configuration
 - Lower `retain_blocks` value
-- Lower `max_response_size_mb` in `[upstreams]`, if the memory rises with large answers, for example to `eth_getLogs`
+- Lower `max_response_size_mb` in `[upstreams]`, if the memory rises with large answers, for example to `eth_getLogs`, or with large batches
 
 **Authentication database errors:**
 - Ensure `/app/db` volume is mounted

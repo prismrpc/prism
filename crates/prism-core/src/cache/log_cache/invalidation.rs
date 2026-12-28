@@ -168,12 +168,28 @@ impl LogCache {
 
     // ===== Statistics =====
 
+    /// Estimates how many bytes the logs take from the size of some of them.
+    ///
+    /// There can be hundreds of thousands, so it would take too long to look at all.
+    fn estimate_log_memory(&self, count: usize) -> usize {
+        const SAMPLES: usize = 1000;
+        // The entry in the map, which is never full, and the counters of the `Arc`
+        const OVERHEAD: usize = 2 * std::mem::size_of::<(LogId, Arc<LogRecord>)>() + 16;
+
+        let sizes = self.log_store.iter().take(SAMPLES);
+        let (samples, bytes) = sizes.fold((0, 0), |(samples, bytes), entry| {
+            (samples + 1, bytes + OVERHEAD + entry.value().memory_size())
+        });
+        (bytes * count).checked_div(samples).unwrap_or(0)
+    }
+
     /// Updates statistics about the cache.
     ///
     /// Stats computation is done outside the write lock to avoid blocking concurrent
     /// queries during iteration over bitmap indexes. Only the final write acquires the lock.
     pub(crate) async fn update_stats(&self) {
         let log_store_size = self.log_store.len();
+        let log_store_memory = self.estimate_log_memory(log_store_size);
         let exact_result_count = usize::try_from(self.exact_results.entry_count()).unwrap_or(0);
 
         // Compute bitmap memory usage while NOT holding any locks
@@ -201,6 +217,7 @@ impl LogCache {
             stats.log_store_size = log_store_size;
             stats.exact_result_count = exact_result_count;
             stats.bitmap_memory_usage = bitmap_memory;
+            stats.log_store_memory = log_store_memory;
             stats.total_log_ids_cached = log_store_size;
         }
 

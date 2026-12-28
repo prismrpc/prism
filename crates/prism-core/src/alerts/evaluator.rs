@@ -63,14 +63,18 @@ struct Window {
 ///
 /// The circuit breaker alone does not tell. In an outage it is half-open most of the time, because
 /// it only stays open for `circuit_breaker_timeout_seconds`.
+///
+/// A new upstream counts as healthy, but this is only known once it has answered. Otherwise a new
+/// name for one that is down would end the alert.
 async fn is_down(upstream: &UpstreamEndpoint) -> Option<bool> {
-    if !upstream.get_health().await.is_healthy {
+    let health = upstream.get_health().await;
+    if !health.is_healthy {
         return Some(true);
     }
     match upstream.get_circuit_breaker_state().await {
         CircuitBreakerState::Open => Some(true),
         CircuitBreakerState::HalfOpen => None,
-        CircuitBreakerState::Closed => Some(false),
+        CircuitBreakerState::Closed => health.response_time_ms.map(|_| false),
     }
 }
 
@@ -415,7 +419,34 @@ mod tests {
     }
 
     fn add_upstream(evaluator: &AlertEvaluator, name: &str) -> Arc<UpstreamEndpoint> {
+        add_upstream_at(evaluator, name, String::new())
+    }
+
+    /// Adds an upstream that has answered already.
+    async fn add_working_upstream(
+        evaluator: &AlertEvaluator,
+        name: &str,
+    ) -> (Arc<UpstreamEndpoint>, mockito::ServerGuard) {
+        let mut server = mockito::Server::new_async().await;
+        let answer = r#"{"jsonrpc":"2.0","id":1,"result":"0x5"}"#;
+        server
+            .mock("POST", "/")
+            .with_body(answer)
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let upstream = add_upstream_at(evaluator, name, server.url());
+        assert!(upstream.health_check().await);
+        (upstream, server)
+    }
+
+    fn add_upstream_at(
+        evaluator: &AlertEvaluator,
+        name: &str,
+        url: String,
+    ) -> Arc<UpstreamEndpoint> {
         evaluator.upstream_manager.add_upstream(UpstreamConfig {
+            url,
             name: Arc::from(name),
             circuit_breaker_threshold: 1,
             circuit_breaker_timeout_seconds: 60,
@@ -513,7 +544,7 @@ mod tests {
     #[tokio::test]
     async fn test_lasting_problem_has_one_alert() {
         let evaluator = create_test_evaluator();
-        let upstream = add_upstream(&evaluator, "alchemy");
+        let (upstream, _server) = add_working_upstream(&evaluator, "alchemy").await;
         add_rule(&evaluator, AlertCondition::AllUpstreamsDown, 0);
 
         upstream.circuit_breaker().on_failure().await;
@@ -534,7 +565,7 @@ mod tests {
     #[tokio::test]
     async fn test_cooldown_applies_after_recovery() {
         let evaluator = create_test_evaluator();
-        let upstream = add_upstream(&evaluator, "alchemy");
+        let (upstream, _server) = add_working_upstream(&evaluator, "alchemy").await;
         let condition = AlertCondition::UpstreamUnhealthy { upstream_id: "alchemy".to_string() };
         add_rule(&evaluator, condition, 300);
 
@@ -591,5 +622,19 @@ mod tests {
         assert!(evaluator.alert_manager.remove_rule("rule"));
         assert_eq!(evaluate(&evaluator).await, [AlertStatus::Resolved, AlertStatus::Resolved]);
         assert!(evaluator.last_alert_times.read().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_a_new_upstream_does_not_end_an_outage() {
+        let evaluator = create_test_evaluator();
+        add_upstream(&evaluator, "alchemy").circuit_breaker().on_failure().await;
+        add_rule(&evaluator, AlertCondition::AllUpstreamsDown, 0);
+        assert_eq!(evaluate(&evaluator).await, [AlertStatus::Active]);
+
+        // It is not known yet if it works
+        let new = add_upstream(&evaluator, "infura");
+        assert_eq!(evaluate(&evaluator).await, [AlertStatus::Active]);
+        new.wait_for_health_check().await;
+        assert_eq!(evaluate(&evaluator).await, [AlertStatus::Active]);
     }
 }

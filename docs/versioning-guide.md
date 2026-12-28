@@ -112,10 +112,12 @@ git push origin v0.1.0    # triggers release workflow
 
 Once you push the tag, GitHub Actions will:
 
-1. **Create a GitHub Release** at `github.com/prismrpc/prism/releases`
-2. **Build binaries** for Linux (x86_64, ARM64, musl) and macOS (Intel, Apple Silicon)
+1. **Build binaries** for Linux (x86_64, ARM64, musl) and macOS (Intel, Apple Silicon), with checksums
+2. **Create a draft release** with the binaries, which only maintainers can see
 3. **Push Docker image** to `ghcr.io/prismrpc/prism:0.1.0`
-4. **Generate checksums** for security verification
+4. **Make the release public** at `github.com/prismrpc/prism/releases`
+
+If a build or the draft fails, nothing is published, and the previous release stays the latest one.
 
 ## Version Strategy Recommendation
 

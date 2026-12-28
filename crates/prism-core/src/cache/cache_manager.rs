@@ -771,10 +771,19 @@ impl CacheManager {
         &self,
         header: BlockHeader,
         body: BlockBody,
-        transactions: Vec<TransactionRecord>,
+        mut transactions: Vec<TransactionRecord>,
         canonical: bool,
     ) {
+        let (number, hash) = (header.number, header.hash);
         self.block_cache.insert_block(header, body, canonical).await;
+        let is_in_chain = canonical ||
+            self.block_cache
+                .get_header_by_number(number)
+                .is_some_and(|known| known.hash == hash);
+        if !is_in_chain {
+            // It can have been replaced, and then the transactions are in other blocks now
+            transactions.retain(|new| !self.transaction_cache.is_in_other_block(new));
+        }
         if !transactions.is_empty() {
             self.transaction_cache.insert_transactions(transactions).await;
         }
@@ -878,10 +887,14 @@ impl CacheManager {
         self.chain_state.is_replaced_block(block_number, block_hash)
     }
 
-    /// Invalidates a block if logs, transactions or receipts of another block are cached for its
-    /// height.
+    /// Invalidates a block if another block is cached for its height, or logs, transactions or
+    /// receipts of another one.
     pub(crate) async fn drop_other_blocks(&self, block_number: u64, block_hash: &[u8; 32]) {
-        if self.has_other_block(block_number, block_hash) {
+        let is_other_cached = self
+            .block_cache
+            .get_header_by_number(block_number)
+            .is_some_and(|header| header.hash != *block_hash);
+        if is_other_cached || self.has_other_block(block_number, block_hash) {
             self.invalidate_block(block_number).await;
         }
     }
@@ -967,6 +980,7 @@ impl CacheManager {
         stats.exact_result_count = log_stats.exact_result_count;
         stats.total_log_ids_cached = log_stats.total_log_ids_cached;
         stats.bitmap_memory_usage = log_stats.bitmap_memory_usage;
+        stats.log_store_memory = log_stats.log_store_memory;
         stats.hot_window_size = block_stats.hot_window_size;
 
         // Hit/miss metrics for block cache
