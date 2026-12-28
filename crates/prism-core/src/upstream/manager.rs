@@ -12,7 +12,7 @@ use crate::{
     verification::{proven::ProvenBlocks, VerificationConfig, Verifier},
 };
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{watch, RwLock};
 use tracing::{error, info, warn};
 
@@ -234,6 +234,17 @@ impl UpstreamManager {
         let upstreams = self.load_balancer.get_all_upstreams();
         let upstream = upstreams.iter().find(|u| u.config().name.as_ref() == upstream_name)?;
         upstream.get_health().await.latest_block
+    }
+
+    /// Returns the newest block that each upstream is known to have, by its name.
+    pub(crate) async fn get_latest_blocks(&self) -> HashMap<Arc<str>, u64> {
+        let mut blocks = HashMap::new();
+        for upstream in self.load_balancer.get_all_upstreams().iter() {
+            if let Some(block) = upstream.get_health().await.latest_block {
+                blocks.insert(Arc::clone(&upstream.config().name), block);
+            }
+        }
+        blocks
     }
 
     /// Returns only the healthy upstream endpoints.
