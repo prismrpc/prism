@@ -708,13 +708,13 @@ Nobody is asked for the hash either
 - if the [light client](../light-client/README.md) has proven the block, or
 - if enough upstreams have confirmed it before, and the block is at least 12 below the chain tip. Newer ones can be replaced by a reorg.
 
-**This never accepts what the comparison of whole answers would refuse.** If an upstream fails, names another hash, or sends something that does not match or cannot be checked, whole answers are compared as without the setting. This also applies to
+**Content that the hash covers is never accepted if the comparison of whole answers would refuse it.** If an upstream fails, names another hash, or sends something that does not match or cannot be checked, whole answers are compared as without the setting. This also applies to
 
 - all other requests: tags such as `latest`, blocks without full transactions, single transactions and receipts, logs
 - chains whose hashes Prism cannot calculate, see [Chains](../verification/README.md#chains)
 - methods in `ignore_fields`, and `failure_behavior = "ReturnError"`
 
-The few fields that no hash covers, such as `size`, then come from one upstream. If a field that Prism can calculate is wrong, for example `effectiveGasPrice`, whole answers are compared. See [what is not checked](../verification/README.md#what-it-does-not-tell).
+The exception are the few fields that Prism cannot calculate: `size`, `totalDifficulty`, `blobGasPrice`, and `contractAddress` if the creation of the contract failed. They come from one upstream. If a field that Prism can calculate is wrong or missing, for example `effectiveGasPrice`, whole answers are compared. See [what is not checked](../verification/README.md#what-it-does-not-tell).
 
 It needs `enabled = true` in `[verification]`, which is the default. In `rpc_consensus_queries_total`, these requests count as `agreed`.
 

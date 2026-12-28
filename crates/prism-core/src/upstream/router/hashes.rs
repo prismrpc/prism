@@ -4,7 +4,8 @@
 //! covers them. So it is enough if one upstream sends them, and the others confirm the hash.
 //!
 //! This is only a shortcut. Whenever something does not match, cannot be compared or fails, the
-//! caller compares whole answers instead. So this never accepts what the other way would refuse.
+//! caller compares whole answers instead. Only the few fields that cannot be calculated, such as
+//! `size`, are not compared here.
 
 use super::{RoutingContext, SmartRouter};
 use crate::{
@@ -37,17 +38,16 @@ fn requested_content(request: &JsonRpcRequest) -> Option<(Requested, RequestedBl
     (block != RequestedBlock::Tag).then_some((requested, block))
 }
 
-/// Returns `true` if everything that the hash covers was compared and matches.
+/// Returns `true` if everything that the hash covers was compared and matches, and in receipts also
+/// the fields that can be calculated.
 fn is_complete(requested: Requested, answer: &CheckedResponse) -> bool {
     let needed = match requested {
         Requested::Block(_) => [Check::Header, Check::Transactions],
         _ => [Check::Receipts, Check::ReceiptTransactions],
     };
     let is_fine = |(check, outcome): &(Check, PartOutcome)| match check {
-        // Another block with a requested hash, or fields that can be missing
-        Check::Chain | Check::Fields => {
-            matches!(outcome, PartOutcome::Verified | PartOutcome::Unchecked)
-        }
+        // Another block with a requested hash
+        Check::Chain => matches!(outcome, PartOutcome::Verified | PartOutcome::Unchecked),
         _ => *outcome == PartOutcome::Verified,
     };
     needed

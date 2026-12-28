@@ -890,6 +890,16 @@ async fn test_providers_only_agree_on_the_hash() {
     assert_eq!(methods(), [vec![RECEIPTS.to_string()], header, none]);
 }
 
+fn without_contract_address(_: &str, result: &mut Value) {
+    let receipts = result.as_array_mut().unwrap();
+    let mut created = receipts.iter_mut().filter(|receipt| receipt["contractAddress"].is_string());
+    created.next().unwrap()["contractAddress"] = Value::Null;
+}
+
+fn without_gas(_: &str, result: &mut Value) {
+    result[0].as_object_mut().unwrap().remove("gasUsed").unwrap();
+}
+
 /// Then whole answers are compared, so the result is the same as without the setting.
 #[tokio::test]
 async fn test_without_agreement_on_the_hash_whole_answers_are_compared() {
@@ -905,6 +915,8 @@ async fn test_without_agreement_on_the_hash_whole_answers_are_compared() {
         [Honest, Status(500), Honest],
         [OnlyReceipts(&Changes(wrong)), Honest, Honest],
         [OnlyReceipts(&Changes(evading)), Honest, Honest],
+        [OnlyReceipts(&Changes(without_contract_address)), Honest, Honest],
+        [OnlyReceipts(&Changes(without_gas)), Honest, Honest],
     ] {
         let setup = Setup::new(Chain::Ethereum, &behaviors, with_hashes()).await;
         for number in 1..=3 {
