@@ -124,6 +124,7 @@ impl MetricsState for UpstreamError {
             Self::ConcurrencyLimit(_) => "concurrency_limit",
             Self::ConsensusFailure(_) => "consensus_failure",
             Self::HashMismatch(_) => "hash_mismatch",
+            Self::NoMatchingAnswer(_) => "no_matching_answer",
         }
     }
 
@@ -151,7 +152,8 @@ impl MetricsState for UpstreamError {
             Self::CircuitBreakerOpen |
             Self::InvalidRequest(_) |
             Self::ConsensusFailure(_) |
-            Self::HashMismatch(_) => 1.0,
+            Self::HashMismatch(_) |
+            Self::NoMatchingAnswer(_) => 1.0,
         }
     }
 }
@@ -322,6 +324,17 @@ pub(crate) fn record_answer_check(upstream: &str, check: &'static str, outcome: 
         "rpc_answer_checks_total",
         "upstream" => upstream_to_static(upstream),
         "check" => check,
+        "outcome" => outcome
+    )
+    .increment(1);
+}
+
+/// Counts a request for the state of an account while proofs are wanted. `outcome` is `checked`,
+/// `not_checked` if there was no proof, or `wrong` if there were only wrong ones.
+pub(crate) fn record_checked_request(method: &str, outcome: &'static str) {
+    counter!(
+        "rpc_checked_requests_total",
+        "method" => counted_method(method),
         "outcome" => outcome
     )
     .increment(1);

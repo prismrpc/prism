@@ -32,7 +32,8 @@ Ethereum has a sync committee: 512 validators that sign every new block. Every 2
 | `eth_getBlockReceipts` | Yes, if Prism has checked the header of the block before |
 | `eth_getTransactionByHash` | The transaction, and that its block is part of the chain. Its position only if Prism knows the transactions of the block |
 | Blocks that are requested by their hash | Only counted. Whoever knows the hash of a replaced block can still ask for it |
-| `eth_getLogs`, `eth_getTransactionReceipt`, `eth_call`, balances, storage, nonces, gas prices | No |
+| Balances, nonces, code and storage, and `eth_getProof` | With `state_proofs = true`, see [State Proofs](#state-proofs) |
+| `eth_getLogs`, `eth_getTransactionReceipt`, `eth_call`, gas prices | No |
 
 **When:**
 
@@ -51,6 +52,39 @@ If the block in an answer is not the proven one, Prism asks up to two other prov
 Very rarely, a block that two thirds of the committee have signed is still replaced. Until Prism has the proof for the next one, usually 12 to 24 seconds, it then prefers the replaced block
 
 As with every check, no provider is taken out of service.
+
+## State Proofs
+
+The answer to `eth_getBalance` is just a number, so there is nothing in it that could be checked. With this setting, Prism requests the same value with `eth_getProof` instead. The provider then also sends the path from the state root of the block to the value, and Prism calculates the hashes on this path. If they lead to the state root of a proven block, the value is right.
+
+```toml
+[light_client]
+enabled = true
+
+[verification]
+state_proofs = true   # Default: false
+```
+
+| Request | What is compared |
+|---------|------------------|
+| `eth_getBalance`, `eth_getTransactionCount`, `eth_getStorageAt` | The value, also if the account or the slot does not exist |
+| `eth_getCode` | The hash of the code. The code itself is requested in addition |
+| `eth_getProof` | All values in the answer, if the block is requested by its number |
+
+**`latest` is the newest proven block.** This is 12 to 24 seconds behind the newest block, and up to two minutes if the beacon nodes are slow. So a balance changes a little later than `eth_blockNumber` and the receipt of a transaction suggest. If your application reads a value right after its own transaction, wait for the next block, or request the value by block number. `finalized` is the newest block that the light client knows as finalized.
+
+These are answered as without the setting:
+
+- Blocks that are not proven: a number above the newest proven block, or before the blocks that the light client knows
+- `pending`, `safe`, `earliest` and a block hash
+- `eth_getProof` with a tag, because the client compares the proof with the block that it knows
+- Requests for which no provider has a proof. If a provider does not offer `eth_getProof`, it is not asked for one again for 10 minutes. Many providers can prove the last 128 blocks, and older ones only with an archive node. If one has no proof for an older block, it is not asked for blocks of this age for 10 minutes, so that the requests do not have to wait for the same error each time
+
+**A wrong proof is never used.** Up to three providers are asked. If one of them sends values that do not match, and no other one proves the right ones, the client gets an error. If another one does, the provider that was wrong gets a worse score, and for a minute it is only asked if there is no other one. With [consensus](../consensus/README.md) for these methods, a proven answer is used at once, and the providers are not compared.
+
+`rpc_checked_requests_total{method,outcome}` shows how many answers are `checked`. `not_checked` were answered as without the setting, and `wrong` are the errors.
+
+`eth_getProof` can cost more than the simple request at providers with a price for each method, and it is a larger answer, about 5 to 10 KB. `eth_getCode` takes two calls.
 
 ## Whom You Trust
 
@@ -119,6 +153,7 @@ URLs can contain [environment variables](../config/config.md), for example `http
 |--------|---------|
 | `rpc_light_client_block{kind="head"}` | The newest proven block. If it stops, nothing new is proven |
 | `rpc_light_client_block{kind="finalized"}` | The newest finalized block that is proven |
+| `rpc_checked_requests_total{method,outcome}` | Requests for the state of an account, see [State Proofs](#state-proofs) |
 | `rpc_answer_checks_total{check="chain"}` | Answers that were compared with a proven block. `verified`: it is the proven one, and its content matches. `mismatch`: another block. `wrong`: counted in addition if this block is finalized. `unchecked`: the content could not be checked, or another block was requested by its hash |
 
 If no block with this number is proven, nothing is counted.
@@ -128,6 +163,7 @@ If no block with this number is proven, nothing is counted.
 - `light_client/follower.rs`: checks the signatures. The calculations are from `helios-consensus-core` (a16z, MIT), at a fixed version. It takes new blocks with fewer signatures than two thirds, so Prism checks this itself. The hard forks are also here
 - `light_client/beacon.rs`: loads the data from beacon nodes
 - `light_client/history.rs`: checks the proofs for older blocks
+- `verification/state.rs`: checks the proof of an account and its storage. `upstream/router/state.rs` requests it
 - `light_client/mod.rs`: starting point, choice of the beacon node, and the loop. `light_client::start` runs it in the background. `PrismRuntime` in the library does not start it
 - `verification/proven.rs`: the proven blocks. They are always linked with each other or finalized
 - `verification/mod.rs`: `compare_with_chain` compares an answer with them

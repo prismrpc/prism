@@ -59,6 +59,13 @@ pub(super) const HEIGHT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 /// How long [`UpstreamEndpoint::has_block`] waits for the upstream.
 const HEIGHT_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long an upstream that does not offer `eth_getProof` is not asked for it again.
+const PROOF_PAUSE_MS: u64 = 600_000;
+
+/// Full nodes can prove the state of this many blocks. So if there is no proof for one of them, the
+/// reason is not the age of the block.
+const FULL_NODE_PROOFS: u64 = 128;
+
 /// Milliseconds since the Unix epoch.
 pub(super) fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -95,6 +102,10 @@ pub struct UpstreamEndpoint {
     health_cache_time: AtomicU64,
     /// Until when (ms since epoch) this upstream is avoided, see [`Self::should_be_avoided`]
     avoid_until: Arc<AtomicU64>,
+    /// Until when (ms since epoch) this upstream is not asked for proofs
+    without_proofs_until: AtomicU64,
+    /// How far below the chain tip there was no proof, and until when (ms since epoch) this counts
+    proof_limit: parking_lot::Mutex<Option<(u64, u64)>>,
     /// Requests that failed because of this upstream
     failed_requests: Arc<AtomicU64>,
     /// Highest block that this upstream is known to have. Also raised by new heads and answers
@@ -156,6 +167,8 @@ impl UpstreamEndpoint {
             .with_answer_check(answer_check.clone());
 
         Self {
+            without_proofs_until: AtomicU64::new(0),
+            proof_limit: parking_lot::Mutex::new(None),
             weight: AtomicU32::new(config.weight),
             config,
             health: Arc::new(RwLock::new(UpstreamHealth::default())),
@@ -218,6 +231,54 @@ impl UpstreamEndpoint {
     #[must_use]
     pub fn should_be_avoided(&self) -> bool {
         now_ms() < self.avoid_until.load(Ordering::Relaxed)
+    }
+
+    /// Returns `false` if this upstream refused `eth_getProof` a short time ago, because it does
+    /// not offer it, or if it had no proof for a block that is this far below the chain tip.
+    pub(super) fn offers_proofs(&self, depth: u64) -> bool {
+        let now = now_ms();
+        let is_too_old = self
+            .proof_limit
+            .lock()
+            .is_some_and(|(limit, until)| depth >= limit && now < until);
+        now >= self.without_proofs_until.load(Ordering::Relaxed) && !is_too_old
+    }
+
+    /// Remembers for a while that there is no proof for a block that is this far below the chain
+    /// tip, so that not every request for an old block has to wait for the same error.
+    pub(super) fn limit_proofs(&self, depth: u64) {
+        if depth < FULL_NODE_PROOFS {
+            return;
+        }
+        let now = now_ms();
+        let mut current = self.proof_limit.lock();
+        let previous = current.filter(|(_, until)| now < *until).map(|(limit, _)| limit);
+        if previous.is_none_or(|previous| depth < previous) {
+            *current = Some((depth, now + PROOF_PAUSE_MS));
+        }
+    }
+
+    pub(super) fn pause_proofs(&self) {
+        tracing::info!(
+            upstream = %self.config.name,
+            "provider does not offer eth_getProof, so others are asked to prove the state of accounts"
+        );
+        self.without_proofs_until.store(now_ms() + PROOF_PAUSE_MS, Ordering::Relaxed);
+    }
+
+    /// Counts that this upstream has proven the state of an account.
+    pub(super) fn record_proven_state(&self) {
+        self.answer_check.record_state(true);
+    }
+
+    /// Counts that this upstream sent the state of an account that does not match the proven block.
+    pub(super) fn record_wrong_state(&self) {
+        self.answer_check.record_state(false);
+    }
+
+    /// Lets this upstream be asked last for a while, because this state is certainly wrong.
+    pub(super) fn penalize_wrong_state(&self, block: u64) {
+        self.answer_check.penalize_wrong_state(block);
     }
 
     /// Counts an error of a request that a client caused. Health checks are not counted.

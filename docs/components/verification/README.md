@@ -24,7 +24,7 @@ There are no additional requests as long as the answers match.
 
 Not checked at all:
 
-- `eth_getLogs`, `eth_getTransactionReceipt`, `eth_call`, balances, storage, nonces, gas prices and everything else that is not in the table below. The answer has no hash that covers them
+- `eth_getLogs`, `eth_getTransactionReceipt`, `eth_call`, balances, storage, nonces, gas prices and everything else that is not in the table below. The answer has no hash that covers them. On Ethereum mainnet, balances, nonces, code and storage can be requested with a [proof](../light-client/README.md#state-proofs)
 - The receipts of a block whose header Prism has not checked before. They are checked if the block itself was requested or announced earlier
 - The transaction hashes in a block that was requested without full transactions, unless Prism has checked the full block before
 - An answer that says that something does not exist, and an empty list of receipts for a block number or a tag
@@ -140,6 +140,7 @@ Further providers are asked until enough of them agree. With `failure_behavior =
 | `receipts` | All receipts of a block with their logs |
 | `receipt_transactions` | Hash, sender, recipient and new contract in these receipts |
 | `fields` | Fields that no hash covers |
+| `state` | The state of an account, compared with a proven block. Only with [state proofs](../light-client/README.md#state-proofs) |
 | `chain` | Whether it is the block that the [light client](../light-client/README.md) has proven. Only counted if there is one |
 
 | `outcome` | Meaning |

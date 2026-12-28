@@ -1,3 +1,4 @@
+use futures::FutureExt;
 use std::sync::Arc;
 
 use crate::{
@@ -52,7 +53,9 @@ impl SharedContext {
             upstream::errors::UpstreamError,
         };
 
-        let response = self.upstream_manager.send_request_auto(request).await;
+        // Without the box, the type of this future contains those of all routing strategies, which
+        // is too deep for the compiler
+        let response = self.upstream_manager.send_request_auto(request).boxed().await;
 
         match response {
             Ok(mut response) => {

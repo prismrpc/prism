@@ -333,6 +333,10 @@ pub enum UpstreamError {
     /// answer that does.
     #[error("Answer does not match its hash: {0}")]
     HashMismatch(Box<SetAside>),
+
+    /// The content that the providers sent does not match this block.
+    #[error("No provider has an answer that matches block {0}")]
+    NoMatchingAnswer(u64),
 }
 
 impl UpstreamError {

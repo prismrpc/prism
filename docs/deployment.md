@@ -339,6 +339,9 @@ rpc_answer_checks_total{upstream,check,outcome}   # verified, mismatch, wrong, d
 
 # Light client, if it is enabled
 rpc_light_client_block{kind}   # Newest proven block: head or finalized
+
+# Requests for balances, nonces, code and storage, if verification.state_proofs is enabled
+rpc_checked_requests_total{method,outcome}   # checked, not_checked or wrong
 ```
 
 Methods that Prism does not support are counted as `method="unsupported"`.

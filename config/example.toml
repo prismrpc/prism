@@ -117,6 +117,10 @@ enabled = true
 # With true, clients get an error if no answer matches. Otherwise they get one that does not, unless
 # it is certainly wrong, and it is not cached. Only for chains that calculate hashes like Ethereum
 strict = false
+# Requests balances, nonces, code and storage with a proof and checks it against a block that the
+# light client below has proven, so it needs light_client.enabled = true. `latest` is the newest
+# proven block then, about 12 to 24 seconds old. Your providers need eth_getProof
+state_proofs = false
 
 # Proves which blocks are part of the Ethereum mainnet, with the signatures of its validators. The
 # check above then compares the blocks of all providers with the proven ones. Other chains are not

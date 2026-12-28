@@ -46,6 +46,7 @@ mod header;
 pub(crate) mod proven;
 mod receipt;
 mod rules;
+pub(crate) mod state;
 #[cfg(test)]
 pub(crate) mod test_data;
 #[cfg(test)]
@@ -97,11 +98,16 @@ pub struct VerificationConfig {
     /// that calculate their hashes in another way. Otherwise it gets one that does not match,
     /// which is not cached, unless it is certainly wrong. Defaults to `false`.
     pub strict: bool,
+
+    /// Whether balances, nonces, code and storage are requested with a proof, which is checked
+    /// against a block that the light client has proven. `latest` is the newest proven block then.
+    /// Defaults to `false`.
+    pub state_proofs: bool,
 }
 
 impl Default for VerificationConfig {
     fn default() -> Self {
-        Self { enabled: true, strict: false }
+        Self { enabled: true, strict: false, state_proofs: false }
     }
 }
 
@@ -124,6 +130,8 @@ pub enum Check {
     Fields,
     /// Whether the block is the one that the light client has proven for its number
     Chain,
+    /// The state of an account, which was compared with a proven block
+    State,
 }
 
 impl Check {
@@ -139,6 +147,7 @@ impl Check {
             Self::ReceiptTransactions => "receipt_transactions",
             Self::Fields => "fields",
             Self::Chain => "chain",
+            Self::State => "state",
         }
     }
 }
@@ -431,6 +440,7 @@ const CHAINS_WITH_WITHDRAWALS: [u64; 4] = [MAINNET, 11_155_111, 560_048, 100];
 pub struct Verifier {
     is_enabled: AtomicBool,
     is_strict: AtomicBool,
+    has_state_proofs: AtomicBool,
     doubts: Doubts,
     memory: Memory,
     /// Who had content that matches
@@ -455,6 +465,7 @@ impl Verifier {
         Self {
             is_enabled: AtomicBool::new(config.enabled),
             is_strict: AtomicBool::new(config.strict),
+            has_state_proofs: AtomicBool::new(config.state_proofs),
             doubts: Doubts::default(),
             memory: Memory {
                 blocks: Mutex::new(LruCache::new(KNOWN_BLOCKS)),
@@ -470,12 +481,17 @@ impl Verifier {
     pub fn update_config(&self, config: &VerificationConfig) {
         self.is_enabled.store(config.enabled, Ordering::Relaxed);
         self.is_strict.store(config.strict, Ordering::Relaxed);
+        self.has_state_proofs.store(config.state_proofs, Ordering::Relaxed);
     }
 
     /// Returns the current configuration.
     #[must_use]
     pub fn config(&self) -> VerificationConfig {
-        VerificationConfig { enabled: self.is_enabled(), strict: self.is_strict() }
+        VerificationConfig {
+            enabled: self.is_enabled(),
+            strict: self.is_strict(),
+            state_proofs: self.has_state_proofs.load(Ordering::Relaxed),
+        }
     }
 
     /// Returns whether answers should be checked.
@@ -488,6 +504,12 @@ impl Verifier {
     #[must_use]
     pub fn is_strict(&self) -> bool {
         self.is_strict.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether the state of accounts should be requested with a proof.
+    #[must_use]
+    pub fn has_state_proofs(&self) -> bool {
+        self.is_enabled() && self.has_state_proofs.load(Ordering::Relaxed)
     }
 
     /// Returns the blocks that are proven to be part of the chain.

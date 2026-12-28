@@ -834,6 +834,11 @@ impl AppConfig {
     fn validate_light_client(&self) -> Result<(), String> {
         self.light_client.validate()?;
         if !self.light_client.enabled {
+            if self.verification.enabled && self.verification.state_proofs {
+                return Err("verification.state_proofs needs light_client.enabled = true, because \
+                            proofs are checked against proven blocks"
+                    .to_string());
+            }
             return Ok(());
         }
         if !self.verification.enabled {
@@ -1244,7 +1249,8 @@ cache_ttl_seconds = 600
             ("[verification]\nstrict = true", true, true),
         ] {
             let config = load_toml(toml);
-            assert_eq!(config.verification, VerificationConfig { enabled, strict }, "{toml}");
+            let expected = VerificationConfig { enabled, strict, state_proofs: false };
+            assert_eq!(config.verification, expected, "{toml}");
             assert_eq!(config.unknown_settings, Vec::<String>::new());
         }
         let config = load_toml("[verification]\nenable = false");
@@ -1274,6 +1280,7 @@ cache_ttl_seconds = 600
             ("beacon_urls = [\"https://a.io\", \"a.io\"]".into(), Some("beacon_urls[1] is not")),
             ("checkpoint = \"0x12\"".into(), Some("checkpoint is not a block hash")),
             ("[verification]\nenabled = false".into(), Some("needs verification.enabled")),
+            ("[verification]\nstate_proofs = true".into(), None),
         ] {
             let result = load(&format!("[light_client]\nenabled = true\n{settings}")).validate();
             match error {
@@ -1281,6 +1288,9 @@ cache_ttl_seconds = 600
                 Some(error) => assert!(result.unwrap_err().contains(error), "{settings}"),
             }
         }
+
+        let result = load("[verification]\nstate_proofs = true").validate();
+        assert!(result.unwrap_err().contains("state_proofs needs light_client.enabled"));
 
         let mut config = load("[light_client]\nenabled = true");
         for provider in &mut config.upstreams.providers {

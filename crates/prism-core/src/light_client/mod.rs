@@ -366,6 +366,7 @@ impl LightClient {
                 proven.clear();
                 return Err(StartError::Contradiction);
             }
+            proven.remember_state_root(finalized.hash, finalized.state_root);
             info!(
                 %checkpoint,
                 block = finalized.number,
@@ -486,6 +487,7 @@ impl LightClient {
                     let proven = self.upstream_manager.proven_blocks();
                     let is_known = proven.contains(block);
                     proven.finalize(block)?;
+                    proven.remember_state_root(finalized.hash, finalized.state_root);
                     debug!(block = finalized.number, "finalized block proven");
                     record_proven_block("finalized", finalized.number);
                     self.confirm(&[block], is_known).await;
@@ -545,6 +547,7 @@ impl LightClient {
         if head.number <= finalized {
             return Ok(());
         }
+        proven.remember_state_root(head.hash, head.state_root);
         let (mut new, mut is_linked) = (Vec::new(), true);
         if !proven.add_head(id, head.parent_hash) {
             let first = finalized.max(head.number.saturating_sub(history::LENGTH));
