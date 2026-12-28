@@ -1,4 +1,4 @@
-//! Audit logging for admin API mutations.
+//! Audit logging for admin API mutations and for exports with secrets.
 //!
 //! Provides structured audit logging for all write operations in the Admin API
 //! to support security analysis and compliance requirements.
@@ -41,6 +41,8 @@ pub enum AuditOperation {
     Update,
     /// Resource deletion
     Delete,
+    /// Secrets were read
+    Export,
 }
 
 impl AuditEvent {
@@ -161,6 +163,27 @@ pub fn log_delete(
     AuditEvent::new(AuditOperation::Delete, resource_type, resource_id)
         .with_client_ip(client_ip)
         .log();
+}
+
+/// Logs that secrets were read.
+///
+/// # Arguments
+/// * `resource_type` - Type of resource that was read
+/// * `resource_id` - What was read
+/// * `client_ip` - Optional client socket address
+/// * `api_key` - Name of the API key that was used instead of the admin token
+pub fn log_export(
+    resource_type: &'static str,
+    resource_id: impl Into<String>,
+    client_ip: Option<SocketAddr>,
+    api_key: Option<&str>,
+) {
+    let mut event = AuditEvent::new(AuditOperation::Export, resource_type, resource_id)
+        .with_client_ip(client_ip);
+    if let Some(name) = api_key {
+        event = event.with_details(serde_json::json!({ "api_key": name }));
+    }
+    event.log();
 }
 
 /// Logs a failed operation attempt.

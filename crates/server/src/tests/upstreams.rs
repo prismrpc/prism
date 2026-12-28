@@ -105,6 +105,46 @@ async fn ids_from_the_list_work_for_every_route() {
 }
 
 #[tokio::test]
+async fn masked_urls_do_not_replace_the_real_ones() {
+    const URL: &str = "http://127.0.0.1:1/v3/0123456789abcdef0123456789abcdef";
+    let servers = start("http://127.0.0.1:1").await;
+    let mut new = upstream("added");
+    new["url"] = json!(URL);
+    let (_, created) = request(&servers, Method::POST, "", Some(&new)).await;
+    let path = format!("/{}", created["id"].as_str().expect("upstreams have an ID"));
+    let urls = || {
+        let manager = servers.engine.get_upstream_manager();
+        let stored = manager.get_dynamic_registry().get_by_name("added").expect("still there");
+        let used = manager.get_all_upstreams()[1].config().url.clone();
+        (stored.url, used)
+    };
+
+    // What the API returned can be sent back with another weight
+    let (_, mut current) = request(&servers, Method::GET, &path, None).await;
+    assert_ne!(current["url"], URL);
+    current["weight"] = json!(5);
+    let (status, changed) = request(&servers, Method::PUT, &path, Some(&current)).await;
+    assert_eq!((status, &changed["weight"]), (StatusCode::OK, &json!(5)), "{changed}");
+    assert_eq!(urls(), (URL.to_string(), URL.to_string()));
+
+    for masked in ["http://127.0.0.1:1/v3/aaaa...bbbb", "http://127.0.0.1:1/***"] {
+        let change = json!({"url": masked});
+        let (status, _) = request(&servers, Method::PUT, &path, Some(&change)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{masked}");
+        let mut other = upstream("other");
+        other["url"] = json!(masked);
+        let (status, _) = request(&servers, Method::POST, "", Some(&other)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{masked}");
+    }
+    assert_eq!(urls(), (URL.to_string(), URL.to_string()));
+
+    let change = json!({"url": "http://127.0.0.1:2/v3/new"});
+    let (status, _) = request(&servers, Method::PUT, &path, Some(&change)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(urls().0, "http://127.0.0.1:2/v3/new");
+}
+
+#[tokio::test]
 async fn configured_upstreams_cannot_be_replaced_or_deleted() {
     let servers = start("http://127.0.0.1:1").await;
     let id = create(&servers, "added").await;

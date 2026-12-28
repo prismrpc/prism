@@ -303,3 +303,58 @@ async fn admin_api_rejects_keys_that_cannot_work() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{request}");
     }
 }
+
+/// Collects what is logged.
+#[derive(Clone, Default)]
+struct LogText(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogText {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("no panic").write(text)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn api_keys_cannot_read_the_admin_token() {
+    let servers = Servers::start(true, Some(TOKEN)).await;
+    let key = servers
+        .add_key(&[], |key| {
+            key.name = "contractor".to_string();
+            key.scope = ApiKeyScope::Admin;
+        })
+        .await;
+
+    for (header, include_secrets, expected) in [
+        (("X-API-Key", key.as_str()), true, "***"),
+        (("X-API-Key", key.as_str()), false, "***"),
+        (("X-Admin-Token", TOKEN), true, TOKEN),
+        (("X-Admin-Token", TOKEN), false, "***"),
+    ] {
+        let log = LogText::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+
+        let path = format!("/admin/config/export?format=json&includeSecrets={include_secrets}");
+        let (status, export) = servers.admin(Method::GET, &path, header, None).await;
+        drop(guard);
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(export["admin"]["admin_token"], expected, "{} {include_secrets}", header.0);
+
+        let log = String::from_utf8(log.0.lock().expect("no panic").clone()).expect("text");
+        let audit: Vec<_> = log.lines().filter(|line| line.contains(" audit: ")).collect();
+        assert_eq!(audit.len(), usize::from(include_secrets), "{log}");
+        if let [line] = audit[..] {
+            assert!(line.contains("Export") && line.contains("127.0.0.1"), "{line}");
+            assert_eq!(line.contains("contractor"), header.0 == "X-API-Key", "{line}");
+        }
+        assert!(!log.contains(TOKEN), "{log}");
+    }
+}

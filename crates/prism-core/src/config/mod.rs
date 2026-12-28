@@ -52,7 +52,7 @@ use crate::{
     upstream::{
         http_client::DEFAULT_MAX_RESPONSE_SIZE_MB, ConsensusConfig, HedgeConfig, ScoringConfig,
     },
-    utils::MASKED,
+    utils::{is_masked_url, MASKED},
     verification::{VerificationConfig, MAINNET},
 };
 use config::{Config, ConfigError, Environment, File};
@@ -564,6 +564,26 @@ impl Default for AppConfig {
     }
 }
 
+/// Removes the line of the file from a syntax error, because it can contain an API key or the admin
+/// token. The error still has the position.
+fn without_source_line(error: ConfigError) -> ConfigError {
+    let ConfigError::FileParse { uri, cause } = error else {
+        return error;
+    };
+    // The line is shown as `14 | text`, with `|` in the lines around it
+    let is_source = |line: &str| {
+        line.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ')
+            .starts_with('|')
+    };
+    let cause = cause.to_string();
+    let lines: Vec<_> = cause
+        .lines()
+        .filter(|line| !is_source(line) && !line.trim().is_empty())
+        .collect();
+    let file = uri.map_or_default(|uri| format!(" in {uri}"));
+    ConfigError::Message(lines.join(": ") + &file)
+}
+
 impl AppConfig {
     /// Loads configuration from a TOML file with environment variable overrides.
     ///
@@ -596,7 +616,8 @@ impl AppConfig {
     fn read(config_path: &Path, is_required: bool) -> Result<Self, ConfigError> {
         let mut file = Config::builder()
             .add_source(File::with_name(&config_path.to_string_lossy()).required(is_required))
-            .build()?;
+            .build()
+            .map_err(without_source_line)?;
         let replaced = variables::replace(&mut file.cache, |name| std::env::var_os(name))?;
         let settings_in_file = file.cache.clone();
 
@@ -724,6 +745,7 @@ impl AppConfig {
             warn!("{}", unknown::describe(path));
         }
 
+        self.validate_urls_are_not_masked()?;
         self.validate_providers()?;
 
         if self.cache.cache_ttl_seconds.is_some() {
@@ -887,6 +909,32 @@ impl AppConfig {
             ));
         }
         Ok(())
+    }
+
+    /// Rejects URLs from a configuration export without secrets, which cannot work.
+    fn validate_urls_are_not_masked(&self) -> Result<(), String> {
+        let providers = self.upstreams.providers.iter().flat_map(|provider| {
+            [
+                (format!("https_url of upstream {}", provider.name), Some(&provider.https_url)),
+                (format!("wss_url of upstream {}", provider.name), provider.wss_url.as_ref()),
+            ]
+        });
+        let LightClientConfig { beacon_urls, checkpoint_urls, .. } = &self.light_client;
+        let others = [("admin.prometheus_url", self.admin.prometheus_url.as_ref())]
+            .into_iter()
+            .chain(beacon_urls.iter().map(|url| ("light_client.beacon_urls", Some(url))))
+            .chain(checkpoint_urls.iter().map(|url| ("light_client.checkpoint_urls", Some(url))))
+            .map(|(setting, url)| (setting.to_string(), url));
+
+        let masked = providers
+            .chain(others)
+            .find(|(_, url)| url.is_some_and(|url| is_masked_url(url)));
+        match masked {
+            Some((setting, _)) => {
+                Err(format!("{setting} is masked, as in a configuration export. Set the real URL"))
+            }
+            None => Ok(()),
+        }
     }
 
     fn validate_providers(&self) -> Result<(), String> {
@@ -1249,8 +1297,65 @@ cache_ttl_seconds = 600
             assert!(error.contains(message), "{error}");
         }
 
+        for (toml, setting) in [
+            (provider("a", 1) + "wss_url = \"wss://a/v3/0123...cdef\"\n", "wss_url of upstream a"),
+            (provider("***.a", 1), "https_url of upstream ***.a"),
+            (
+                provider("a", 1) + "[admin]\nprometheus_url = \"http://me:***@localhost:9090\"\n",
+                "admin.prometheus_url",
+            ),
+        ] {
+            let error = load_toml(&toml).validate().unwrap_err();
+            assert_eq!(
+                error,
+                format!("{setting} is masked, as in a configuration export. Set the real URL")
+            );
+        }
+
         let error = AppConfig::from_existing_file("missing/typo.toml").unwrap_err();
         assert!(error.to_string().contains("missing/typo.toml"), "{error}");
+    }
+
+    #[test]
+    fn test_errors_do_not_contain_keys_from_the_file() {
+        const KEY: &str = "0123456789abcdef";
+        let provider = format!(
+            "[[upstreams.providers]]\nname = \"a\"\nchain_id = 1\n\
+             https_url = \"https://a.io/{KEY}\"\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let error_for = |toml: &str| {
+            std::fs::write(&path, toml).unwrap();
+            AppConfig::from_existing_file(&path).unwrap_err().to_string()
+        };
+
+        let error = error_for(&format!("{provider}https_url = \"https://b.io/{KEY}\"\n"));
+        assert!(error.starts_with("TOML parse error at line 5, column 1: duplicate key in "));
+        assert!(error.ends_with("config.toml"), "{error}");
+        for toml in [
+            format!("[admin]\nadmin_token = \"{KEY}\n"),
+            format!("[admin]\nadmin_token = {KEY}\n"),
+            format!("[admin]\nadmin_token = '{KEY}' {KEY}\n"),
+            format!("[admin]\nadmin_token = \"\\q{KEY}\"\n"),
+            format!("[admin]\nadmin_token = \"\"\"\n{KEY}\n"),
+            format!("[admin]\nadmin_token '{KEY}'\n"),
+        ] {
+            let error = error_for(&toml);
+            assert!(error.starts_with("TOML parse error at line "), "{error}");
+            assert!(!error.contains(KEY), "{error}");
+        }
+
+        for (toml, setting) in [
+            (format!("[upstreams]\nproviders = 'a\"{KEY}'\n"), "upstreams.providers"),
+            (format!("[server]\nbind_port = '{KEY}\\\"{KEY}'\n"), "server.bind_port"),
+            (format!("[auth]\nenabled = '{KEY}'\n"), "auth.enabled"),
+            (format!("[light_client]\nbeacon_urls = '{KEY}'\n"), "light_client.beacon_urls"),
+        ] {
+            let error = error_for(&toml);
+            assert!(error.starts_with("invalid type: string, expected "), "{error}");
+            assert!(error.contains(setting) && !error.contains(KEY), "{error}");
+        }
     }
 
     /// Loads `toml` the way the server does, from a file.
