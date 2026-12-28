@@ -60,12 +60,9 @@ curl -X POST http://localhost:3030/ \
 # Pull the image
 docker pull ghcr.io/prismrpc/prism:0.5.0
 
-# Create directories
-mkdir -p config db
-
-# Copy and edit configuration
-cp config/docker.toml config/config.toml
-# Edit config/config.toml with your RPC endpoints
+# Create a config file, then replace the example provider URLs in it with yours
+mkdir -p config
+curl -o config/config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config/docker.toml
 
 # Run the container
 docker run -d \
@@ -73,9 +70,11 @@ docker run -d \
   --restart unless-stopped \
   -p 3030:3030 \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
-  -v $(pwd)/db:/app/db \
+  -v prism-db:/app/db \
   ghcr.io/prismrpc/prism:0.5.0
 ```
+
+Docker creates the volume `prism-db` for the API keys and the providers that you add in the admin UI. To use a directory instead, make it writable for the user of the container, which has the ID 1000: `mkdir db && sudo chown 1000:1000 db`. Prism does not start if it cannot write there.
 
 ### Using Docker Compose
 
@@ -144,9 +143,9 @@ mkdir -p config && cp config.example.toml config/config.toml
 ```
 
 Available platforms:
-- `prism-linux-x86_64.tar.gz` - Linux x86_64 (glibc)
-- `prism-linux-x86_64-musl.tar.gz` - Linux x86_64 (static, musl)
-- `prism-linux-arm64.tar.gz` - Linux ARM64
+- `prism-linux-x86_64.tar.gz` - Linux x86_64 with glibc 2.28 or newer, for example Debian 10, Ubuntu 20.04 or RHEL 8
+- `prism-linux-x86_64-musl.tar.gz` - Linux x86_64 (static, musl), for example Alpine
+- `prism-linux-arm64.tar.gz` - Linux ARM64 with glibc 2.28 or newer
 - `prism-darwin-x86_64.tar.gz` - macOS Intel
 - `prism-darwin-arm64.tar.gz` - macOS Apple Silicon
 
@@ -387,8 +386,8 @@ The admin API has the totals since Prism started, also without Prometheus: for a
 
 When using Docker Compose with monitoring profile:
 
-1. Access Grafana at http://localhost:3001
-2. Login: admin/admin (change on first login)
+1. Set the password with the environment variable `GRAFANA_PASSWORD` before the first start. Without it, the login is admin/admin, and Grafana asks for a new password
+2. Access Grafana at http://localhost:3001. Grafana and Prometheus (port 9091) only accept connections from the same machine. From another one, use an SSH tunnel: `ssh -L 3001:localhost:3001 user@your-server`
 3. Navigate to Dashboards > Prism
 
 ---

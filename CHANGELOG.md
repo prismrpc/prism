@@ -28,6 +28,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Configuration exports with secrets are in the audit log, with the address of the client and the name of the API key
 * If the configuration could not be loaded, the error could contain an API key or the `admin_token`, because it showed the line of the file or the value. It now has the position or the name of the setting instead
 * `prism-cli auth` did not use the `database_url` of the configuration. In the wrong directory, it created a new, empty database without a message, so new keys did not work and existing ones could not be revoked. It now reads the same configuration as the server and prints which file it uses. Only `auth create` creates a new database, with a warning
+* The Linux binaries did not start on Debian 12, Ubuntu 22.04, RHEL 9 or Amazon Linux 2023, because they needed glibc 2.38. They now need glibc 2.28 from 2018. The Docker image and the musl binary were not affected
+* `docker/docker-compose.prod.yml` with `--profile monitoring` made Grafana with the password `admin` and Prometheus without a login available to other machines. Both now only accept connections from the same machine. If you used it on a server, change the password in Grafana
+* The `docker run` command in the deployment guide did not work for users with another ID than 1000, for example root, because Prism could not create the key database
+* `cargo make cli-config-generate` replaced `config/config.toml` without asking. It now writes to `config/sample.toml`
+* A new release was visible before its files, so for some minutes the download link in the README did not work. It is now published when everything is built
 
 ## [Released]
 
