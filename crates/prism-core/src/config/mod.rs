@@ -833,6 +833,11 @@ impl AppConfig {
     }
 
     fn validate_verification(&self) -> Result<(), String> {
+        if self.consensus.enabled && self.consensus.compare_hashes && !self.verification.enabled {
+            return Err("consensus.compare_hashes needs verification.enabled = true, because the \
+                        content of an answer is compared with the hash"
+                .to_string());
+        }
         let VerificationConfig { enabled, receipts, logs, max_log_blocks, .. } = self.verification;
         if enabled && (receipts || logs) && !self.cache.enabled {
             return Err("verification.receipts and verification.logs need cache.enabled = true, \
@@ -1316,6 +1321,12 @@ cache_ttl_seconds = 600
                 Some(error) => assert!(result.unwrap_err().contains(error), "{settings}"),
             }
         }
+
+        let result = load(
+            "[consensus]\nenabled = true\ncompare_hashes = true\n[verification]\nenabled = false",
+        )
+        .validate();
+        assert!(result.unwrap_err().contains("compare_hashes needs verification.enabled"));
 
         for (settings, error) in [
             ("receipts = true", None),

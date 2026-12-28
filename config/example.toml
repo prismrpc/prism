@@ -102,6 +102,10 @@ methods = [
     "eth_getTransactionReceipt",
     "eth_getLogs",
 ]
+# Saves traffic: for blocks with full transactions and the receipts of a block, one provider sends
+# the content, and the others only confirm the hash of the block, which covers it. If anything does
+# not match, whole answers are compared
+compare_hashes = false
 # dispute_threshold = 10        # Exclude a provider that disagrees this often within the window
 # dispute_window_seconds = 300
 # sit_out_penalty_seconds = 60

@@ -130,6 +130,8 @@ prism-core/src/
 │   ├── hedging.rs                  # HedgeExecutor (tail latency optimization)
 │   ├── router/
 │   │   ├── mod.rs                  # RoutingContext
+│   │   ├── hashes.rs               # Consensus about the hash of a block
+│   │   ├── state.rs                # Proven balances, nonces, code and storage
 │   │   └── smart.rs                # SmartRouter (consensus/hedging/scoring, failover)
 │   ├── consensus/
 │   │   ├── mod.rs                  # Consensus module exports

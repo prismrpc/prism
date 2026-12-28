@@ -171,6 +171,8 @@ Some providers return `status` in receipts from before the Byzantium hard fork, 
 
 ## With Consensus
 
+With [`compare_hashes = true`](../consensus/configuration.md#compare_hashes-bool), one provider sends a block or its receipts, and the others only confirm the hash. Otherwise:
+
 An answer that does not match is a normal vote, but the result is not cached if it wins. So a majority wins against a single provider, whatever that one sends. The exception are answers that are certainly wrong: they are no votes. This is also the case on a chain that has transactions whose sender did not sign them, see above. If the winner does not match, no provider is penalized.
 
 If an answer only has another form than one that matches the same hash, the one that matches is preferred. With `failure_behavior` or `dispute_behavior` set to `ReturnError`, this needs `min_count` answers that match.

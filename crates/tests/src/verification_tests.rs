@@ -333,7 +333,11 @@ impl Provider {
         let behavior = Arc::new(Mutex::new(behavior));
         let (methods, current) = (Arc::clone(&requests), Arc::clone(&behavior));
         let respond = move |Json(request): Json<Value>| {
-            methods.lock().unwrap().push(request["method"].as_str().unwrap().to_string());
+            let mut method = request["method"].as_str().unwrap().to_string();
+            if request["params"][1] == false {
+                method += " with hashes";
+            }
+            methods.lock().unwrap().push(method);
             let (reply, delay) = reply(chain, *current.lock().unwrap(), &request);
             let id = request["id"].clone();
             let response = match reply {
@@ -502,6 +506,13 @@ fn builder() -> UpstreamManagerBuilder {
 
 fn with_consensus() -> UpstreamManagerBuilder {
     builder().consensus_config(ConsensusConfig { enabled: true, ..ConsensusConfig::default() })
+}
+
+/// The providers only have to agree on the hash of a block.
+fn with_hashes() -> UpstreamManagerBuilder {
+    let config =
+        ConsensusConfig { enabled: true, compare_hashes: true, ..ConsensusConfig::default() };
+    builder().consensus_config(config)
 }
 
 fn strict() -> UpstreamManagerBuilder {
@@ -843,6 +854,77 @@ async fn test_wrong_answers_are_no_votes_in_consensus() {
         assert_answer(setup.receipts(1).await, &setup.chain.receipts(1), status);
     }
     setup.assert_penalized(&[true, true, false, false]).await;
+}
+
+/// One provider sends the content, and another one only the header.
+#[tokio::test]
+async fn test_providers_only_agree_on_the_hash() {
+    let setup = Setup::new(Chain::Ethereum, &[Honest; 3], with_hashes()).await;
+    let methods = || {
+        let take = |provider: &Provider| std::mem::take(&mut *provider.requests.lock().unwrap());
+        setup.providers.iter().map(take).collect::<Vec<_>>()
+    };
+    let none = Vec::<String>::new();
+    let header = vec![format!("{BY_NUMBER} with hashes")];
+    assert_answer(setup.block(1).await, &setup.chain.block(1), MISS);
+    assert_eq!(methods(), [vec![BY_NUMBER.to_string()], header.clone(), none.clone()]);
+
+    // The hash of this block is known now
+    assert_answer(setup.receipts(1).await, &setup.chain.receipts(1), MISS);
+    assert_eq!(methods(), [vec![RECEIPTS.to_string()], none.clone(), none.clone()]);
+    // Both are cached
+    assert_answer(setup.block(1).await, &setup.chain.block(1), FULL);
+    assert_answer(setup.receipts(1).await, &setup.chain.receipts(1), FULL);
+    assert_eq!(methods(), [none.clone(), none.clone(), none.clone()]);
+
+    // The client knows the hash
+    let block = setup.chain.block(2);
+    let answer = setup.call(BY_HASH, json!([block["hash"], true])).await;
+    assert_answer(answer, &block, MISS);
+    assert_eq!(methods(), [vec![BY_HASH.to_string()], none.clone(), none.clone()]);
+
+    // A reorg can still replace this one, so it is confirmed each time
+    assert_answer(setup.block(TIP).await, &setup.chain.block(TIP), MISS);
+    assert_eq!(methods(), [vec![BY_NUMBER.to_string()], header.clone(), none.clone()]);
+    assert_answer(setup.receipts(TIP).await, &setup.chain.receipts(TIP), MISS);
+    assert_eq!(methods(), [vec![RECEIPTS.to_string()], header, none]);
+}
+
+/// Then whole answers are compared, so the result is the same as without the setting.
+#[tokio::test]
+async fn test_without_agreement_on_the_hash_whole_answers_are_compared() {
+    for behaviors in [
+        [Changes(wrong), Honest, Honest],
+        [Honest, Changes(wrong), Honest],
+        [Invents, Honest, Honest],
+        [Honest, Invents, Honest],
+        [Changes(evading), Honest, Honest],
+        [Null, Honest, Honest],
+        [Honest, Null, Honest],
+        [Error(-32000, "server error"), Honest, Honest],
+        [Honest, Status(500), Honest],
+        [OnlyReceipts(&Changes(wrong)), Honest, Honest],
+        [OnlyReceipts(&Changes(evading)), Honest, Honest],
+    ] {
+        let setup = Setup::new(Chain::Ethereum, &behaviors, with_hashes()).await;
+        for number in 1..=3 {
+            assert_eq!(setup.block(number).await.0, setup.chain.block(number));
+            assert_eq!(setup.receipts(number).await.0, setup.chain.receipts(number));
+        }
+    }
+
+    let setup = Setup::new(Chain::Ethereum, &[Invents, Honest], with_hashes()).await;
+    let error = setup.try_call(BY_NUMBER, json!([hex(1), true])).await.unwrap_err();
+    assert!(error.contains("onsensus"), "{error}");
+
+    // Their hashes cannot be checked
+    for chain in [Chain::OtherHeader, Chain::OtherReceipts, Chain::OpStack] {
+        let setup = Setup::new(chain, &[Honest; 3], with_hashes()).await;
+        for number in 1..=5 {
+            assert!(setup.block(number).await.0 == chain.block(number), "{chain:?}");
+            assert!(setup.receipts(number).await.0 == chain.receipts(number), "{chain:?}");
+        }
+    }
 }
 
 #[tokio::test]
