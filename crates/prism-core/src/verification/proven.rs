@@ -1,11 +1,15 @@
 //! The blocks that the light client has proven to be part of the chain.
 
 use alloy_primitives::B256;
-use parking_lot::RwLock;
-use std::collections::BTreeMap;
+use lru::LruCache;
+use parking_lot::{Mutex, RwLock};
+use std::{collections::BTreeMap, num::NonZeroUsize};
 
 /// How many blocks are remembered, about one week. One takes about 50 bytes.
 const MAX_BLOCKS: usize = 50_000;
+
+/// For how many blocks the state root is remembered.
+const STATE_ROOTS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 /// A block by its number and hash.
 pub(crate) type BlockId = (u64, B256);
@@ -26,8 +30,17 @@ pub(crate) struct Contradiction;
 ///
 /// Those up to the finalized one can never be replaced. The others can, although this is rare: at
 /// least two thirds of the sync committee have signed them, or a block after them.
-#[derive(Default)]
-pub(crate) struct ProvenBlocks(RwLock<Blocks>);
+pub(crate) struct ProvenBlocks {
+    blocks: RwLock<Blocks>,
+    /// By the hash of the block, so they are right even if the block is replaced
+    state_roots: Mutex<LruCache<B256, B256>>,
+}
+
+impl Default for ProvenBlocks {
+    fn default() -> Self {
+        Self { blocks: RwLock::default(), state_roots: Mutex::new(LruCache::new(STATE_ROOTS)) }
+    }
+}
 
 #[derive(Default)]
 struct Blocks {
@@ -55,7 +68,7 @@ impl Blocks {
 impl ProvenBlocks {
     /// Returns the proven block with this number.
     pub(crate) fn get(&self, number: u64) -> Option<Proven> {
-        let blocks = self.0.read();
+        let blocks = self.blocks.read();
         let hash = *blocks.hashes.get(&number)?;
         Some(Proven { hash, is_final: number <= blocks.finalized })
     }
@@ -72,13 +85,30 @@ impl ProvenBlocks {
 
     /// Returns the newest finalized block.
     pub(crate) fn finalized(&self) -> Option<BlockId> {
-        let blocks = self.0.read();
+        let blocks = self.blocks.read();
         Some((blocks.finalized, *blocks.hashes.get(&blocks.finalized)?))
+    }
+
+    /// Returns the newest block, unless it is finalized. Then newer ones exist that are not proven.
+    pub(crate) fn newest(&self) -> Option<BlockId> {
+        let blocks = self.blocks.read();
+        let (number, hash) = blocks.hashes.last_key_value()?;
+        (*number > blocks.finalized).then_some((*number, *hash))
+    }
+
+    /// Returns the root of the state after the block with this hash, if it is known.
+    pub(crate) fn state_root(&self, block: &B256) -> Option<B256> {
+        self.state_roots.lock().get(block).copied()
+    }
+
+    /// Remembers the state root of a block. It has to be from a header with this hash.
+    pub(crate) fn remember_state_root(&self, block: B256, state_root: B256) {
+        self.state_roots.lock().put(block, state_root);
     }
 
     /// Returns the oldest block of the chain that ends with the newest one.
     pub(crate) fn oldest(&self) -> Option<u64> {
-        self.0.read().hashes.first_key_value().map(|(number, _)| *number)
+        self.blocks.read().hashes.first_key_value().map(|(number, _)| *number)
     }
 
     /// Adds a new block after a known parent, and forgets the blocks that it replaces.
@@ -86,7 +116,7 @@ impl ProvenBlocks {
     /// Returns `false` if the parent is not known. Then nothing changes, and the blocks in between
     /// are needed, see [`Self::replace_after_finalized`].
     pub(crate) fn add_head(&self, (number, hash): BlockId, parent: B256) -> bool {
-        let mut blocks = self.0.write();
+        let mut blocks = self.blocks.write();
         if blocks.hashes.get(&number) == Some(&hash) {
             return true;
         }
@@ -109,7 +139,7 @@ impl ProvenBlocks {
         head: BlockId,
         before: &[BlockId],
     ) -> Result<(), Contradiction> {
-        let mut blocks = self.0.write();
+        let mut blocks = self.blocks.write();
         let new = || before.iter().copied().chain([head]);
         if new().any(|(number, hash)| {
             blocks.is_final(number) && blocks.hashes.get(&number) != Some(&hash)
@@ -125,7 +155,7 @@ impl ProvenBlocks {
 
     /// Adds blocks before the oldest one.
     pub(crate) fn add_older(&self, older: &[BlockId]) {
-        let mut blocks = self.0.write();
+        let mut blocks = self.blocks.write();
         for (number, hash) in older {
             blocks.hashes.entry(*number).or_insert(*hash);
         }
@@ -134,7 +164,7 @@ impl ProvenBlocks {
 
     /// Marks a block and those before it as finalized.
     pub(crate) fn finalize(&self, (number, hash): BlockId) -> Result<(), Contradiction> {
-        let mut blocks = self.0.write();
+        let mut blocks = self.blocks.write();
         if number <= blocks.finalized {
             let known = blocks.hashes.get(&number);
             return if known.is_none_or(|known| *known == hash) {
@@ -159,14 +189,14 @@ impl ProvenBlocks {
 
     /// Forgets the blocks that can be replaced, because nothing new is known about them.
     pub(crate) fn forget_after_finalized(&self) {
-        let mut blocks = self.0.write();
+        let mut blocks = self.blocks.write();
         let first = blocks.finalized + 1;
         blocks.cut(first);
     }
 
     /// Forgets everything.
     pub(crate) fn clear(&self) {
-        *self.0.write() = Blocks::default();
+        *self.blocks.write() = Blocks::default();
     }
 }
 

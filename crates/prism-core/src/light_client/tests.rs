@@ -370,7 +370,8 @@ async fn test_another_block_is_used_uncached_as_long_as_the_proven_one_is_not_fi
     let invented = invented(&data);
     let by_number = json!([format!("{number:#x}"), true]);
     for is_strict in [false, true] {
-        let setup = Setup::with(&VerificationConfig { enabled: true, strict: is_strict });
+        let setup =
+            Setup::with(&VerificationConfig { strict: is_strict, ..VerificationConfig::default() });
         setup
             .upstreams
             .proven_blocks()

@@ -51,6 +51,8 @@ const SECOND_OPINION_TIMEOUT: Duration = Duration::from_secs(5);
 /// If a block, a transaction or the receipts of a block do not match their hash, up to two more
 /// upstreams are asked, see `ask_others`.
 ///
+/// If proofs are wanted, the state of an account comes from a proof, see `proven_state`.
+///
 /// Transactions and the number of pending transactions are special, see
 /// `send_transaction` and `highest_transaction_count`.
 pub struct SmartRouter;
@@ -229,7 +231,7 @@ impl SmartRouter {
     /// serve this one. Invalid requests and reverts are returned, because they are the same
     /// everywhere. The upstream is selected by score if scoring is enabled, and by response time
     /// otherwise.
-    async fn route_with_failover(
+    pub(super) async fn route_with_failover(
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
@@ -451,7 +453,7 @@ impl SmartRouter {
 
     /// Selects the best of the given upstreams. One that should be avoided at the moment is only
     /// selected if there is no other.
-    async fn select_upstream(
+    pub(super) async fn select_upstream(
         candidates: &[Arc<UpstreamEndpoint>],
         ctx: &RoutingContext,
     ) -> Option<Arc<UpstreamEndpoint>> {
@@ -710,6 +712,11 @@ impl SmartRouter {
         }
         if Self::asks_for_pending_count(request) {
             return Self::highest_transaction_count(request, ctx).await;
+        }
+
+        // A proof is worth more than any number of upstreams that agree
+        if let Some(result) = Self::proven_state(request, ctx).await {
+            return result;
         }
 
         // Priority 1: Check if consensus is required for this method

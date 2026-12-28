@@ -407,7 +407,11 @@ mod tests {
         config.verification.strict = true;
         let export = ConfigExport::from_app_config(&config, Vec::new(), false, false);
         let export = toml::to_string_pretty(&export).expect("TOML");
-        assert!(export.contains("[verification]\nenabled = true\nstrict = true\n"), "{export}");
+        assert!(
+            export
+                .contains("[verification]\nenabled = true\nstrict = true\nstate_proofs = false\n"),
+            "{export}"
+        );
     }
 
     #[test]

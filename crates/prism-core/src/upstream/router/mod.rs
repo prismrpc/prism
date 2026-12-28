@@ -4,6 +4,7 @@
 //! with support for consensus, scoring, hedging, and response-time strategies.
 
 mod smart;
+mod state;
 mod transactions;
 
 use smart::Selected;

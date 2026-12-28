@@ -4,34 +4,14 @@
 //! proof shows that a hash is in the state of the proven block, so it does not matter who sent it.
 
 use super::follower::ProvenBlock;
-use crate::verification::proven::BlockId;
-use alloy_primitives::{address, keccak256, Address, Bytes, B256, U256};
-use alloy_trie::{proof::verify_proof, Nibbles, TrieAccount};
-use serde::Deserialize;
+use crate::verification::{proven::BlockId, state::AccountProof};
+use alloy_primitives::{address, Address, B256, U256};
 use serde_json::{json, Value};
 
 const CONTRACT: Address = address!("0000F90827F1C53a10cb7A02335B175320002935");
 
 /// How many blocks before a block its state contains.
 pub(super) const LENGTH: u64 = 8191;
-
-/// An answer to `eth_getProof`, without the fields that are not needed.
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Answer {
-    nonce: U256,
-    balance: U256,
-    storage_hash: B256,
-    code_hash: B256,
-    account_proof: Vec<Bytes>,
-    storage_proof: Vec<StorageProof>,
-}
-
-#[derive(Deserialize)]
-struct StorageProof {
-    value: U256,
-    proof: Vec<Bytes>,
-}
 
 /// Returns the parameters of `eth_getProof` for the hashes of these blocks.
 pub(super) fn params(anchor: &ProvenBlock, numbers: &[u64]) -> Value {
@@ -49,30 +29,17 @@ pub(super) fn verify(
     if !numbers.iter().all(in_range) {
         return Err("a block is too old".into());
     }
-    let answer: Answer = serde_json::from_value(answer).map_err(|error| error.to_string())?;
-    let account = TrieAccount {
-        nonce: answer.nonce.try_into().map_err(|_| "the nonce is too large")?,
-        balance: answer.balance,
-        storage_root: answer.storage_hash,
-        code_hash: answer.code_hash,
-    };
-    let key = Nibbles::unpack(keccak256(CONTRACT));
-    verify_proof(anchor.state_root, key, Some(alloy_rlp::encode(account)), &answer.account_proof)
-        .map_err(|_| "the proof of the contract does not match the block")?;
-    if answer.storage_proof.len() != numbers.len() {
-        return Err("the number of proofs is wrong".into());
-    }
+    let proof = AccountProof::read(answer).map_err(|error| error.to_string())?;
+    let account = proof.verify(anchor.state_root, CONTRACT).map_err(|error| error.to_string())?;
+    let slots = numbers.iter().map(|number| B256::from(U256::from(number % LENGTH)));
+    let hashes = proof.verify_slots(&account, slots).map_err(|error| error.to_string())?;
 
     let mut blocks = Vec::with_capacity(numbers.len());
-    for (number, StorageProof { value, proof }) in numbers.iter().zip(answer.storage_proof) {
-        // The order of the answer is not trusted, because the key is calculated here
-        let key = Nibbles::unpack(keccak256(B256::from(U256::from(number % LENGTH))));
-        verify_proof(answer.storage_hash, key, Some(alloy_rlp::encode(value)), &proof)
-            .map_err(|_| format!("the proof of block {number} does not match"))?;
-        if value.is_zero() {
+    for (number, hash) in numbers.iter().zip(hashes) {
+        if hash.is_zero() {
             return Err(format!("the hash of block {number} is not stored"));
         }
-        blocks.push((*number, B256::from(value)));
+        blocks.push((*number, B256::from(hash)));
     }
     Ok(blocks)
 }

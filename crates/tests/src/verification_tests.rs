@@ -872,7 +872,8 @@ async fn test_consensus_on_a_chain_with_other_rules() {
 
 #[tokio::test]
 async fn test_checks_can_be_changed_at_runtime() {
-    let config = |enabled, strict| VerificationConfig { enabled, strict };
+    let config =
+        |enabled, strict| VerificationConfig { enabled, strict, ..VerificationConfig::default() };
     let builder = builder().verification_config(config(false, false));
     let setup = Setup::new(Chain::Ethereum, &[Changes(wrong)], builder).await;
     let expected = changed(BY_NUMBER, setup.chain.block(1), wrong);
@@ -1562,7 +1563,7 @@ async fn run_scenario(seed: u64) -> Counts {
     let goes_down = random.choose(&[None, Some(0), Some(1), Some(2)]);
     let scenario = format!("seed {seed}: {chain:?}, {names:?}, {strategy}, down: {goes_down:?}");
     let builder = |enabled| {
-        let config = VerificationConfig { enabled, strict: false };
+        let config = VerificationConfig { enabled, ..VerificationConfig::default() };
         builder_for(strategy).verification_config(config)
     };
     let checked = Setup::new(chain, &original, builder(true)).await;

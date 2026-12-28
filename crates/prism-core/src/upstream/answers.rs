@@ -267,7 +267,7 @@ impl AnswerChecks {
     /// Penalizes an upstream, because another one had content that matches the same hash.
     fn penalize(&self, accused: &Accused) {
         let check = accused.mismatch.check;
-        let Accused { upstream, consequences, .. } = accused;
+        let Accused { upstream, .. } = accused;
         if check == Check::Chain {
             tracing::warn!(
                 %upstream,
@@ -282,6 +282,11 @@ impl AnswerChecks {
                 "provider sent wrong content, another one has content that matches the same hash"
             );
         }
+        self.punish(check, upstream, &accused.consequences);
+    }
+
+    /// Counts wrong content, and lets the upstream be asked last for a while.
+    fn punish(&self, check: Check, upstream: &Arc<str>, consequences: &Consequences) {
         record_answer_check(upstream, check.as_str(), "wrong");
         consequences.failed_requests.fetch_add(1, Ordering::Relaxed);
         let until = super::endpoint::now_ms() + PAUSE_MS;
@@ -347,6 +352,26 @@ impl AnswerCheck {
     /// Returns `true` if the light client has proven another block for this number.
     pub(super) fn has_other_proven_block(&self, number: u64, hash: [u8; 32]) -> bool {
         self.shared.verifier.proven_blocks().has_other((number, hash.into()))
+    }
+
+    /// Counts whether the state of an account matches the proven block.
+    pub(super) fn record_state(&self, is_proven: bool) {
+        let outcome = if is_proven {
+            PartOutcome::Verified
+        } else {
+            PartOutcome::Mismatch
+        };
+        record_answer_check(&self.upstream, Check::State.as_str(), outcome.as_str());
+    }
+
+    /// Penalizes the upstream, because the state that it sent for this block is certainly wrong.
+    pub(super) fn penalize_wrong_state(&self, block: u64) {
+        tracing::warn!(
+            upstream = %self.upstream,
+            block,
+            "provider sent the state of an account that does not match the proven block"
+        );
+        self.shared.punish(Check::State, &self.upstream, &self.consequences);
     }
 
     /// Returns the answer, or [`UpstreamError::HashMismatch`] if it does not match its hash.
