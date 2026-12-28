@@ -1,6 +1,7 @@
 import { keepPreviousData, QueryClient, useMutation, useQuery, useQueryClient, type QueryKey } from "@tanstack/react-query"
 import { useSearchParams } from "react-router"
 import { api, ApiError } from "@/lib/api"
+import { unsavedWarning } from "@/lib/providers"
 import { notify } from "@/lib/toasts"
 import type { TimeRange } from "@/lib/types"
 
@@ -61,6 +62,8 @@ export function useAction<V = void, R = unknown>({ run, done, refresh, quiet }: 
     mutationFn: run,
     onSuccess: async (result, variables) => {
       if (done) notify(typeof done === "string" ? done : done(result, variables))
+      const warning = unsavedWarning(result)
+      if (warning) notify(warning, "error")
       await Promise.all(refresh.map((queryKey) => client.invalidateQueries({ queryKey })))
     },
     onError: (error) => {

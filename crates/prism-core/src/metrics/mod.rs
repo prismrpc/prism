@@ -736,13 +736,15 @@ impl MetricsCollector {
     // Health Check Metrics
 
     /// Record health check response time
-    pub fn record_health_check(&self, upstream: &str, success: bool, response_time_ms: u64) {
-        #[allow(clippy::cast_precision_loss)]
-        histogram!(
-            "rpc_health_check_duration_seconds",
-            "upstream" => upstream.to_string()
-        )
-        .record(response_time_ms as f64 / 1000.0);
+    pub fn record_health_check(&self, upstream: &str, success: bool, latency_ms: Option<u64>) {
+        if let Some(latency_ms) = latency_ms {
+            #[allow(clippy::cast_precision_loss)]
+            histogram!(
+                "rpc_health_check_duration_seconds",
+                "upstream" => upstream.to_string()
+            )
+            .record(latency_ms as f64 / 1000.0);
+        }
 
         if success {
             counter!(
@@ -1665,8 +1667,8 @@ requests{upstream="gone"} 7
     fn test_record_health_check() {
         let collector = MetricsCollector::new().unwrap();
 
-        collector.record_health_check("upstream-1", true, 50);
-        collector.record_health_check("upstream-1", false, 5000);
+        collector.record_health_check("upstream-1", true, Some(50));
+        collector.record_health_check("upstream-1", false, Some(5000));
     }
 
     #[test]

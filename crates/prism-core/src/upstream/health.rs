@@ -6,7 +6,10 @@ use crate::{
     utils::hex_buffer::with_hex_u64,
 };
 
-use super::{endpoint::UpstreamEndpoint, manager::UpstreamManager};
+use super::{
+    endpoint::{HealthCheckResult, UpstreamEndpoint},
+    manager::UpstreamManager,
+};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     sync::broadcast,
@@ -221,24 +224,22 @@ impl HealthChecker {
 
         for upstream in upstreams.iter() {
             let upstream_name = Arc::clone(&upstream.config().name);
-            let health = upstream.get_health().await;
-            let response_time_ms = health.response_time_ms.unwrap_or(0);
-
-            let (is_healthy, block_number) = upstream.health_check_with_block_number().await;
+            let HealthCheckResult { is_healthy, block_number, latency_ms } =
+                upstream.health_check_with_details().await;
 
             if is_healthy {
                 healthy_count += 1;
                 metrics_collector.record_upstream_health(&upstream_name, true);
-                metrics_collector.record_health_check(&upstream_name, true, response_time_ms);
+                metrics_collector.record_health_check(&upstream_name, true, latency_ms);
 
                 upstream.record_websocket_success().await;
                 upstream.check_chain_id().await;
 
-                if let Some(response_time_ms) = health.response_time_ms {
+                if let Some(latency_ms) = latency_ms {
                     let hedge_executor = upstream_manager.get_hedge_executor();
-                    hedge_executor.record_latency(&upstream_name, response_time_ms);
+                    hedge_executor.record_latency(&upstream_name, latency_ms);
 
-                    upstream_manager.record_scoring_success(&upstream_name, response_time_ms);
+                    upstream_manager.record_scoring_success(&upstream_name, latency_ms);
                 }
 
                 if let Some(block) = block_number {
@@ -247,7 +248,8 @@ impl HealthChecker {
                     if is_usual && !upstream.has_other_chain_id() {
                         upstream_manager.record_block_number(&upstream_name, block).await;
                     }
-                    reported.push((Arc::clone(upstream), block, is_usual, health.finalized_block));
+                    let finalized_block = upstream.get_health().await.finalized_block;
+                    reported.push((Arc::clone(upstream), block, is_usual, finalized_block));
                 }
 
                 if let Some((p50, p95, p99, avg)) =
@@ -291,7 +293,7 @@ impl HealthChecker {
                     metrics_collector.record_chain_tip(chain_tip);
                 }
 
-                if let Some(rt) = health.response_time_ms {
+                if let Some(rt) = latency_ms {
                     if let Some(block) = block_number {
                         info!(
                             upstream = %upstream_name,
@@ -311,9 +313,11 @@ impl HealthChecker {
                 }
             } else {
                 metrics_collector.record_upstream_health(&upstream_name, false);
-                metrics_collector.record_health_check(&upstream_name, false, response_time_ms);
+                metrics_collector.record_health_check(&upstream_name, false, latency_ms);
 
-                upstream_manager.record_scoring_error(&upstream_name);
+                if latency_ms.is_some() {
+                    upstream_manager.record_scoring_error(&upstream_name);
+                }
 
                 let cb_state = upstream.get_circuit_breaker_state().await;
                 let cb_failures = upstream.get_circuit_breaker_failure_count().await;
@@ -323,7 +327,7 @@ impl HealthChecker {
                     cb_failures,
                 );
 
-                if let Some(rt) = health.response_time_ms {
+                if let Some(rt) = latency_ms {
                     warn!(
                         upstream = %upstream_name,
                         response_time_ms = rt,
@@ -1113,5 +1117,26 @@ mod tests {
             assert_eq!(setup.state.current_tip(), tip);
             assert_eq!(setup.cached(), (90..=100).collect::<Vec<_>>());
         }
+    }
+
+    #[tokio::test]
+    async fn test_duration_is_the_one_of_the_health_check() {
+        const DELAY: Duration = Duration::from_millis(200);
+        let mut server = mockito::Server::new_async().await;
+        let mock = server.mock("POST", "/").with_chunked_body(|body| {
+            std::thread::sleep(DELAY);
+            body.write_all(br#"{"jsonrpc":"2.0","id":1,"result":"0x5"}"#)
+        });
+        mock.expect_at_least(1).create_async().await;
+        let (upstreams, _) = create_test_upstream_manager();
+        upstreams.add_upstream(test_config("slow", &server.url()));
+
+        let collector = MetricsCollector::new().unwrap();
+        let missed_tip = &mut MissedTip::default();
+        HealthChecker::check_all_upstreams(&upstreams, &collector, None, None, missed_tip)
+            .await
+            .unwrap();
+        let (p50, ..) = upstreams.get_upstream_latency_stats("slow").expect("was recorded");
+        assert!(p50 >= 200, "{p50} ms");
     }
 }

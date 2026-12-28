@@ -661,7 +661,7 @@ match engine.process_request(request).await {
     Err(ProxyError::Upstream(e)) => {
         // Server error: upstream failure
         eprintln!("Upstream error: {}", e);
-        // Return 502 Bad Gateway
+        // Return e.g. 502 Bad Gateway, see `ProxyError::http_status`
     }
     Err(ProxyError::Internal(msg)) => {
         // Server error: internal bug

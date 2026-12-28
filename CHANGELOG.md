@@ -47,6 +47,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Admin UI: "End the pause" said that a provider gets requests again, also if it was still down. `PUT /admin/upstreams/{id}/circuit-breaker/reset` now returns `healthy`
 * Admin UI: "Pause updates" did not stop all updates of the logs, and further entries could appear twice. Small request rates were shown as 0/s. The choice of methods for an API key was lost after a switch to all methods. Screen readers did not say the values of the charts
 * The configuration export has the current weights of all providers
+* If no provider could answer a request, Prism returned the HTTP status 400, which means that the request was wrong. Clients and load balancers then did not try it again. The status is now 503 if no provider is available, 504 if they took too long, 502 if they failed or do not agree, and 500 for an error in Prism. The JSON-RPC error stays the same
+* A provider that got no requests because of its errors could stay unused for up to two health checks after it worked again, instead of `circuit_breaker_timeout_seconds`
+* A Besu node could be taken out of use by requests for old blocks, because "World state unavailable" counted as a failure of the node. The same applies to providers that refuse old blocks with HTTP 403. Another provider is asked, as for other nodes without old data
+* A provider that was added, renamed, turned on or got a new URL was shown as healthy for up to two health checks, also if it did not work. If all providers were down, this also ended the alert, and `/health` returned 200. It is now checked at once
+* If Prism could not write its files, for example because the disk was full, changes of providers and alert rules looked as if they were saved, but were undone by a restart. The admin UI now shows a warning, and the answers of the admin API have `unsavedChanges`
+* With `[scoring]`, one provider got nearly all requests for the first minutes, and new providers got none, until the health checks had collected `min_samples` answers. The fastest one is now used until there are scores, and providers without a score get a share of the requests
+* With `[hedging]`, errors and long waiting times of a provider were missing in its statistics, or counted for the backup that answered instead
+* `rpc_health_check_duration_seconds` had the duration of the last request instead of the health check. It now has the real one, and nothing if the provider was not asked
 
 ## [Released]
 

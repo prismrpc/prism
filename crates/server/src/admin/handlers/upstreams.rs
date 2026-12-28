@@ -15,7 +15,7 @@ use crate::admin::{
     audit,
     prometheus::parse_time_range,
     types::{
-        BulkHealthCheckResponse, CircuitBreakerMetrics, CircuitBreakerResetResponse,
+        BulkHealthCheckResponse, Changed, CircuitBreakerMetrics, CircuitBreakerResetResponse,
         CircuitBreakerState, HealthCheckResult, HealthHistoryEntry, LatencyDataPoint,
         RequestMethodData, SuccessResponse, TimeRangeQuery, Upstream, UpstreamCalls,
         UpstreamMetrics, UpstreamRequestDistribution, UpstreamResponse, UpstreamScoringFactor,
@@ -31,7 +31,7 @@ use prism_core::{
     },
     utils::{is_masked_url, mask_url},
 };
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 
 /// Default scoring weights used when scoring engine data is unavailable.
 mod defaults {
@@ -50,6 +50,9 @@ const WS_SCHEMES: [&str; 2] = ["ws", "wss"];
 const MIN_UPSTREAM_WEIGHT: u32 = 1;
 /// Maximum allowed upstream weight.
 const MAX_UPSTREAM_WEIGHT: u32 = 1000;
+
+/// How long the answer to a change waits for the first health check of the upstream.
+const FIRST_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Validates an upstream URL for security (SSRF protection).
 ///
@@ -160,11 +163,7 @@ fn find_upstream(
     id: &str,
 ) -> Result<Arc<UpstreamEndpoint>, (StatusCode, String)> {
     let name = resolve_name(upstreams, id).ok_or_else(upstream_not_found)?;
-    upstreams
-        .get_all_upstreams()
-        .iter()
-        .find(|upstream| *upstream.config().name == *name)
-        .cloned()
+    find_active(upstreams, &name)
         .ok_or_else(|| (StatusCode::CONFLICT, format!("Upstream '{name}' is disabled")))
 }
 
@@ -222,6 +221,8 @@ async fn describe_upstream(state: &AdminState, upstream: &UpstreamEndpoint) -> U
     let block_lag = scoring_engine.get_block_lag(&config.name).unwrap_or(0);
     let block_lag = i64::try_from(block_lag).unwrap_or(i64::MAX);
 
+    let circuit_breaker_state = convert_cb_state(upstream.get_circuit_breaker_state().await);
+
     // Get scoring metrics if available
     let score = scoring_engine.get_score(&config.name);
     let metrics_data = scoring_engine.get_metrics(&config.name);
@@ -233,12 +234,13 @@ async fn describe_upstream(state: &AdminState, upstream: &UpstreamEndpoint) -> U
         url: mask_url(&config.url),
         ws_url: config.ws_url.as_deref().map(mask_url),
         enabled: true,
-        status: if health.is_healthy {
-            UpstreamStatus::Healthy
-        } else {
-            UpstreamStatus::Unhealthy
+        status: match circuit_breaker_state {
+            _ if !health.is_healthy => UpstreamStatus::Unhealthy,
+            // It gets no requests at the moment
+            CircuitBreakerState::Open => UpstreamStatus::Degraded,
+            _ => UpstreamStatus::Healthy,
         },
-        circuit_breaker_state: convert_cb_state(upstream.get_circuit_breaker_state().await),
+        circuit_breaker_state,
         composite_score: extracted_metrics.composite_score,
         latency_p90: extracted_metrics.latency_p90,
         error_rate: extracted_metrics.error_rate,
@@ -275,6 +277,27 @@ fn describe_disabled_upstream(
         weight: upstream.weight,
         ws_connected: false,
     }
+}
+
+/// Adds to the answer whether the changes of the upstreams could be stored.
+fn changed<T>(upstreams: &UpstreamManager, result: T) -> Json<Changed<T>> {
+    let unsaved_changes = upstreams.get_dynamic_registry().has_unsaved_changes();
+    Json(Changed { result, unsaved_changes })
+}
+
+/// Finds an active upstream by its name.
+fn find_active(upstreams: &UpstreamManager, name: &str) -> Option<Arc<UpstreamEndpoint>> {
+    let active = upstreams.get_all_upstreams();
+    active.iter().find(|upstream| *upstream.config().name == *name).cloned()
+}
+
+/// Checks an upstream that was just added or replaced, because it counts as healthy until then.
+///
+/// The check goes on if it takes longer than [`FIRST_CHECK_TIMEOUT`], or if the client closes the
+/// connection.
+async fn check_new_upstream(upstream: Arc<UpstreamEndpoint>) {
+    let check = tokio::spawn(async move { upstream.first_health_check().await });
+    let _ = tokio::time::timeout(FIRST_CHECK_TIMEOUT, check).await;
 }
 
 /// GET /admin/upstreams
@@ -632,7 +655,7 @@ pub async fn reset_circuit_breaker(
     ),
     request_body = crate::admin::types::UpdateWeightRequest,
     responses(
-        (status = 200, description = "Weight updated successfully", body = SuccessResponse),
+        (status = 200, description = "Weight updated successfully", body = Changed<SuccessResponse>),
         (status = 400, description = "Invalid weight"),
         (status = 404, description = "Upstream not found")
     )
@@ -643,7 +666,7 @@ pub async fn update_weight(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
     Json(request): Json<crate::admin::types::UpdateWeightRequest>,
-) -> Result<Json<SuccessResponse>, (StatusCode, String)> {
+) -> Result<Json<Changed<SuccessResponse>>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
     // Validate weight
@@ -671,7 +694,12 @@ pub async fn update_weight(
         "updated upstream weight"
     );
 
-    Ok(Json(SuccessResponse { success: true }))
+    // Weights of configured upstreams are never stored
+    if manager.get_dynamic_registry().get_by_name(&upstream_name).is_none() {
+        let result = SuccessResponse { success: true };
+        return Ok(Json(Changed { result, unsaved_changes: false }));
+    }
+    Ok(changed(manager, SuccessResponse { success: true }))
 }
 
 /// GET /admin/upstreams/:id/latency-distribution
@@ -850,7 +878,7 @@ pub async fn get_request_distribution(
     tag = "Upstreams",
     request_body = crate::admin::types::CreateUpstreamRequest,
     responses(
-        (status = 200, description = "Upstream created", body = UpstreamResponse),
+        (status = 200, description = "Upstream created", body = Changed<UpstreamResponse>),
         (status = 400, description = "Invalid request"),
         (status = 409, description = "Upstream name conflicts")
     )
@@ -860,7 +888,7 @@ pub async fn create_upstream(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(request): Json<crate::admin::types::CreateUpstreamRequest>,
-) -> Result<Json<UpstreamResponse>, (StatusCode, String)> {
+) -> Result<Json<Changed<UpstreamResponse>>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
     // Validate input
@@ -911,7 +939,11 @@ pub async fn create_upstream(
         "created dynamic upstream via admin API"
     );
 
-    Ok(Json(response))
+    let answer = changed(manager, response);
+    if let Some(upstream) = find_active(manager, &answer.result.name) {
+        check_new_upstream(upstream).await;
+    }
+    Ok(answer)
 }
 
 /// PUT /admin/upstreams/:id
@@ -926,7 +958,7 @@ pub async fn create_upstream(
     ),
     request_body = crate::admin::types::UpdateUpstreamRequest,
     responses(
-        (status = 200, description = "Upstream updated", body = UpstreamResponse),
+        (status = 200, description = "Upstream updated", body = Changed<UpstreamResponse>),
         (status = 400, description = "Invalid request"),
         (status = 403, description = "Cannot modify config-based upstream"),
         (status = 404, description = "Upstream not found"),
@@ -939,7 +971,7 @@ pub async fn update_upstream(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
     Json(request): Json<crate::admin::types::UpdateUpstreamRequest>,
-) -> Result<Json<UpstreamResponse>, (StatusCode, String)> {
+) -> Result<Json<Changed<UpstreamResponse>>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
     let manager = state.proxy_engine.get_upstream_manager();
@@ -980,6 +1012,12 @@ pub async fn update_upstream(
         enabled: request.enabled,
     };
 
+    let previous = old_name.as_deref().and_then(|name| find_active(manager, name));
+    let was_usable = match &previous {
+        Some(previous) => previous.is_healthy().await,
+        None => true,
+    };
+
     // Update dynamic upstream
     let dynamic_config = manager.update_dynamic_upstream(&id, &core_request).map_err(|e| {
         if e.to_string().contains("not found") {
@@ -988,6 +1026,14 @@ pub async fn update_upstream(
             (StatusCode::BAD_REQUEST, e.to_string())
         }
     })?;
+
+    // A new name or URL makes it a new upstream. If the old one was down, it must not look as if
+    // this has changed before it is known
+    let new = find_active(manager, &dynamic_config.name)
+        .filter(|new| previous.as_ref().is_none_or(|previous| !Arc::ptr_eq(previous, new)));
+    if let Some(new) = new.as_ref().filter(|_| !was_usable) {
+        new.wait_for_health_check().await;
+    }
 
     if let Some(old_name) = old_name.filter(|name| *name != dynamic_config.name) {
         state
@@ -1020,7 +1066,11 @@ pub async fn update_upstream(
         "updated dynamic upstream via admin API"
     );
 
-    Ok(Json(response))
+    let answer = changed(manager, response);
+    if let Some(new) = new {
+        check_new_upstream(new).await;
+    }
+    Ok(answer)
 }
 
 /// DELETE /admin/upstreams/:id
@@ -1034,7 +1084,7 @@ pub async fn update_upstream(
         ("id" = String, Path, description = "Upstream ID")
     ),
     responses(
-        (status = 200, description = "Upstream deleted", body = SuccessResponse),
+        (status = 200, description = "Upstream deleted", body = Changed<SuccessResponse>),
         (status = 403, description = "Cannot delete config-based upstream"),
         (status = 404, description = "Upstream not found")
     )
@@ -1044,7 +1094,7 @@ pub async fn delete_upstream(
     headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path(id): Path<String>,
-) -> Result<Json<SuccessResponse>, (StatusCode, String)> {
+) -> Result<Json<Changed<SuccessResponse>>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
     let manager = state.proxy_engine.get_upstream_manager();
     let id = find_dynamic_upstream(manager, &id)?;
@@ -1067,5 +1117,5 @@ pub async fn delete_upstream(
         "deleted dynamic upstream via admin API"
     );
 
-    Ok(Json(SuccessResponse { success: true }))
+    Ok(changed(manager, SuccessResponse { success: true }))
 }

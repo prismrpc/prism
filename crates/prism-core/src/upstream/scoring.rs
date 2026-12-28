@@ -617,6 +617,19 @@ impl ScoringEngine {
         })
     }
 
+    /// Returns what is known about an upstream that has no score yet, from 0.0 (worst) to 1.0.
+    ///
+    /// This leaves out the latency, because there are too few samples for it.
+    pub(super) fn factor_without_score(&self, upstream_name: &str) -> f64 {
+        let Some(metrics) = self.metrics.get(upstream_name) else {
+            return 1.0;
+        };
+        let config = self.config.load();
+        Self::calculate_error_rate_factor(metrics.error_rate(), &config) *
+            Self::calculate_throttle_factor(metrics.throttle_rate(), &config) *
+            Self::calculate_block_lag_factor(metrics.block_lag().unwrap_or(0), &config)
+    }
+
     /// Calculates latency factor using P90 latency with logarithmic scaling.
     /// Returns 1.0 (best) for 0ms, decreasing logarithmically, clamped to minimum of 0.1.
     ///

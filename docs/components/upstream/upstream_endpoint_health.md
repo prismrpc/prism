@@ -213,7 +213,7 @@ Returns a clone of the current health information.
 Performs an active health check by sending an `eth_blockNumber` request.
 
 **Process:**
-1. Checks circuit breaker state
+1. Checks circuit breaker state. If it is open, nothing is sent, the result is `false`, and the health does not change
 2. Sends `eth_blockNumber` RPC request
 3. Updates health based on result
 
@@ -226,6 +226,8 @@ Performs an active health check by sending an `eth_blockNumber` request.
 - Sets `is_healthy = false` if `error_count >= 2` OR circuit breaker is open
 - Logs warning with error details
 - Keeps the previous health if the upstream reports a rate limit, or if Prism's own limit for concurrent requests is reached
+
+A provider that was added in the admin API, or has a new name or URL, is checked right away, and a second time if this fails. If it replaces one that was down, it gets no requests until a check succeeds.
 
 Simultaneous calls share one check. If the caller that runs the check is cancelled, the next one starts a new check.
 
@@ -647,7 +649,7 @@ if endpoint.config().supports_websocket {
 
 1. **Immediate Blocking:** When the circuit breaker opens, requests are rejected immediately without attempting to contact the upstream. This returns `UpstreamError::CircuitBreakerOpen`.
 
-2. **Health Check Interaction:** Health checks respect the circuit breaker state. If the circuit is open, `health_check()` immediately marks the endpoint as unhealthy without sending a request.
+2. **Health Check Interaction:** Health checks respect the circuit breaker state. If the circuit is open, `health_check()` returns `false` without sending a request. The health of the endpoint stays the same, so that it can be tested by the next request as soon as the timeout is over.
 
 3. **Recovery:** The circuit breaker automatically attempts recovery after `circuit_breaker_timeout_seconds`. The next request will test if the upstream has recovered (half-open state).
 

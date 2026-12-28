@@ -65,6 +65,12 @@ impl AlertManager {
         }
     }
 
+    /// Returns `true` if the last changes of the rules apply, but could not be written to the file.
+    #[must_use]
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.storage.as_ref().is_some_and(|storage| storage.is_outdated())
+    }
+
     // ========== Rule Management ==========
 
     /// Adds a new alert rule.
