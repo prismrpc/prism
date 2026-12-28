@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+* `prism-server --version` prints the version. It used to start the server
+
 ## [Released]
 
 ## [Version 0.6.0](https://github.com/prismrpc/prism/releases/tag/v0.6.0)
