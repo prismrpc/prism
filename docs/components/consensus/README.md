@@ -118,6 +118,9 @@ pub struct ConsensusConfig {
 
     /// Consensus timeout in seconds (default: 10)
     pub timeout_seconds: u64,
+
+    /// Whether upstreams only have to agree on the hash of a block (default: false)
+    pub compare_hashes: bool,
 }
 ```
 
@@ -132,6 +135,7 @@ pub struct ConsensusConfig {
 - **methods**: `["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts", "eth_getTransactionByHash", "eth_getTransactionReceipt", "eth_getLogs"]`
 - **disagreement_penalty**: 10.0 (any value above 0 turns penalties on)
 - **timeout_seconds**: 10 seconds
+- **compare_hashes**: `false`
 
 ### TOML Configuration Examples
 
@@ -291,6 +295,8 @@ Total: 350ms (slowest upstream)
 | max_count = 5 | 5x | 5000 req/s |
 
 If upstreams fail or do not agree, further ones are asked, so the load can be higher for a while.
+
+With `compare_hashes = true`, only one upstream sends blocks with full transactions and the receipts of a block, and the others confirm the hash. See [`compare_hashes`](./configuration.md#compare_hashes-bool).
 
 **Important**: Load increase is per consensus-enabled method. If only 20% of requests use consensus methods, actual impact is lower.
 

@@ -79,7 +79,8 @@ AppConfig (Root)
 │   ├── low_participants_behavior
 │   ├── methods: Vec<String>
 │   ├── disagreement_penalty
-│   └── timeout_seconds
+│   ├── timeout_seconds
+│   └── compare_hashes
 ├── verification: VerificationConfig
 │   ├── enabled
 │   ├── strict
@@ -476,6 +477,7 @@ Configuration for consensus validation across multiple upstreams.
 - `disagreement_penalty: f64` - Score penalty for disagreeing upstreams (default: 10.0)
 - `timeout_seconds: u64` - Consensus operation timeout (default: 10)
 - `ignore_fields: HashMap<String, Vec<String>>` - Fields of the result that are not compared, for each method (default: empty). Prism always ignores a few fields that only some client software returns, such as `blockTimestamp` in logs
+- `compare_hashes: bool` - For blocks with full transactions and the receipts of a block, one upstream sends the content, and the others only confirm the hash of the block. Needs `enabled = true` in `[verification]` (default: false)
 
 **Default Methods List** (Lines 83-91 in `crates/prism-core/src/upstream/consensus/config.rs`):
 ```rust

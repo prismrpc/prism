@@ -23,8 +23,12 @@ use crate::{
     },
     utils::BlockParameter,
 };
+use alloy_primitives::B256;
+use lru::LruCache;
+use parking_lot::Mutex;
 use std::{
     collections::HashMap,
+    num::NonZeroUsize,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -115,7 +119,13 @@ pub struct ConsensusEngine {
     misbehavior_tracker: Option<Arc<MisbehaviorTracker>>,
     /// Semaphore for limiting concurrent consensus operations (backpressure)
     query_semaphore: Arc<Semaphore>,
+    /// The hashes of blocks that enough upstreams have confirmed, by their number. Only blocks
+    /// that are too old for a reorg
+    agreed_blocks: Mutex<LruCache<u64, B256>>,
 }
+
+/// For how many blocks it is remembered that upstreams agree on them.
+const AGREED_BLOCKS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 /// Blocks up to this far below the chain tip are so new that a correct upstream may not have them
 /// yet.
@@ -316,7 +326,12 @@ impl ConsensusEngine {
 
         let query_semaphore = Arc::new(Semaphore::new(config.max_concurrent_queries));
 
-        Self { config: Arc::new(RwLock::new(config)), misbehavior_tracker, query_semaphore }
+        Self {
+            config: Arc::new(RwLock::new(config)),
+            misbehavior_tracker,
+            query_semaphore,
+            agreed_blocks: Mutex::new(LruCache::new(AGREED_BLOCKS)),
+        }
     }
 
     /// Returns whether consensus is enabled.
@@ -368,6 +383,23 @@ impl ConsensusEngine {
     /// Returns a copy of the current configuration.
     pub async fn get_config(&self) -> ConsensusConfig {
         self.config.read().await.clone()
+    }
+
+    /// Returns the hash of an older block that enough upstreams have confirmed before.
+    pub(crate) fn agreed_block(&self, number: u64) -> Option<B256> {
+        self.agreed_blocks.lock().get(&number).copied()
+    }
+
+    /// Remembers that enough upstreams have confirmed this block, unless a reorg could replace it.
+    pub(crate) fn remember_agreed_block(&self, number: u64, hash: B256, tip: u64) {
+        if number.saturating_add(FORK_DEPTH) <= tip {
+            self.agreed_blocks.lock().put(number, hash);
+        }
+    }
+
+    /// Counts a request for which enough upstreams have confirmed the hash of the block.
+    pub(crate) fn record_agreement(method: &str) {
+        record_consensus_query(method, Outcome::Agreed.as_str());
     }
 
     /// Forgets the disputes of an upstream that was removed or replaced.

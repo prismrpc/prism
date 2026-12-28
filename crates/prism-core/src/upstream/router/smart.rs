@@ -103,12 +103,18 @@ impl SmartRouter {
 
     /// Routes using consensus validation.
     ///
+    /// If the configuration allows it, the upstreams only have to agree on the hash of a block, see
+    /// `agree_on_hash`.
+    ///
     /// The newest block is the newest one that `min_count` upstreams have, see
     /// `with_newest_agreed_block`.
     async fn route_with_consensus(
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
+        if let Some(response) = Self::agree_on_hash(request, ctx).await {
+            return Ok(response);
+        }
         let agreed = Self::ask_for_consensus(request, &[], ctx).await?;
         let agreed = Self::with_newest_agreed_block(request, agreed, ctx).await;
         for upstream_name in &agreed.upstreams {
@@ -513,7 +519,7 @@ impl SmartRouter {
     }
 
     /// Like [`Self::send_to_upstream`], but also says what was compared with the hash.
-    async fn send_and_check(
+    pub(super) async fn send_and_check(
         upstream: &Arc<UpstreamEndpoint>,
         request: &JsonRpcRequest,
         ctx: &RoutingContext,

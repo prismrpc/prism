@@ -23,6 +23,7 @@ pub struct ConsensusConfig {
     pub disagreement_penalty: f64,
     pub timeout_seconds: u64,
     pub ignore_fields: HashMap<String, Vec<String>>,
+    pub compare_hashes: bool,
     // and others
 }
 ```
@@ -687,6 +688,35 @@ If answers only differ in such a field, the client gets the one of the first ups
 | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, `eth_getTransactionByHash` or `eth_getTransactionReceipt` | Answers to this method are not cached, because other methods use the same data |
 
 The differences that Prism always ignores have no such effect.
+
+---
+
+### `compare_hashes: bool`
+
+**Default**: `false`
+
+Blocks with full transactions and the receipts of a block are large, and without this setting several upstreams send the same ones. But the hash of a block covers them. With this setting, one upstream sends the content, and Prism [compares it with the hash](../verification/README.md). The others only confirm this hash, with a request for the block without its transactions.
+
+| Request | One upstream sends | Others |
+|---------|--------------------|--------|
+| `eth_getBlockByNumber` with full transactions | The block | `min_count - 1` upstreams confirm the hash, at the same time |
+| `eth_getBlockByHash` with full transactions | The block | Nobody is asked, because the client already names the hash |
+| `eth_getBlockReceipts` | The receipts. Prism has to know the block with its transactions already | As for the block |
+
+Nobody is asked for the hash either
+
+- if the [light client](../light-client/README.md) has proven the block, or
+- if enough upstreams have confirmed it before, and the block is at least 12 below the chain tip. Newer ones can be replaced by a reorg.
+
+**Content that the hash covers is never accepted if the comparison of whole answers would refuse it.** If an upstream fails, names another hash, or sends something that does not match or cannot be checked, whole answers are compared as without the setting. This also applies to
+
+- all other requests: tags such as `latest`, blocks without full transactions, single transactions and receipts, logs
+- chains whose hashes Prism cannot calculate, see [Chains](../verification/README.md#chains)
+- methods in `ignore_fields`, and `failure_behavior = "ReturnError"`
+
+The exception are the few fields that Prism cannot calculate: `size`, `totalDifficulty`, `blobGasPrice`, and `contractAddress` if the creation of the contract failed. They come from one upstream. If a field that Prism can calculate is wrong or missing, for example `effectiveGasPrice`, whole answers are compared. See [what is not checked](../verification/README.md#what-it-does-not-tell).
+
+It needs `enabled = true` in `[verification]`, which is the default. In `rpc_consensus_queries_total`, these requests count as `agreed`.
 
 ---
 
