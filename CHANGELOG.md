@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+* With `logs = true` in `[verification]`, the answer to `eth_getLogs` could contain logs from two chains for a short time after a reorg: for some blocks those of the old chain, and for others those of the new one. This happened if some of the blocks were still in the cache, or if the providers did not agree yet. Now Prism makes sure that each block follows the one before it, and requests the ones that do not fit again. Without a reorg, this needs no additional requests. Without `logs = true`, one provider answers for all new blocks, so this did not happen
+
 ## [Released]
 
 ## [Version 0.5.0](https://github.com/prismrpc/prism/releases/tag/v0.5.0)

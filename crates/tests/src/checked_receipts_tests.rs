@@ -15,7 +15,10 @@ use prism_core::{
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
-    sync::{Arc, LazyLock, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, LazyLock, Mutex,
+    },
 };
 
 const RECEIPT: &str = "eth_getTransactionReceipt";
@@ -34,35 +37,64 @@ fn hex(number: u64) -> String {
     format!("{number:#x}")
 }
 
-/// The block with this number, with full transactions, and its receipts. All of them have the same
+/// The first block that providers can have.
+const FIRST: u64 = 90;
+
+/// From this block on, there is a second chain.
+const FORK: u64 = 192;
+
+/// The blocks with full transactions and their receipts, on both chains. All of them have the same
 /// transactions, except for every fifth one, which is empty.
+static CHAINS: LazyLock<[Vec<(Value, Value)>; 2]> = LazyLock::new(|| [chain(false), chain(true)]);
+
+fn chain(is_fork: bool) -> Vec<(Value, Value)> {
+    let mut parent = json!(format_hash32(&[1; 32]));
+    let blocks = (FIRST..=TIP).map(|number| {
+        let (mut block, mut receipts) = (TEMPLATE["block"].clone(), TEMPLATE["receipts"].clone());
+        block["number"] = json!(hex(number));
+        block["parentHash"] = parent.clone();
+        if is_fork && number >= FORK {
+            block["extraData"] = json!("0x12");
+        }
+        if number % 5 == 0 {
+            let empty = "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421";
+            block["transactionsRoot"] = json!(empty);
+            block["receiptsRoot"] = json!(empty);
+            block["logsBloom"] = json!(format!("0x{}", "00".repeat(256)));
+            block["transactions"] = json!([]);
+            receipts = json!([]);
+        }
+        let hash = format_hash32(&block_hash(&block).unwrap());
+        let set = |item: &mut Value| {
+            item["blockHash"] = json!(hash);
+            item["blockNumber"] = json!(hex(number));
+        };
+        block["hash"] = json!(hash);
+        parent = json!(hash);
+        block["transactions"].as_array_mut().unwrap().iter_mut().for_each(set);
+        for receipt in receipts.as_array_mut().unwrap() {
+            set(receipt);
+            receipt["logs"].as_array_mut().unwrap().iter_mut().for_each(set);
+        }
+        (block, receipts)
+    });
+    blocks.collect()
+}
+
+fn data_on(is_fork: bool, number: u64) -> (Value, Value) {
+    CHAINS[usize::from(is_fork)][usize::try_from(number - FIRST).unwrap()].clone()
+}
+
 fn data(number: u64) -> (Value, Value) {
-    let (mut block, mut receipts) = (TEMPLATE["block"].clone(), TEMPLATE["receipts"].clone());
-    block["number"] = json!(hex(number));
-    if number % 5 == 0 {
-        let empty = "0x56e81f171bcc55a6ff8345e692c0f86e5b48e01b996cadc001622fb5e363b421";
-        block["transactionsRoot"] = json!(empty);
-        block["receiptsRoot"] = json!(empty);
-        block["logsBloom"] = json!(format!("0x{}", "00".repeat(256)));
-        block["transactions"] = json!([]);
-        receipts = json!([]);
-    }
-    let hash = format_hash32(&block_hash(&block).unwrap());
-    let set = |item: &mut Value| {
-        item["blockHash"] = json!(hash);
-        item["blockNumber"] = json!(hex(number));
-    };
-    block["hash"] = json!(hash);
-    block["transactions"].as_array_mut().unwrap().iter_mut().for_each(set);
-    for receipt in receipts.as_array_mut().unwrap() {
-        set(receipt);
-        receipt["logs"].as_array_mut().unwrap().iter_mut().for_each(set);
-    }
-    (block, receipts)
+    data_on(false, number)
 }
 
 fn logs_of(number: u64) -> Vec<Value> {
-    let receipts = data(number).1;
+    logs_on(false, number)
+}
+
+fn logs_on(is_fork: bool, number: u64) -> Vec<Value> {
+    let receipts = data_on(is_fork, number).1;
     let receipts = receipts.as_array().unwrap().iter();
     receipts
         .flat_map(|receipt| receipt["logs"].as_array().unwrap().clone())
@@ -79,27 +111,34 @@ fn receipt() -> Value {
     all.find(|receipt| receipt["logs"][0].is_object()).unwrap().clone()
 }
 
-fn answer(request: &Value) -> Value {
+/// Says for a block number if the provider has the block of the second chain.
+type HasFork = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+fn answer(request: &Value, has_fork: &HasFork) -> Value {
     let params = &request["params"];
-    let number = || {
-        let param = &params[0];
-        let param = param.get("blockHash").unwrap_or(param).as_str().unwrap();
-        let find = |number: &u64| data(*number).0["hash"] == param;
-        if param.len() == 66 {
-            (BLOCK - 5..=BLOCK + 5).find(find).unwrap()
-        } else {
-            // For a tag, the newest one
-            param
-                .strip_prefix("0x")
-                .map_or(TIP, |digits| u64::from_str_radix(digits, 16).unwrap())
+    let read = |text: &str| u64::from_str_radix(text.strip_prefix("0x").unwrap(), 16).unwrap();
+    let find = || {
+        let param = params[0].get("blockHash").unwrap_or(&params[0]);
+        let text = param.as_str().unwrap();
+        if text.len() == 66 {
+            let mut all = CHAINS.iter().flatten();
+            return all.find(|(block, _)| block["hash"] == *param).cloned();
         }
+        // For a tag, the newest one
+        let number = if text.starts_with("0x") {
+            read(text)
+        } else {
+            TIP
+        };
+        (FIRST..=TIP).contains(&number).then(|| data_on(has_fork(number), number))
     };
     match request["method"].as_str().unwrap() {
-        "eth_getBlockByNumber" | ALL_RECEIPTS if number() > TIP => Value::Null,
         "eth_blockNumber" => json!(hex(TIP)),
         RECEIPT if params[0] == receipt()["transactionHash"] => receipt(),
         "eth_getBlockByNumber" | "eth_getBlockByHash" => {
-            let mut block = data(number()).0;
+            let Some((mut block, _)) = find() else {
+                return Value::Null;
+            };
             if params[1] == false {
                 for transaction in block["transactions"].as_array_mut().unwrap() {
                     *transaction = transaction["hash"].take();
@@ -107,8 +146,17 @@ fn answer(request: &Value) -> Value {
             }
             block
         }
-        ALL_RECEIPTS => data(number()).1,
-        // Tests that look at the content only use this if it is wrong
+        ALL_RECEIPTS => find().map_or(Value::Null, |(_, receipts)| receipts),
+        // Near the second chain, the right ones. Other tests only use them if they are wrong
+        LOGS if params[0]["address"].is_null() &&
+            read(params[0]["toBlock"].as_str().unwrap()) >= FORK =>
+        {
+            let range = read(params[0]["fromBlock"].as_str().unwrap())..=
+                read(params[0]["toBlock"].as_str().unwrap()).min(TIP);
+            // One answer is always from one chain
+            let is_fork = has_fork(*range.end());
+            range.flat_map(|number| logs_on(is_fork, number)).collect()
+        }
         LOGS => json!([{"address": "unchecked"}]),
         _ => Value::Null,
     }
@@ -127,14 +175,19 @@ struct Setup {
 
 impl Setup {
     async fn new(config: VerificationConfig, providers: &[Change]) -> Self {
+        let same_chain = |change: &Change| (*change, Arc::new(|_| false) as HasFork);
+        Self::with_forks(config, providers.iter().map(same_chain).collect()).await
+    }
+
+    async fn with_forks(config: VerificationConfig, providers: Vec<(Change, HasFork)>) -> Self {
         let state = Arc::new(ChainState::new());
         let _ = state.update_tip_simple(TIP).await;
         let cache = CacheManager::new(&CacheManagerConfig::default(), state.clone()).unwrap();
         let builder = UpstreamManagerBuilder::new().verification_config(config);
         let upstreams = Arc::new(builder.chain_state(state).build().unwrap());
         let requests = Arc::<Mutex<BTreeMap<String, usize>>>::default();
-        for (index, change) in providers.iter().enumerate() {
-            let url = Self::start(*change, Arc::clone(&requests)).await;
+        for (index, (change, has_fork)) in providers.into_iter().enumerate() {
+            let url = Self::start(change, has_fork, Arc::clone(&requests)).await;
             upstreams.add_upstream(UpstreamConfig {
                 name: format!("provider-{index}").into(),
                 url,
@@ -156,10 +209,14 @@ impl Setup {
         Self { engine, upstreams, requests }
     }
 
-    async fn start(change: Change, requests: Arc<Mutex<BTreeMap<String, usize>>>) -> String {
+    async fn start(
+        change: Change,
+        has_fork: HasFork,
+        requests: Arc<Mutex<BTreeMap<String, usize>>>,
+    ) -> String {
         let respond = move |Json(request): Json<Value>| {
             let method = request["method"].as_str().unwrap().to_string();
-            let mut result = answer(&request);
+            let mut result = answer(&request, &has_fork);
             change(&method, &mut result);
             *requests.lock().unwrap().entry(method).or_default() += 1;
             async move { Json(json!({"jsonrpc": "2.0", "id": request["id"], "result": result})) }
@@ -500,4 +557,118 @@ async fn test_a_receipt_in_another_form_is_not_wrong() {
         assert_same(&setup.receipt().await.unwrap(), &receipt());
         assert!(!setup.is_avoided(0));
     }
+}
+
+/// Checks that all logs are from one chain and none is missing. Returns which chain it is.
+fn chain_of(logs: &Value, blocks: std::ops::RangeInclusive<u64>) -> Result<bool, String> {
+    let position = |log: &Value| (log["blockHash"].clone(), log["logIndex"].clone());
+    let found: Vec<_> = logs.as_array().unwrap().iter().map(position).collect();
+    for is_fork in [false, true] {
+        let expected = blocks.clone().flat_map(|number| logs_on(is_fork, number));
+        if found == expected.map(|log| position(&log)).collect::<Vec<_>>() {
+            return Ok(is_fork);
+        }
+    }
+    let mut mixed = Vec::new();
+    for number in blocks {
+        for is_fork in [false, true] {
+            let hash = &data_on(is_fork, number).0["hash"];
+            let count = found.iter().filter(|(block, _)| block == hash).count();
+            if count > 0 && (number >= FORK || !is_fork) {
+                mixed.push(format!("{number}{} {count}", if is_fork { "B" } else { "A" }));
+            }
+        }
+    }
+    Err(mixed.join(", "))
+}
+
+const RANGE: std::ops::RangeInclusive<u64> = 188..=199;
+
+fn range() -> Value {
+    json!({"fromBlock": hex(*RANGE.start()), "toBlock": hex(*RANGE.end())})
+}
+
+#[tokio::test]
+async fn test_logs_are_from_one_chain_if_a_reorg_happens_during_the_request() {
+    for config in [with_logs(), VerificationConfig::default()] {
+        // Prism gets the blocks up to 195 before the reorg
+        let has_fork: HasFork = Arc::new(|number| number > 195);
+        let setup = Setup::with_forks(config.clone(), vec![(honest, has_fork)]).await;
+        let logs = setup.logs(range()).await.unwrap();
+        assert_eq!(chain_of(&logs, RANGE), Ok(true), "{config:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_logs_are_from_one_chain_if_old_blocks_are_cached() {
+    for config in [with_logs(), VerificationConfig::default()] {
+        let switched = Arc::new(AtomicBool::new(false));
+        let has_fork: HasFork = {
+            let switched = Arc::clone(&switched);
+            Arc::new(move |_| switched.load(Ordering::SeqCst))
+        };
+        let setup = Setup::with_forks(config.clone(), vec![(honest, has_fork)]).await;
+        let first = json!({"fromBlock": hex(188), "toBlock": hex(194)});
+        assert_eq!(chain_of(&setup.logs(first).await.unwrap(), 188..=194), Ok(false));
+        switched.store(true, Ordering::SeqCst);
+        let logs = setup.logs(range()).await.unwrap();
+        assert_eq!(chain_of(&logs, RANGE), Ok(true), "{config:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_logs_are_from_one_chain_if_providers_have_different_ones() {
+    for config in [with_logs(), VerificationConfig::default()] {
+        // The first one does not have all of the blocks
+        let incomplete: Change = |method, result| {
+            if method == "eth_getBlockByNumber" && result["number"] == hex(197) {
+                *result = Value::Null;
+            }
+        };
+        let providers: Vec<(Change, HasFork)> =
+            vec![(incomplete, Arc::new(|_| false)), (honest, Arc::new(|_| true))];
+        let setup = Setup::with_forks(config.clone(), providers).await;
+        let logs = setup.logs(range()).await.unwrap();
+        assert!(chain_of(&logs, RANGE).is_ok(), "{:?} {config:?}", chain_of(&logs, RANGE));
+    }
+}
+
+#[tokio::test]
+async fn test_logs_are_from_one_chain_if_only_the_last_block_is_old() {
+    let has_fork: HasFork = Arc::new(|number| number != 199);
+    let setup = Setup::with_forks(with_logs(), vec![(honest, has_fork)]).await;
+    // Providers still know replaced blocks by their hash
+    let logs = setup.logs(range()).await.unwrap();
+    assert_eq!(chain_of(&logs, RANGE), Ok(false));
+    assert!(!setup.take_requests().contains_key(LOGS));
+}
+
+#[tokio::test]
+async fn test_one_provider_is_asked_if_nobody_has_the_other_blocks_of_a_chain() {
+    let without_hashes: Change = |method, result| {
+        if method == "eth_getBlockByHash" {
+            *result = Value::Null;
+        }
+    };
+    let has_fork: HasFork = Arc::new(|number| number > 195);
+    let setup = Setup::with_forks(with_logs(), vec![(without_hashes, has_fork)]).await;
+    let logs = setup.logs(range()).await.unwrap();
+    assert_eq!(chain_of(&logs, RANGE), Ok(true));
+    assert_eq!(setup.take_requests()[LOGS], 1);
+}
+
+#[tokio::test]
+async fn test_a_reorg_only_costs_requests_for_the_replaced_blocks() {
+    let count = |requests: BTreeMap<String, usize>| requests.values().sum::<usize>();
+    let setup = Setup::new(with_logs(), &[honest]).await;
+    setup.logs(range()).await.unwrap();
+    let requests = setup.take_requests();
+    assert!(!requests.contains_key("eth_getBlockByHash"));
+    let without_reorg = count(requests);
+
+    let has_fork: HasFork = Arc::new(|number| number > 195);
+    let setup = Setup::with_forks(with_logs(), vec![(honest, has_fork)]).await;
+    setup.logs(range()).await.unwrap();
+    // Header, block and receipts of 192 to 194, and only the header of 195, which is empty
+    assert_eq!(count(setup.take_requests()), without_reorg + 10);
 }

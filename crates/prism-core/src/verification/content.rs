@@ -29,6 +29,7 @@ const MIN_PARALLEL_SENDERS: usize = 16;
 #[derive(Debug, Clone, Copy)]
 pub(super) struct KnownBlock {
     pub(super) number: u64,
+    pub(super) parent: B256,
     timestamp: u64,
     base_fee: Option<u64>,
     receipts_root: B256,
@@ -39,6 +40,7 @@ impl KnownBlock {
     fn new(header: &Header) -> Self {
         Self {
             number: header.number,
+            parent: header.parent_hash,
             timestamp: header.timestamp,
             base_fee: header.base_fee_per_gas,
             receipts_root: header.receipts_root,
