@@ -6,7 +6,7 @@ import { Status, type Tone } from "@/components/status"
 import { api } from "@/lib/api"
 import { clock, count, date, plural } from "@/lib/format"
 import { useAction } from "@/lib/queries"
-import type { LogEntry, LogFilter } from "@/lib/types"
+import type { LogEntry, LogFilter, LogPosition } from "@/lib/types"
 
 const PAGE_SIZE = 100
 const TONES: Record<string, Tone> = { error: "bad", warn: "warn" }
@@ -47,9 +47,11 @@ export function Logs() {
   const logs = useInfiniteQuery({
     queryKey: ["logs", deferred],
     queryFn: ({ pageParam }) => api.logs(deferred, pageParam, PAGE_SIZE),
-    initialPageParam: 0,
-    getNextPageParam: (last, pages) => (last.hasMore ? pages.length * PAGE_SIZE : undefined),
+    initialPageParam: { offset: 0 } as LogPosition,
+    getNextPageParam: (last, pages) => (last.hasMore ? { offset: pages.length * PAGE_SIZE, to: pages[0].entries[0]?.timestamp } : undefined),
     refetchInterval: isLive ? 5_000 : false,
+    refetchOnWindowFocus: isLive,
+    refetchOnReconnect: isLive,
   })
   const download = useAction({
     run: () => api.exportLogs(filter),

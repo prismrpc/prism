@@ -1,4 +1,5 @@
 import { Link } from "react-router"
+import { Ago } from "@/components/ago"
 import { Bars, CacheBand, CacheShare, methodBars } from "@/components/charts"
 import { HistoryHint } from "@/components/history-hint"
 import { Figures, Loaded, PageHeader, Section } from "@/components/page"
@@ -6,7 +7,7 @@ import { ProviderTable } from "@/components/provider-table"
 import { RangePicker } from "@/components/range-picker"
 import { SeverityStatus } from "@/components/status"
 import { api } from "@/lib/api"
-import { ago, count, milliseconds, RANGE_NAMES, uptime } from "@/lib/format"
+import { count, milliseconds, RANGE_NAMES, uptime } from "@/lib/format"
 import { describeCalls, summarize } from "@/lib/providers"
 import { useAlerts, useHistory, useKpis, useProviders, useStatus, useTimeRange } from "@/lib/queries"
 import type { Kpi } from "@/lib/types"
@@ -22,7 +23,9 @@ export function Overview() {
   const hitRate = useHistory("hit-rate", api.cacheHitRate, range)
   const methods = useHistory("methods", api.methods, range)
 
+  // In a time without requests that the cache could answer, Prometheus still knows the others
   const hasHistory = hitRate.data?.source === "prometheus"
+  const hasMethodHistory = methods.data?.source === "prometheus"
   const hasRequests = kpis.data ? figure(kpis.data, "total-requests") > 0 : true
   const open = alerts.data?.filter((alert) => alert.status !== "resolved") ?? []
 
@@ -30,7 +33,7 @@ export function Overview() {
     <>
       <PageHeader
         title={providers.data ? summarize(providers.data) : "Overview"}
-        actions={hasHistory && <RangePicker value={range} onChange={setRange} />}
+        actions={(hasHistory || hasMethodHistory) && <RangePicker value={range} onChange={setRange} />}
       >
         {status.data && (
           <p>
@@ -43,13 +46,13 @@ export function Overview() {
       <section aria-label="Cache">
         {hitRate.data === undefined || !hasRequests ? (
           <div className="px-gutter">
-            <Loaded query={hitRate}>{() => <p>No requests yet. Point an app at Prism, and this shows how many of them the cache answers.</p>}</Loaded>
+            <Loaded query={hitRate}>{() => <p>No requests yet. Point an app at Prism, and this shows how much the cache answers.</p>}</Loaded>
           </div>
         ) : hasHistory ? (
           <CacheBand points={hitRate.data.data} range={range} />
         ) : (
           <CacheShare point={hitRate.data.data[0]}>
-            since Prism started. <HistoryHint metrics={hitRate.data} />
+            of the requests for blocks, transactions, receipts and logs since Prism started. <HistoryHint metrics={hitRate.data} />
           </CacheShare>
         )}
       </section>
@@ -59,7 +62,7 @@ export function Overview() {
           {(data) => (
             <Figures
               items={[
-                { label: "Requests received", value: count(figure(data, "total-requests")), note: "Without rejected and cancelled ones" },
+                { label: "Requests received", value: count(figure(data, "total-requests")), note: "Without rejected ones" },
                 {
                   label: "Calls sent to providers",
                   value: count(figure(data, "upstream-calls")),
@@ -79,7 +82,7 @@ export function Overview() {
       </Section>
 
       <div className="grid lg:grid-cols-2">
-        <Section title="Requested methods" intro={hasHistory ? `In the last ${range === "1h" ? "hour" : RANGE_NAMES[range]}` : "Since Prism started"}>
+        <Section title="Requested methods" intro={hasMethodHistory ? `In the last ${range === "1h" ? "hour" : RANGE_NAMES[range]}` : "Since Prism started"}>
           <Loaded query={methods}>{(data) => <Bars isCode items={methodBars(data.data)} empty="No requests in this time." />}</Loaded>
         </Section>
         <Section
@@ -98,7 +101,7 @@ export function Overview() {
                     <li key={alert.id} className="grid gap-x-6 border-b py-3 sm:grid-cols-[6.5rem_1fr_auto]">
                       <SeverityStatus severity={alert.severity} />
                       <span className="wrap-anywhere">{alert.message}</span>
-                      <span className="text-muted">{ago(alert.created_at)}</span>
+                      <span className="text-muted"><Ago time={alert.created_at} /></span>
                     </li>
                   ))}
                 </ul>

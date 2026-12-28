@@ -16,8 +16,8 @@ use crate::admin::{audit, AdminState};
 use prism_core::{
     auth::AuthenticatedKey,
     config::{
-        escape_variables, AdminConfig, AuthConfig, CacheConfig, HealthCheckConfig, LoggingConfig,
-        MetricsConfig, ServerConfig, UpstreamProvider, UpstreamsConfig,
+        escape_variables, AdminConfig, AppConfig, AuthConfig, CacheConfig, HealthCheckConfig,
+        LoggingConfig, MetricsConfig, ServerConfig, UpstreamProvider, UpstreamsConfig,
     },
     light_client::LightClientConfig,
     upstream::{ConsensusConfig, DynamicUpstreamConfig, HedgeConfig, ScoringConfig},
@@ -106,7 +106,7 @@ impl ConfigExport {
     /// * `include_secrets` - Whether to include credentials in URLs and the admin token
     /// * `dynamic_only` - Whether to export only dynamic upstreams
     fn from_app_config(
-        app_config: &prism_core::config::AppConfig,
+        app_config: &AppConfig,
         dynamic_upstreams: Vec<DynamicUpstreamConfig>,
         include_secrets: bool,
         dynamic_only: bool,
@@ -255,9 +255,19 @@ pub async fn export_config(
     let dynamic_registry = state.proxy_engine.get_upstream_manager().get_dynamic_registry();
     let dynamic_upstreams = dynamic_registry.list_all();
 
+    // Weights can be changed without a restart
+    let mut config = AppConfig::clone(&state.config);
+    for upstream in state.proxy_engine.get_upstream_manager().get_all_upstreams().iter() {
+        let mut providers = config.upstreams.providers.iter_mut();
+        if let Some(provider) = providers.find(|provider| *provider.name == *upstream.config().name)
+        {
+            provider.weight = upstream.weight();
+        }
+    }
+
     // Build the merged config
     let mut config_export = ConfigExport::from_app_config(
-        &state.config,
+        &config,
         dynamic_upstreams,
         query.include_secrets,
         query.dynamic_only,
@@ -379,7 +389,6 @@ mod tests {
         body::Body,
         extract::{FromRequest, Request},
     };
-    use prism_core::config::AppConfig;
 
     #[test]
     fn test_export_accepts_both_spellings_of_its_parameters() {

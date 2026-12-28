@@ -91,7 +91,7 @@ export function Settings() {
 
       <Section
         title="Config file"
-        intro="The settings in use, together with the providers you added here. API keys and tokens are masked."
+        intro="The settings in use, together with the providers you added here, unless they are turned off. API keys and tokens are masked."
         actions={
           <>
             <button type="button" className="row-action" disabled={showConfig.isPending} onClick={() => (config === null ? showConfig.mutate() : setConfig(null))}>

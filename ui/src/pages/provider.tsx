@@ -1,13 +1,14 @@
 import { useQuery } from "@tanstack/react-query"
 import { useState } from "react"
 import { Link, useParams } from "react-router"
+import { Ago } from "@/components/ago"
 import { Bars, LineChart, methodBars } from "@/components/charts"
 import { Facts, Figures, Loaded, PageHeader, Section, TableScroll } from "@/components/page"
 import { DeleteProvider, EditProvider } from "@/components/provider-dialogs"
 import { RangePicker } from "@/components/range-picker"
 import { ProviderStatus } from "@/components/status"
-import { api } from "@/lib/api"
-import { ago, clock, count, duration, milliseconds, percent } from "@/lib/format"
+import { api, ApiError } from "@/lib/api"
+import { clock, count, duration, milliseconds, percent } from "@/lib/format"
 import { PERCENTILES } from "@/lib/percentiles"
 import { isFromConfigFile } from "@/lib/providers"
 import { useAction, useHistory, useTimeRange } from "@/lib/queries"
@@ -22,7 +23,12 @@ function Checks({ entries }: { entries: HealthEntry[] }) {
     <>
       <p className="mb-4">
         {failed ? `${count(failed)} of the last ${count(entries.length)} failed.` : `The last ${count(entries.length)} all succeeded.`}
-        {lastFailure && ` ${ago(lastFailure.timestamp)}: ${lastFailure.error ?? "no reason given"}.`}
+        {lastFailure && (
+          <>
+            {" "}
+            <Ago time={lastFailure.timestamp} />: {lastFailure.error ?? "no reason given"}.
+          </>
+        )}
       </p>
       <ol aria-label="Checks, oldest first" className="flex h-24 max-w-2xl items-end gap-0.5">
         {[...entries].reverse().map((entry) => {
@@ -100,7 +106,11 @@ function Actions({ provider, breakerIsClosed }: { provider: Provider; breakerIsC
     done: (result) => (result.success ? `${provider.name} answered in ${milliseconds(result.latency ?? 0)}` : `${provider.name} did not answer`),
     refresh,
   })
-  const reset = useAction({ run: () => api.resetBreaker(provider.id), done: `${provider.name} gets requests again`, refresh })
+  const reset = useAction({
+    run: () => api.resetBreaker(provider.id),
+    done: ({ healthy }) => (healthy ? `${provider.name} gets requests again` : `${provider.name} still does not answer, so it gets no requests`),
+    refresh,
+  })
   const toggle = useAction({
     run: () => api.updateProvider(provider.id, { enabled: !provider.enabled }),
     done: `${provider.name} is turned ${provider.enabled ? "off" : "on"}`,
@@ -151,9 +161,21 @@ export function ProviderPage() {
   const latency = useHistory(`latency-${id}`, (r) => api.providerLatency(id, r), range, isUsed)
   const methods = useHistory(`methods-${id}`, (r) => api.providerMethods(id, r), range, isUsed)
 
+  // Someone can delete it while this page is open
+  const isGone = query.error instanceof ApiError && query.error.status === 404
+  if (isGone) {
+    return (
+      <PageHeader title="Provider not found">
+        It was deleted, or this address is wrong.{" "}
+        <Link to="/providers" className="text-link">
+          All providers
+        </Link>
+      </PageHeader>
+    )
+  }
   if (!provider) {
     return (
-      <PageHeader title={query.isError ? "Provider not found" : "Provider"}>
+      <PageHeader title="Provider">
         <Loaded query={query}>{() => null}</Loaded>{" "}
         <Link to="/providers" className="text-link">
           All providers
@@ -181,9 +203,16 @@ export function ProviderPage() {
             <ProviderStatus provider={provider} />
           </span>
           <span className="code">{provider.url}</span>
+          {provider.wsUrl && <span className="code">{provider.wsUrl}</span>}
           {isFromConfigFile(provider) && <span>From the config file</span>}
         </div>
       </PageHeader>
+
+      {query.error && (
+        <div className="px-gutter">
+          <Loaded query={query}>{() => null}</Loaded>
+        </div>
+      )}
 
       {!provider.enabled ? (
         <>
