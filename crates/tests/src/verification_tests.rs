@@ -520,12 +520,21 @@ fn strict() -> UpstreamManagerBuilder {
     builder().verification_config(config)
 }
 
+/// Asks a second provider if the first one is slow, after the default delay.
+fn with_hedging() -> UpstreamManagerBuilder {
+    builder().hedge_config(HedgeConfig { enabled: true, ..HedgeConfig::default() })
+}
+
 /// The three ways to select a provider without consensus.
+///
+/// Tests count the requests, so a slow machine must not cause a hedged one.
 fn strategies() -> [UpstreamManagerBuilder; 3] {
+    let (enabled, min_delay_ms, max_delay_ms) = (true, 5000, 5000);
+    let hedging = HedgeConfig { enabled, min_delay_ms, max_delay_ms, ..HedgeConfig::default() };
     [
         builder(),
         builder().scoring_config(ScoringConfig { enabled: true, ..ScoringConfig::default() }),
-        builder().hedge_config(HedgeConfig { enabled: true, ..HedgeConfig::default() }),
+        builder().hedge_config(hedging),
     ]
 }
 
@@ -1167,8 +1176,8 @@ async fn test_two_others_are_asked_after_earlier_failures() {
 /// The first provider is still working on the request when the second one sends a wrong answer.
 #[tokio::test]
 async fn test_a_slow_provider_is_not_asked_twice() {
-    let [_, _, hedging] = strategies();
-    let setup = Setup::new(Chain::Ethereum, &[Slow(700, &Honest), Changes(wrong)], hedging).await;
+    let behaviors = [Slow(700, &Honest), Changes(wrong)];
+    let setup = Setup::new(Chain::Ethereum, &behaviors, with_hedging()).await;
     for _ in 0..20 {
         setup.upstreams.get_hedge_executor().record_latency("provider-0", 10);
     }
@@ -1455,11 +1464,11 @@ const CHAINS: [Chain; 5] = [
 const STRATEGIES: [&str; 4] = ["time", "score", "hedging", "consensus"];
 
 fn builder_for(strategy: &str) -> UpstreamManagerBuilder {
-    let [time, score, hedging] = strategies();
+    let [time, score, _] = strategies();
     match strategy {
         "time" => time,
         "score" => score,
-        "hedging" => hedging,
+        "hedging" => with_hedging(),
         _ => with_consensus(),
     }
 }
