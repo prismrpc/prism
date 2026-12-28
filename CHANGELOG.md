@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Released]
+
+## [Version 0.5.0](https://github.com/prismrpc/prism/releases/tag/v0.5.0)
+
 ### Added
 * Optional light client for Ethereum mainnet. It proves which blocks are part of the chain, with the signatures of Ethereum's validators, and Prism compares the blocks, transactions and block receipts of all providers with them. A provider can then no longer invent a block, or return one that was replaced, once the block is proven. This takes about 12 seconds for a new block. When it starts, it also proves the blocks of the last 27 hours. If the block of a provider is not the proven one, other providers are asked. For finalized blocks, the client gets an error if none has the right one. It is a part of Prism, so there is no other program to run. It needs a beacon node, by default a public one, and a new version of Prism for each hard fork. `eth_call` is not proven, and balances, single receipts and logs only with the settings below. Turn it on with `enabled = true` in the new section `[light_client]`. See [light client](docs/components/light-client/README.md)
 * Balances, nonces, contract code and storage can be proven as well, with `state_proofs = true` in `[verification]` and the light client. Prism then requests them with `eth_getProof`, and checks the proof against a proven block. A wrong value is never used. If no provider has a proof, the request is answered as before. `latest` is the newest proven block then, about 12 to 24 seconds behind. See [state proofs](docs/components/light-client/README.md#state-proofs)
@@ -20,8 +24,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 * New blocks were sometimes not loaded in advance, because a provider announces a block over WebSocket a moment before all of its servers have it. The log then said that the provider returned another block. Prism now asks again for up to four seconds
-
-## [Released]
 
 ## [Version 0.4.0](https://github.com/prismrpc/prism/releases/tag/v0.4.0)
 
