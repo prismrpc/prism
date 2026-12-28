@@ -171,9 +171,9 @@ command = "cargo"
 args = ["run", "--bin", "cli", "--", "config", "show"]
 
 [tasks.cli-config-generate]
-description = "Generate sample configuration"
+description = "Generate sample configuration in config/sample.toml"
 command = "cargo"
-args = ["run", "--bin", "cli", "--", "config", "generate", "--force"]
+args = ["run", "--bin", "cli", "--", "config", "generate", "--output", "config/sample.toml", "--force"]
 
 [tasks.cli-test-upstreams]
 description = "Test configured upstream connections"

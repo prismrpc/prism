@@ -85,7 +85,8 @@ services:
       - monitoring
     restart: unless-stopped
     ports:
-      - "9091:9090"
+      # Only for this machine, because it has no login. Docker opens ports also if ufw blocks them
+      - "127.0.0.1:9091:9090"
     volumes:
       - ../deploy/prometheus/prometheus.prod.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus-data:/prometheus
@@ -93,7 +94,6 @@ services:
       - '--config.file=/etc/prometheus/prometheus.yml'
       - '--storage.tsdb.path=/prometheus'
       - '--storage.tsdb.retention.time=30d'
-      - '--web.enable-lifecycle'
     networks:
       - prism-network
     depends_on:
@@ -110,13 +110,15 @@ services:
       - monitoring
     restart: unless-stopped
     ports:
-      - "3001:3000"
+      # Only for this machine. Use an SSH tunnel or a reverse proxy with TLS for others
+      - "127.0.0.1:3001:3000"
     volumes:
       - grafana-data:/var/lib/grafana
       - ../deploy/grafana/provisioning:/etc/grafana/provisioning:ro
       - ../deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_USER:-admin}
+      # Only used when Grafana starts for the first time
       - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
       - GF_USERS_ALLOW_SIGN_UP=false
       - PROMETHEUS_URL=http://prometheus:9090
