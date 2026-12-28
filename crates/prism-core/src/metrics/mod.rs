@@ -1508,12 +1508,12 @@ requests{upstream="gone"} 7
         assert_eq!((summary.total_requests, summary.total_cache_hits), (60_000, 1));
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn test_requests_that_nobody_waited_for() {
+    #[test]
+    fn test_requests_that_nobody_waited_for() {
         let collector = MetricsCollector::new().unwrap();
         for (seconds, expected) in [(2, 0), (4, 1)] {
-            let running = collector.start_request("eth_call");
-            tokio::time::advance(Duration::from_secs(seconds)).await;
+            let mut running = collector.start_request("eth_call");
+            running.start -= Duration::from_secs(seconds);
             drop(running);
             let RequestTotals { requests, failed, .. } = collector.request_totals();
             assert_eq!((requests, failed), (expected, expected), "after {seconds} s");
