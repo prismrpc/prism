@@ -380,7 +380,7 @@ Configuration for multi-factor upstream performance scoring.
 - `error_rate: f64` - Weight for error rate factor (default: 4.0)
 - `throttle_rate: f64` - Weight for throttle/rate-limit factor (default: 3.0)
 - `block_head_lag: f64` - Weight for block lag factor (default: 2.0)
-- `total_requests: f64` - Weight for load balancing factor (default: 1.0)
+- `total_requests: f64` - Has no effect at the moment (default: 1.0)
 
 **Default Implementation** (Lines 143-174 in `crates/prism-core/src/upstream/scoring.rs`):
 ```rust

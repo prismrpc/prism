@@ -23,7 +23,6 @@ Hedging is automatically used by all handlers when enabled in configuration:
 
 **Key Method**: All handlers use `UpstreamManager::send_request_auto()` which delegates to the router (SmartRouter by default). The router automatically selects hedging when:
 - Hedging is enabled (`hedging.enabled = true`)
-- Scoring is disabled (hedging has lower priority than scoring)
 - Method does not require consensus (consensus has highest priority)
 
 To enable hedging, set `hedging.enabled = true` in your configuration. No code changes required - the router handles strategy selection automatically. See [Upstream Router documentation](./upstream_router.md) for routing priority details.
@@ -123,7 +122,7 @@ PRISM__HEDGING__MAX_PARALLEL=3
 
 **Behavior:**
 1. Delegates to `router.route()` which implements routing strategy selection
-2. Router checks: consensus (if method requires) → scoring (if enabled) → hedging (if enabled and scoring disabled) → simple (fallback)
+2. Router checks: consensus (if method requires) → hedging (if enabled) → simple (fallback). Scoring selects the upstreams in both cases if it is enabled
 3. If hedging is selected, router uses `HedgeExecutor::execute_hedged()` internally
 4. If all upstreams are unhealthy and `unhealthy_behavior.enabled` is true, retries with exponential backoff
 
@@ -133,7 +132,7 @@ PRISM__HEDGING__MAX_PARALLEL=3
 let response = upstream_manager.send_request_auto(&request).await?;
 ```
 
-**Note**: Hedging is now implemented in the router (`SmartRouter::route_with_hedge()`). The router automatically selects hedging when it's enabled and scoring is disabled. See [Upstream Router documentation](./upstream_router.md) for details.
+**Note**: Hedging is now implemented in the router (`SmartRouter::route_with_hedge()`). The router automatically selects hedging when it's enabled. See [Upstream Router documentation](./upstream_router.md) for details.
 
 ---
 
@@ -377,11 +376,11 @@ Hedging is automatically selected by the router when enabled. Use `send_request_
 
 ```rust
 // Recommended: Automatic selection based on config
-// Router will select hedging if enabled and scoring is disabled
+// Router will select hedging if enabled
 let response = manager.send_request_auto(&request).await?;
 ```
 
-**Note**: All handlers in Prism use `send_request_auto()` for consistency and automatic optimization. The router handles strategy selection (consensus → scoring → hedging → simple) based on configuration.
+**Note**: All handlers in Prism use `send_request_auto()` for consistency and automatic optimization. The router handles strategy selection (consensus → hedging → simple, with or without scoring) based on configuration.
 
 ## Performance Characteristics
 
@@ -430,7 +429,7 @@ The `HedgeExecutor` is integrated into the router system:
 - **Primary Method**: `send_request_auto()` (lines 216-234) - Delegates to router which selects hedging when appropriate
 - **Router Method**: `SmartRouter::route_with_hedge()` - Implements hedged request execution
 - **Config Update**: `update_hedge_config()` - Runtime configuration updates (via `HedgeExecutor`)
-- **Priority**: Hedging is selected when enabled and scoring is disabled (priority 3 in router cascade)
+- **Priority**: Hedging is selected when enabled, also together with scoring
 
 ### ProxyEngine
 

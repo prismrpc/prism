@@ -604,6 +604,28 @@ async fn backup_is_asked_after_the_longest_delay_if_no_latency_is_known() {
 }
 
 #[tokio::test]
+async fn backup_is_also_asked_with_scoring() {
+    for scoring in [false, true] {
+        let (a, b) = (Provider::start(Answer::Hang).await, Provider::start(ok()).await);
+        let manager = manager(&[&a, &b]);
+        manager.update_scoring_config(ScoringConfig { enabled: scoring, ..Default::default() });
+        manager.update_hedge_config(HedgeConfig { max_delay_ms: 200, ..HedgeConfig::default() });
+        // The first one has the best score and the best response time
+        for (name, latency) in [("a", 1), ("b", 9000)] {
+            (0..20).for_each(|_| manager.record_scoring_success(name, latency));
+        }
+        manager.update_scoring_config(ScoringConfig {
+            enabled: scoring,
+            top_n: 1,
+            ..Default::default()
+        });
+
+        assert_eq!(served_by(&manager.send_request_auto(&call()).await), "b");
+        assert_eq!((a.requests(), b.requests()), (1, 1), "scoring: {scoring}");
+    }
+}
+
+#[tokio::test]
 async fn provider_that_hangs_is_avoided_if_the_client_gives_up() {
     for (patience, expected) in [(300, "a"), (3200, "b")] {
         let (a, b) = (Provider::start(Answer::Hang).await, Provider::start(ok()).await);

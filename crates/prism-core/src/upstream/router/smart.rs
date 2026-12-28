@@ -37,11 +37,9 @@ const SECOND_OPINION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Smart router that automatically selects the best routing strategy.
 ///
-/// Implements the current `send_request_auto()` logic with priority:
-/// 1. Consensus (if required for this method)
-/// 2. Scoring-based selection (if enabled)
-/// 3. Hedged requests (if enabled and scoring disabled)
-/// 4. Response-time-aware selection (fallback)
+/// With consensus for this method, several upstreams are asked. Otherwise one is asked first,
+/// selected by score if scoring is enabled, or else by response time. With hedging, another one is
+/// asked in the same order if it takes too long.
 ///
 /// Without consensus, a request that fails because of the upstream is sent to the next one, and one
 /// more upstream is asked if the first one does not have the block, transaction or receipt. If the
@@ -757,10 +755,9 @@ impl SmartRouter {
             return Self::route_with_consensus(request, ctx).await;
         }
 
-        // Priority 2 and 4: By score if scoring is enabled, or else by response time.
-        // Priority 3: Hedging, which is not used together with scoring.
-        let hedge = !ctx.scoring_engine.is_enabled() && ctx.hedger.get_config().enabled;
-        let response = if hedge {
+        // Otherwise one upstream is asked first, selected by score if scoring is enabled, or else
+        // by response time. With hedging, another one is asked if it takes too long
+        let response = if ctx.hedger.get_config().enabled {
             Self::route_with_hedge(request, ctx).await?
         } else {
             Self::route_with_failover(request, ctx).await?
@@ -888,9 +885,9 @@ mod priority_tests {
     }
 
     #[tokio::test]
-    async fn test_priority_2_scoring_enabled_takes_precedence_over_hedging() {
-        // When consensus is not required but scoring is enabled,
-        // scoring should be used even if hedging is also enabled
+    async fn test_scoring_and_hedging_can_both_be_enabled() {
+        // When consensus is not required, scoring selects the upstream, and hedging asks another
+        // one if it takes too long
         let ctx = create_routing_context(
             false,  // consensus disabled
             vec![], // no consensus methods
@@ -906,9 +903,7 @@ mod priority_tests {
             !ctx.consensus_engine.requires_consensus("eth_blockNumber").await,
             "Method should not require consensus"
         );
-
-        // Since scoring is enabled, it should take priority over hedging
-        // (This is verified by the SmartRouter.route() implementation)
+        assert!(ctx.hedger.get_config().enabled, "Hedging should be enabled");
     }
 
     #[tokio::test]
@@ -983,15 +978,16 @@ mod priority_tests {
             assert!(ctx.consensus_engine.requires_consensus("eth_getLogs").await);
         }
 
-        // Test case: Consensus disabled, Scoring + Hedging enabled → Scoring wins
+        // Test case: Consensus disabled, Scoring + Hedging enabled → Both are used
         {
             let ctx = create_routing_context(
                 false,
                 vec![],
                 true, // scoring enabled
-                true, // hedging also enabled but lower priority
+                true, // hedging also enabled
             );
             assert!(ctx.scoring_engine.is_enabled());
+            assert!(ctx.hedger.get_config().enabled);
         }
 
         // Test case: Consensus + Scoring disabled, Hedging enabled → Hedging wins

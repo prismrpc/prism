@@ -24,6 +24,15 @@ This approach is inspired by eRPC's scoring methodology, adapting it for Prism's
 - **Block Explorers**: Stale nodes show outdated transaction status
 - **Trading Bots**: Throttled upstreams miss arbitrage opportunities
 
+### When to Use It
+
+Scoring is off by default. Without it, Prism sends requests to the provider with the best response time, and avoids one for a few seconds after a rate limit. Scoring spreads requests over the best `top_n` providers:
+
+- It helps if no single provider can take all requests, because of rate limits. Then far fewer requests run into these limits
+- If one provider is enough, the fastest one alone gives slightly faster answers
+
+Hedging works together with scoring, which then also selects the backup.
+
 ### How Scoring Works
 
 The scoring engine tracks multiple performance factors per upstream and combines them into a composite score:
@@ -32,7 +41,7 @@ The scoring engine tracks multiple performance factors per upstream and combines
 2. **Error Rate Factor** (weight: 4.0): Percentage of failed requests (non-throttle errors)
 3. **Throttle Rate Factor** (weight: 3.0): Percentage of HTTP 429 / rate limit responses
 4. **Block Lag Factor** (weight: 2.0): Blocks behind the chain tip
-5. **Load Factor** (weight: 1.0): Total requests (for load balancing)
+5. **Load Factor** (weight: 1.0): Has no effect at the moment
 
 **Composite Score Formula**:
 ```

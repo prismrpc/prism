@@ -58,7 +58,7 @@ use crate::{
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
-use tracing::{error, info, warn};
+use tracing::{error, warn};
 pub use variables::escape as escape_variables;
 
 /// HTTP server configuration settings.
@@ -785,9 +785,6 @@ impl AppConfig {
         self.hedging.validate()?;
         self.scoring.validate()?;
         self.consensus.validate()?;
-        if self.hedging.enabled && self.scoring.enabled {
-            info!("hedging is not used, because scoring is enabled and has priority");
-        }
         if self.consensus.enabled && self.upstreams.providers.len() < self.consensus.min_count {
             warn!(
                 providers = self.upstreams.providers.len(),
