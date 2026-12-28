@@ -56,6 +56,13 @@ impl RequestedBlock {
     }
 }
 
+/// What was known before the receipts of a block were requested. It limits what may be cached.
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiptsFetch {
+    snapshot: CacheSnapshot,
+    safe_block: u64,
+}
+
 /// Handler for block-related RPC methods.
 ///
 /// Provides caching and upstream forwarding for `eth_getBlockByNumber`, `eth_getBlockByHash` and
@@ -235,20 +242,39 @@ impl BlocksHandler {
         debug!(?block, "block receipts cache miss, fetching from upstream");
         self.ctx.metrics_collector.record_cache_miss("eth_getBlockReceipts");
 
-        let cache_manager = &self.ctx.cache_manager;
-        let snapshot = cache_manager.log_cache.snapshot();
-        let safe_block = cache_manager.log_cache.safe_block(cache_manager.get_current_tip());
-        let response = self.ctx.forward_to_upstream(&request).await?;
-
-        if let Some(receipts) = response.result.as_ref().and_then(Value::as_array) {
-            if self.ctx.may_cache(response.agreement, CachedData::Receipts).await {
-                let with_logs = self.ctx.may_cache(response.agreement, CachedData::Logs).await;
-                let safe_block = with_logs.then_some(safe_block);
-                self.cache_receipts_from_response(receipts, block, snapshot, safe_block).await;
-            }
-        }
-
+        let (response, started) = self.fetch_receipts(&request).await?;
+        self.cache_receipts(&response, block, started).await;
         Ok(response)
+    }
+
+    /// Requests the receipts of a block, without using or changing the cache.
+    pub(crate) async fn fetch_receipts(
+        &self,
+        request: &JsonRpcRequest,
+    ) -> Result<(JsonRpcResponse, ReceiptsFetch), ProxyError> {
+        let cache_manager = &self.ctx.cache_manager;
+        let started = ReceiptsFetch {
+            snapshot: cache_manager.log_cache.snapshot(),
+            safe_block: cache_manager.log_cache.safe_block(cache_manager.get_current_tip()),
+        };
+        Ok((self.ctx.forward_to_upstream(request).await?, started))
+    }
+
+    /// Caches the answer to [`Self::fetch_receipts`], as far as consensus allows it.
+    pub(crate) async fn cache_receipts(
+        &self,
+        response: &JsonRpcResponse,
+        block: RequestedBlock,
+        ReceiptsFetch { snapshot, safe_block }: ReceiptsFetch,
+    ) {
+        let Some(receipts) = response.result.as_ref().and_then(Value::as_array) else {
+            return;
+        };
+        if self.ctx.may_cache(response.agreement, CachedData::Receipts).await {
+            let with_logs = self.ctx.may_cache(response.agreement, CachedData::Logs).await;
+            let safe_block = with_logs.then_some(safe_block);
+            self.cache_receipts_from_response(receipts, block, snapshot, safe_block).await;
+        }
     }
 
     /// Builds the list of all receipts of a block, or returns `None` if one of them is missing.

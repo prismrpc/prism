@@ -12,7 +12,7 @@
 use super::{
     engine::SharedContext,
     errors::ProxyError,
-    handlers::{BlocksHandler, RequestedBlock},
+    handlers::{BlocksHandler, ReceiptsFetch, RequestedBlock},
 };
 use crate::{
     cache::reorg_manager::Head,
@@ -161,11 +161,47 @@ impl CheckedReceipts {
         let Value::Array(receipts) = result else {
             return Err(Failure::Unchecked);
         };
+        self.compare(hash, receipts).await
+    }
+
+    /// Compares receipts with the block that has this hash, and returns them again.
+    async fn compare(
+        &self,
+        hash: [u8; 32],
+        receipts: Vec<Value>,
+    ) -> Result<(ReceiptsMatch, Vec<Value>), Failure> {
         let upstreams = Arc::clone(&self.ctx.upstream_manager);
         let check = tokio::task::spawn_blocking(move || {
             (upstreams.verifier().compare_receipts(hash.into(), &receipts), receipts)
         });
         check.await.map_err(|_| Failure::Unchecked)
+    }
+
+    /// Requests the receipts of a block while the block itself is requested as well.
+    ///
+    /// Returns `None` if the block is known already, or if several providers have to agree on the
+    /// receipts. Then it is better to wait for the block.
+    async fn request_early(
+        &self,
+        block: RequestedBlock,
+    ) -> Option<(JsonRpcResponse, ReceiptsFetch)> {
+        const METHOD: &str = "eth_getBlockReceipts";
+        let RequestedBlock::Number(number) = block else {
+            return None;
+        };
+        let hash = self.known_hash(block);
+        if hash.is_some_and(|hash| self.verifier().number_of(hash.into(), true).is_some()) ||
+            self.ctx
+                .upstream_manager
+                .get_consensus_engine()
+                .requires_consensus(METHOD)
+                .await
+        {
+            return None;
+        }
+        let params = json!([format_hex_u64(number)]);
+        let request = JsonRpcRequest::new(METHOD, Some(params), json!(1));
+        self.blocks.fetch_receipts(&request).await.ok()
     }
 
     /// Returns all receipts of a block, after they were compared with its header and transactions.
@@ -174,7 +210,19 @@ impl CheckedReceipts {
         if let Some(Value::Array(receipts)) = self.blocks.receipts_from_cache(block) {
             return Ok(receipts);
         }
-        let (number, hash) = self.load_block(block, true).await?;
+        // Both requests at the same time save a round trip
+        let (loaded, early) = tokio::join!(self.load_block(block, true), self.request_early(block));
+        let (number, hash) = loaded?;
+        if let Some((response, started)) = early {
+            let receipts = response.result.as_ref().and_then(Value::as_array).cloned();
+            if let Some(receipts) = receipts {
+                if let (ReceiptsMatch::Yes, receipts) = self.compare(hash, receipts).await? {
+                    self.blocks.cache_receipts(&response, block, started).await;
+                    return Ok(receipts);
+                }
+            }
+            // Now that the block is known, the router asks other providers if they do not match
+        }
         let by_hash = json!({"blockHash": format_hash32(&hash)});
         let is_by_number = matches!(block, RequestedBlock::Number(_));
         let param = if is_by_number {
