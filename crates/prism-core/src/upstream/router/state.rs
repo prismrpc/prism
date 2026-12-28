@@ -15,6 +15,7 @@ use crate::{
     verification::{
         proven::{BlockId, ProvenBlocks},
         state::{is_code_of, AccountProof, ProofError},
+        Check,
     },
 };
 use alloy_primitives::{hex, Address, B256, U256};
@@ -249,7 +250,7 @@ impl SmartRouter {
                     upstream.record_proven_state();
                     // It was possible, so the others are certainly wrong
                     for other in &wrong {
-                        other.penalize_wrong_state(number);
+                        other.penalize_wrong(Check::State, number);
                     }
                     let mut response = JsonRpcResponse::success(result, Arc::clone(&request.id));
                     response.serving_upstream = Some(Arc::clone(name));
@@ -281,7 +282,7 @@ impl SmartRouter {
         let proven = ctx.load_balancer.answer_checks().verifier().proven_blocks();
         if proven.get(number).is_some_and(|proven| proven.is_final) {
             for other in &wrong {
-                other.penalize_wrong_state(number);
+                other.penalize_wrong(Check::State, number);
             }
         }
         Err(UpstreamError::NoMatchingAnswer(number))

@@ -53,8 +53,8 @@ impl SharedContext {
             upstream::errors::UpstreamError,
         };
 
-        // Without the box, the type of this future contains those of all routing strategies, which
-        // is too deep for the compiler
+        // Without this box and the one in `process_request`, the types of the futures contain each
+        // other, which is too deep for the compiler
         let response = self.upstream_manager.send_request_auto(request).boxed().await;
 
         match response {
@@ -177,7 +177,7 @@ impl ProxyEngine {
 
         // Record request metrics with timing
         let start = std::time::Instant::now();
-        let result = self.handle_request(request).await;
+        let result = self.handle_request(request).boxed().await;
         // Use try_into with saturating fallback to handle theoretical overflow
         // (as_millis returns u128, though overflow requires 213+ day duration)
         let latency_ms: u64 = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);

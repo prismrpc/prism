@@ -83,7 +83,10 @@ AppConfig (Root)
 ├── verification: VerificationConfig
 │   ├── enabled
 │   ├── strict
-│   └── state_proofs
+│   ├── state_proofs
+│   ├── receipts
+│   ├── logs
+│   └── max_log_blocks
 └── light_client: LightClientConfig
     ├── enabled
     ├── beacon_urls: Vec<String>
@@ -602,6 +605,9 @@ PRISM__CONSENSUS__TIMEOUT_SECONDS=10
 - `enabled: bool` - Check blocks, transactions and the receipts of a block against the block hash (default: true)
 - `strict: bool` - Return an error if no provider has an answer that matches. Only for chains that calculate their hashes like Ethereum (default: false)
 - `state_proofs: bool` - Request balances, nonces, code and storage with a proof. Needs `enabled = true` in `[light_client]`, otherwise Prism does not start. See [State Proofs](../light-client/README.md#state-proofs) (default: false)
+- `receipts: bool` - Compare single receipts with their block. See [Single Receipts and Logs](../verification/README.md#single-receipts-and-logs) (default: false)
+- `logs: bool` - Take the logs for `eth_getLogs` from the receipts of the blocks (default: false)
+- `max_log_blocks: u64` - For more blocks than this in one request, the logs are not checked (default: 100)
 
 If an answer does not match, up to two other providers are asked. If none of them has one that matches, the client gets one that does not, which is not cached. The exception is content that is certainly wrong, because another provider had content that matches the same hash: this is an error. With `strict`, the client gets an error instead of any answer that does not match, also if there is only one provider. Answers that Prism cannot check are still used. See [Verification](../verification/README.md) for what is covered and what is not.
 
@@ -610,6 +616,9 @@ If an answer does not match, up to two other providers are asked. If none of the
 enabled = true
 strict = false
 state_proofs = false
+receipts = false
+logs = false
+max_log_blocks = 100
 ```
 
 ### LightClientConfig

@@ -11,7 +11,8 @@ use crate::{
     metrics::record_answer_check,
     types::{Agreement, JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
     verification::{
-        Check, Mismatch, Outcome, PartOutcome, Parts, Reason, Report, Requested, Verified, Verifier,
+        Check, Mismatch, Outcome, PartOutcome, Parts, Reason, ReceiptsMatch, Report, Requested,
+        Verified, Verifier,
     },
 };
 use alloy_primitives::B256;
@@ -364,14 +365,29 @@ impl AnswerCheck {
         record_answer_check(&self.upstream, Check::State.as_str(), outcome.as_str());
     }
 
-    /// Penalizes the upstream, because the state that it sent for this block is certainly wrong.
-    pub(super) fn penalize_wrong_state(&self, block: u64) {
+    /// Returns the receipts of this block again, unless only those may be cached that were compared
+    /// completely, and these were not.
+    pub(super) async fn cacheable_receipts(&self, block: B256, receipts: Value) -> Option<Value> {
+        let verifier = Arc::clone(&self.shared.verifier);
+        if !verifier.caches_only_checked_receipts() {
+            return Some(receipts);
+        }
+        let check = tokio::task::spawn_blocking(move || {
+            let result = verifier.compare_receipts(block, receipts.as_array()?);
+            (result == ReceiptsMatch::Yes).then_some(receipts)
+        });
+        check.await.ok().flatten()
+    }
+
+    /// Penalizes the upstream, because what it sent for this block is certainly wrong.
+    pub(super) fn penalize_wrong(&self, check: Check, block: u64) {
         tracing::warn!(
             upstream = %self.upstream,
             block,
-            "provider sent the state of an account that does not match the proven block"
+            check = check.as_str(),
+            "provider sent content that does not match the block"
         );
-        self.shared.punish(Check::State, &self.upstream, &self.consequences);
+        self.shared.punish(check, &self.upstream, &self.consequences);
     }
 
     /// Returns the answer, or [`UpstreamError::HashMismatch`] if it does not match its hash.

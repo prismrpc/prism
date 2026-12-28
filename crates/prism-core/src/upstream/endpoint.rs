@@ -276,9 +276,9 @@ impl UpstreamEndpoint {
         self.answer_check.record_state(false);
     }
 
-    /// Lets this upstream be asked last for a while, because this state is certainly wrong.
-    pub(super) fn penalize_wrong_state(&self, block: u64) {
-        self.answer_check.penalize_wrong_state(block);
+    /// Lets this upstream be asked last for a while, because what it sent is certainly wrong.
+    pub(crate) fn penalize_wrong(&self, check: crate::verification::Check, block: u64) {
+        self.answer_check.penalize_wrong(check, block);
     }
 
     /// Counts an error of a request that a client caused. Health checks are not counted.

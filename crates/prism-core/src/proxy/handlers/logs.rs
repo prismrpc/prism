@@ -12,7 +12,7 @@ use crate::{
         log_cache::CacheSnapshot,
         types::{LogFilter, LogId, LogRecord},
     },
-    proxy::engine::SharedContext,
+    proxy::{checked::CheckedReceipts, engine::SharedContext},
     types::{
         Agreement, CacheStatus, JsonRpcError, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW,
     },
@@ -56,13 +56,14 @@ struct FetchLimits {
 /// Uses concurrent fetching for missing ranges to minimize latency.
 pub struct LogsHandler {
     ctx: Arc<SharedContext>,
+    checked: CheckedReceipts,
 }
 
 impl LogsHandler {
     /// Creates a new `LogsHandler` instance with shared context.
     #[must_use]
     pub fn new(ctx: Arc<SharedContext>) -> Self {
-        Self { ctx }
+        Self { checked: CheckedReceipts::new(Arc::clone(&ctx)), ctx }
     }
 
     /// Handles `eth_getLogs` requests with advanced cache strategies.
@@ -83,8 +84,11 @@ impl LogsHandler {
         // `LogFilter` cannot hold block tags, a block hash or a list of addresses. Using the
         // cache would mix up the logs of this filter with those of a broader one.
         if !is_exact_log_filter(params) {
-            debug!("eth_getLogs filter not supported by the cache, forwarding to upstream");
+            debug!("eth_getLogs filter not supported by the cache");
             self.record_cache_miss();
+            if let Some(logs) = self.checked.find_logs(&request).await? {
+                return Ok(Self::checked_response(logs, &request));
+            }
             return self.ctx.forward_to_upstream(&request).await;
         }
 
@@ -113,6 +117,15 @@ impl LogsHandler {
         log_records_with_ids
             .retain(|(log_id, _)| !Self::is_in_ranges(log_id.block_number, &missing_ranges));
 
+        if !missing_ranges.is_empty() {
+            let started = self.start_fetch();
+            if let Some(logs) = self.checked.find_logs(&request).await? {
+                self.record_cache_miss();
+                self.cache_checked_logs(&logs, &filter, started).await;
+                return Ok(Self::checked_response(logs, &request));
+            }
+        }
+
         match (log_records_with_ids.is_empty(), missing_ranges.is_empty()) {
             (false, true) => {
                 self.handle_full_cache_hit(log_records_with_ids, &request, &filter).await
@@ -133,6 +146,29 @@ impl LogsHandler {
                 .await
             }
             (true, false) => self.handle_cache_miss(&request, &filter).await,
+        }
+    }
+
+    /// Returns logs that were found in checked receipts.
+    fn checked_response(logs: Vec<serde_json::Value>, request: &JsonRpcRequest) -> JsonRpcResponse {
+        let mut response =
+            JsonRpcResponse::success(serde_json::Value::Array(logs), Arc::clone(&request.id));
+        response.cache_status = Some(CacheStatus::Miss);
+        response
+    }
+
+    /// Caches logs that were found in checked receipts, unless consensus needs an agreement.
+    async fn cache_checked_logs(
+        &self,
+        logs: &[serde_json::Value],
+        filter: &LogFilter,
+        started: FetchStart,
+    ) {
+        if self.ctx.may_cache(None, CachedData::Logs).await {
+            let safe_block = self.ctx.cache_manager.log_cache.safe_block(started.tip);
+            let reached = filter.to_block;
+            let limits = FetchLimits { reached, coverable: safe_block.min(reached) };
+            self.cache_logs_from_response(logs, filter, limits, started.snapshot).await;
         }
     }
 
@@ -214,15 +250,18 @@ impl LogsHandler {
         }
     }
 
-    /// Returns the limits of a response, or `None` if it must not be cached: because consensus does
-    /// not allow it, or because it is unknown which blocks the upstream has.
+    /// Returns the limits of a response, or `None` if it must not be cached: because only checked
+    /// logs are wanted, because consensus does not allow it, or because it is unknown which blocks
+    /// the upstream has.
     async fn fetch_limits(
         &self,
         started: FetchStart,
         agreement: Option<Agreement>,
         serving_upstream: Option<&str>,
     ) -> Option<FetchLimits> {
-        if !self.ctx.may_cache(agreement, CachedData::Logs).await {
+        if self.ctx.upstream_manager.verifier().caches_only_checked_receipts() ||
+            !self.ctx.may_cache(agreement, CachedData::Logs).await
+        {
             return None;
         }
         let reached = match agreement {

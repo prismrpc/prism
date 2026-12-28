@@ -851,10 +851,7 @@ impl WebSocketHandler {
         };
         let mut wrong_receipts = None;
         if let Some((receipts, snapshot)) = receipts {
-            let requested = Requested::Receipts(RequestedBlock::Hash(head.hash.into()));
-            let receipts = serde_json::Value::Array(receipts);
-            let checked = Self::check_answer(answer_check, requested, receipts);
-            let checked = checked.await;
+            let checked = Self::check_receipts(answer_check, head, receipts).await;
             let receipts = checked.as_ref().ok().and_then(serde_json::Value::as_array);
             if let Some(receipts) = receipts.filter(|_| is_current()) {
                 let with_logs = may_cache(CachedData::Logs).await;
@@ -882,6 +879,23 @@ impl WebSocketHandler {
             "fully cached block via websocket"
         );
         Ok(())
+    }
+
+    /// Returns the receipts of a new block again, or an error if they do not match the block or
+    /// must not be cached.
+    async fn check_receipts(
+        check: Option<&AnswerCheck>,
+        head: Head,
+        receipts: Vec<serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let block = head.hash.into();
+        let requested = Requested::Receipts(RequestedBlock::Hash(block));
+        let receipts = Self::check_answer(check, requested, receipts.into()).await?;
+        let Some(check) = check else {
+            return Ok(receipts);
+        };
+        let receipts = check.cacheable_receipts(block, receipts).await;
+        receipts.ok_or_else(|| "the receipts cannot be checked completely".to_string())
     }
 
     /// Returns the answer again, or an error if it does not match its hash.
@@ -1360,6 +1374,27 @@ mod tests {
         let (cache_manager, _) = announce_to(Some(check), 1, 1, 0).await;
         assert!(cache_manager.get_header_by_number(100).is_none());
         assert_eq!(cache_manager.get_current_tip(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_receipts_that_cannot_be_checked_are_not_cached_if_all_have_to_be() {
+        let head = Head { number: 100, hash: word(1), parent_hash: None };
+        let receipts = vec![serde_json::json!({
+            "blockHash": format!("0x{:064x}", 1), "blockNumber": "0x64", "unknown": "0x1"
+        })];
+        for only_checked in [false, true] {
+            let config = crate::verification::VerificationConfig {
+                logs: only_checked,
+                ..Default::default()
+            };
+            let verifier = Arc::new(crate::verification::Verifier::new(&config));
+            let checks = Arc::new(crate::upstream::AnswerChecks::new(verifier));
+            let consequences = Consequences::new(Arc::default(), Arc::default());
+            let check = AnswerCheck::new(checks, &UpstreamConfig::default(), consequences);
+            let result =
+                WebSocketHandler::check_receipts(Some(&check), head, receipts.clone()).await;
+            assert_eq!(result.is_err(), only_checked, "{result:?}");
+        }
     }
 
     #[tokio::test]
