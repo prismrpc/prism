@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Released]
+
+## [Version 0.6.0](https://github.com/prismrpc/prism/releases/tag/v0.6.0)
+
+### Changed
+Most of this version fixes bugs. These changes can matter for your setup, with details below:
+* Outages of the providers have the HTTP status 502, 503 or 504, and not 400 anymore
+* Connections without a request are closed after 120 seconds. If a load balancer in front of Prism keeps them open for longer, set its limit below this
+* The answers of a batch together can have at most `max_response_size_mb`, 512 MB by default
+* In the admin API, a new `url` of a provider removes its old WebSocket URL, unless the request has a `wsUrl`. Adding or changing a provider also checks it, which takes up to 10 seconds
+* `prism-cli auth` uses the `database_url` of the configuration
+* In `docker/docker-compose.prod.yml`, Grafana and Prometheus only accept connections from the same machine
+* Alerts and charts for errors can go up, because failed requests that were missing in the metrics now count
+* The Linux binaries need glibc 2.28 instead of 2.38, so they run on older systems
+
 ### Fixed
 * With `logs = true` in `[verification]`, the answer to `eth_getLogs` could contain logs from two chains for a short time after a reorg: for some blocks those of the old chain, and for others those of the new one. This happened if some of the blocks were still in the cache, or if the providers did not agree yet. Now Prism makes sure that each block follows the one before it, and requests the ones that do not fit again. Without a reorg, this needs no additional requests. Without `logs = true`, one provider answers for all new blocks, so this did not happen
 * "Blocks behind" in the admin UI showed up to 5 blocks for providers that were not behind, because it compared the newest block with the last health check of the provider, which can be a minute ago. It now shows how far the provider was behind when it reported its block. The same applies to `blockLag` in the admin API
@@ -58,8 +73,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * The memory shown for the log cache only had its indexes, and not the logs, which need much more. The admin UI and API now show both. The maximum is gone, because all logs of the newest `retain_blocks` blocks are kept, however many there are
 * Charts for 7 days and longer only had 5 minutes of every hour, so they did not show what happened in the other 55. Each point is now the average since the one before
 * The hit rate of the block cache also counted Prism's own lookups for new blocks as misses, so it was far too low with few requests. Requests for full transactions counted as hits if only the block was cached. Now it only has what clients requested, and whether the cache could answer it
-
-## [Released]
 
 ## [Version 0.5.0](https://github.com/prismrpc/prism/releases/tag/v0.5.0)
 
