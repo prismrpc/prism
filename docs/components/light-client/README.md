@@ -71,7 +71,7 @@ enabled = true
 checkpoint = "0x..."   # Hash of a finalized block of the beacon chain
 ```
 
-This is the hash in the beacon chain, not the one that `eth_getBlockByNumber` returns. Block explorers such as [beaconcha.in](https://beaconcha.in) show it as the block root. It has to be the first block of an epoch, because beacon nodes only have the data for those. Do not use one that is older than two weeks, and set a new one before you restart Prism later: it is needed at every start.
+This is the hash in the beacon chain, not the one that `eth_getBlockByNumber` returns. Block explorers such as beaconcha.in show it as the block root. It has to be the first block of an epoch, because beacon nodes only have the data for those. Do not use one that is older than two weeks, and set a new one before you restart Prism later: it is needed at every start.
 
 ## Beacon Nodes
 
