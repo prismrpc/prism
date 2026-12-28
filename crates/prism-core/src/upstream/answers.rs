@@ -229,7 +229,16 @@ impl AnswerChecks {
                 Relation::None
             };
         }
-        let is_verified = answer.parts.contains(&(check, PartOutcome::Verified));
+        let has_verified = |check| answer.parts.contains(&(check, PartOutcome::Verified));
+        if has_verified(Check::Chain) {
+            // It is the proven block. After a reorg, a transaction can be in another one
+            let is_same_height = first.mismatch.block.is_some() &&
+                requested.block_in(result).map(|(number, _)| number) == first.mismatch.block;
+            if is_same_height || matches!(requested, Requested::Transaction(_)) {
+                return Relation::Replacement;
+            }
+        }
+        let is_verified = has_verified(check);
         if is_verified && (is_other_block || requested.hash_in(result) == Some(subject)) {
             return Relation::Replacement;
         }
@@ -333,6 +342,11 @@ impl AnswerCheck {
 
     pub(super) fn shared(&self) -> &AnswerChecks {
         &self.shared
+    }
+
+    /// Returns `true` if the light client has proven another block for this number.
+    pub(super) fn has_other_proven_block(&self, number: u64, hash: [u8; 32]) -> bool {
+        self.shared.verifier.proven_blocks().has_other((number, hash.into()))
     }
 
     /// Returns the answer, or [`UpstreamError::HashMismatch`] if it does not match its hash.

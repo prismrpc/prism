@@ -606,6 +606,16 @@ impl WebSocketHandler {
         };
         // Before the tip moves, so that requests for the new block find an upstream
         self.height.fetch_max(head.number, Ordering::Relaxed);
+        let is_other = |check: &AnswerCheck| check.has_other_proven_block(head.number, head.hash);
+        if self.answer_check.as_ref().is_some_and(is_other) {
+            // If it was replaced after that, the next block shows this
+            tracing::debug!(
+                block_number = head.number,
+                upstream = %self.config.name,
+                "another block is proven for this height, ignoring the announced one"
+            );
+            return Some(head.number);
+        }
         Self::process_head(head, cache_manager, reorg_manager, &self.config.name).await;
 
         if !reorg_manager.validate_block_hash(head.number, head.hash) {
@@ -954,6 +964,7 @@ impl WebSocketHandler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::upstream::answers::Consequences;
 
     /// Programs that use the library do not have to choose a provider for rustls.
     #[tokio::test]
@@ -1100,6 +1111,17 @@ mod tests {
     /// Announces block 100 with the hash `announced`, while the provider returns the block and the
     /// receipts with the hash `returned`.
     async fn announce_block(announced: u8, returned: u8) -> (Arc<CacheManager>, Arc<ReorgManager>) {
+        let (cache_manager, reorg_manager) = announce_to(None, announced, returned).await;
+        // The tip is updated at once, the block is fetched in the background
+        assert_eq!(cache_manager.get_current_tip(), 100);
+        (cache_manager, reorg_manager)
+    }
+
+    async fn announce_to(
+        answer_check: Option<AnswerCheck>,
+        announced: u8,
+        returned: u8,
+    ) -> (Arc<CacheManager>, Arc<ReorgManager>) {
         let hash = |number: u8| format!("0x{number:064x}");
         let zero = hash(0);
         let block = serde_json::json!({
@@ -1140,6 +1162,7 @@ mod tests {
         ));
         let mut handler = create_test_handler(None);
         handler.config.url = server.url();
+        handler.answer_check = answer_check;
         let notification = serde_json::json!({
             "jsonrpc": "2.0", "method": "eth_subscription",
             "params": {"subscription": "0x1", "result": {
@@ -1155,8 +1178,6 @@ mod tests {
             )
             .await;
 
-        // The tip is updated at once, the block is fetched in the background
-        assert_eq!(cache_manager.get_current_tip(), 100);
         for _ in 0..50 {
             if cache_manager.get_header_by_number(100).is_some() {
                 break;
@@ -1171,6 +1192,22 @@ mod tests {
         let (cache_manager, reorg_manager) = announce_block(1, 1).await;
         assert_eq!(cache_manager.get_header_by_number(100).unwrap().hash, word(1));
         assert_eq!(reorg_manager.get_current_head_hash(), word(1));
+    }
+
+    #[tokio::test]
+    async fn test_announced_block_is_ignored_if_another_one_is_proven() {
+        let checks = Arc::new(crate::upstream::AnswerChecks::default());
+        checks.verifier().proven_blocks().finalize((99, word(1).into())).unwrap();
+        checks
+            .verifier()
+            .proven_blocks()
+            .add_head((100, word(3).into()), word(1).into());
+        let consequences = Consequences::new(Arc::default(), Arc::default());
+        let config = UpstreamConfig::default();
+        let check = AnswerCheck::new(checks, &config, consequences);
+        let (cache_manager, _) = announce_to(Some(check), 1, 1).await;
+        assert!(cache_manager.get_header_by_number(100).is_none());
+        assert_eq!(cache_manager.get_current_tip(), 0);
     }
 
     #[tokio::test]

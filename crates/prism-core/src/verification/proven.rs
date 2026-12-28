@@ -10,6 +10,14 @@ const MAX_BLOCKS: usize = 50_000;
 /// A block by its number and hash.
 pub(crate) type BlockId = (u64, B256);
 
+/// What is known about the block with a certain number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Proven {
+    pub(crate) hash: B256,
+    /// Whether it can never be replaced
+    pub(crate) is_final: bool,
+}
+
 /// The new blocks contradict a finalized one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Contradiction;
@@ -45,13 +53,21 @@ impl Blocks {
 }
 
 impl ProvenBlocks {
-    pub(crate) fn hash(&self, number: u64) -> Option<B256> {
-        self.0.read().hashes.get(&number).copied()
+    /// Returns the proven block with this number.
+    pub(crate) fn get(&self, number: u64) -> Option<Proven> {
+        let blocks = self.0.read();
+        let hash = *blocks.hashes.get(&number)?;
+        Some(Proven { hash, is_final: number <= blocks.finalized })
     }
 
-    /// Returns `true` if a block with this number is proven and cannot be replaced anymore.
-    pub(crate) fn is_final(&self, number: u64) -> bool {
-        self.0.read().is_final(number)
+    /// Returns `true` if this block is proven.
+    pub(crate) fn contains(&self, (number, hash): BlockId) -> bool {
+        self.get(number).is_some_and(|proven| proven.hash == hash)
+    }
+
+    /// Returns `true` if another block is proven for this number.
+    pub(crate) fn has_other(&self, (number, hash): BlockId) -> bool {
+        self.get(number).is_some_and(|proven| proven.hash != hash)
     }
 
     /// Returns the newest finalized block.
@@ -157,6 +173,16 @@ impl ProvenBlocks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl ProvenBlocks {
+        pub(crate) fn hash(&self, number: u64) -> Option<B256> {
+            self.get(number).map(|proven| proven.hash)
+        }
+
+        pub(crate) fn is_final(&self, number: u64) -> bool {
+            self.get(number).is_some_and(|proven| proven.is_final)
+        }
+    }
 
     fn block(number: u64, chain: u8) -> BlockId {
         let mut hash = B256::repeat_byte(chain);

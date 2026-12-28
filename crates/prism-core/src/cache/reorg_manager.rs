@@ -523,8 +523,18 @@ impl ReorgManager {
 
     /// Drops everything that is cached for these heights and belongs to other blocks, because the
     /// light client has proven that these are part of the chain.
-    pub(crate) async fn confirm_blocks(&self, blocks: &[(u64, [u8; 32])]) {
+    ///
+    /// `is_linked` says whether the blocks before them are proven as well. If they are not, and the
+    /// first one is new, a reorg can have replaced them: [`Self::update_head`] cannot find this
+    /// anymore once the proven block is known.
+    pub(crate) async fn confirm_blocks(&self, blocks: &[(u64, [u8; 32])], is_linked: bool) {
         let _guard = self.update_lock.lock().await;
+        if let Some((number, hash)) = blocks.first().filter(|_| !is_linked) {
+            let first = self.first_replaceable_block(*number);
+            if self.known_hash(*number) != Some(*hash) && first < *number {
+                self.invalidate_from(first, *number - 1).await;
+            }
+        }
         let first = self.chain_state.current_tip().saturating_sub(self.config.max_reorg_depth);
         for (number, hash) in blocks {
             let is_other = self.known_hash(*number).is_some_and(|known| known != *hash) ||

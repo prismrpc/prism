@@ -78,8 +78,13 @@ impl Setup {
         });
     }
 
-    fn proven(&self, (number, hash): BlockId) -> bool {
-        self.upstreams.proven_blocks().hash(number) == Some(hash)
+    fn proven(&self, block: BlockId) -> bool {
+        self.upstreams.proven_blocks().contains(block)
+    }
+
+    async fn cache_header(&self, number: u64, hash: [u8; 32]) {
+        let header = crate::cache::types::BlockHeader { hash, number, ..Default::default() };
+        self.cache.insert_header(header).await;
     }
 
     async fn request(&self, method: &str, params: Value) -> Result<JsonRpcResponse, UpstreamError> {
@@ -433,5 +438,98 @@ async fn test_receipts_and_transactions_of_another_block() {
         let response = setup.request(method, params).await.unwrap();
         assert_eq!(response.result, Some(right));
         setup.upstreams.remove_upstream(method);
+    }
+}
+
+/// Nobody can prove the blocks in between, so nobody knows if a reorg has replaced them.
+#[tokio::test]
+async fn test_a_reorg_is_not_hidden_by_a_proven_block() {
+    let setup = Setup::new();
+    let server = beacon(&setup.data).await;
+    let (head, finalized) = (setup.data.head(), setup.data.finalized());
+    for number in head.0 - 2..=head.0 {
+        setup.reorgs.update_tip(number, [7; 32]).await;
+        setup.cache_header(number, [7; 32]).await;
+    }
+    setup.client(&[&server], &[&server]).step().await;
+    for number in head.0 - 2..=head.0 {
+        assert!(setup.cache.get_header_by_number(number).is_none(), "{number}");
+        assert_eq!(setup.cache.is_replaced_block(number, &[8; 32]), number == head.0);
+    }
+
+    // The same block as before does not remove anything
+    setup.cache_header(head.0 - 1, [9; 32]).await;
+    setup.reorgs.confirm_blocks(&[(head.0, head.1 .0)], false).await;
+    assert!(setup.cache.get_header_by_number(head.0 - 1).is_some());
+    assert!(finalized.0 < head.0 - 2);
+}
+
+#[tokio::test]
+async fn test_a_new_start_after_more_than_a_day() {
+    let setup = Setup::new();
+    let server = beacon(&setup.data).await;
+    let mut client = setup.client(&[&server], &[&server]);
+    client.step().await;
+    assert!(client.follower.is_some() && setup.proven(setup.data.head()));
+
+    // The beacon node has nothing new, so the start fails, but it is tried
+    client.clock = || time_of_recording() + Duration::from_secs(2 * 8192 * 12);
+    assert_eq!(client.step().await, RESTART_DELAY);
+    assert!(!setup.proven(setup.data.head()));
+
+    client.clock = time_of_recording;
+    client.step().await;
+    assert!(setup.proven(setup.data.head()));
+}
+
+/// Providers that agree on something wrong do not win against the proven block, also if their
+/// block does not even match its own hash.
+#[tokio::test]
+async fn test_the_proven_block_wins_against_a_majority() {
+    let [data, _] = hoodi();
+    let proven = id(&data.block);
+    let by_number = json!([format!("{:#x}", proven.0), true]);
+    let mut without_match = invented(&data);
+    without_match["gasUsed"] = json!("0x2");
+    let mut in_other_block = data.block["transactions"][0].clone();
+    in_other_block["blockHash"] = json!(B256::repeat_byte(7));
+    let by_hash = json!([in_other_block["hash"]]);
+
+    for (method, params, right, wrong) in [
+        ("eth_getBlockByNumber", by_number.clone(), data.block.clone(), without_match),
+        ("eth_getBlockByNumber", by_number, data.block.clone(), invented(&data)),
+        (
+            "eth_getTransactionByHash",
+            by_hash,
+            data.block["transactions"][0].clone(),
+            in_other_block,
+        ),
+    ] {
+        for is_final in [true, false] {
+            let setup = Setup::new();
+            if is_final {
+                setup.upstreams.proven_blocks().finalize(proven).unwrap();
+            } else {
+                setup.upstreams.proven_blocks().replace_after_finalized(proven, &[]).unwrap();
+            }
+            let mut servers = Vec::new();
+            for name in ["liar", "other liar"] {
+                let mut server = Server::new_async().await;
+                answer(&mut server, wrong.clone()).await;
+                setup.add_provider(name, &server);
+                servers.push(server);
+            }
+            let result = setup.request(method, params.clone()).await;
+            assert_eq!(result.is_err(), is_final, "{method}: {result:?}");
+
+            let mut honest = Server::new_async().await;
+            answer(&mut honest, right.clone()).await;
+            setup.add_provider("honest", &honest);
+            for _ in 0..4 {
+                let response = setup.request(method, params.clone()).await.unwrap();
+                assert_eq!(response.result.as_ref(), Some(&right), "{method}, final: {is_final}");
+                assert_eq!(response.agreement, None);
+            }
+        }
     }
 }

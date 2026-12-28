@@ -46,7 +46,9 @@ An answer that says that a block does not exist is never checked.
 If the block in an answer is not the proven one, Prism asks up to two other providers, as for any [difference](../verification/README.md#what-happens-with-a-difference).
 
 - **If the block is finalized**, about 13 to 20 minutes old, the answer is certainly wrong. It is never used. If no provider has the right one, the client gets an error. The provider gets a worse score, and for a minute it is only asked if there is no other one
-- **If it is not finalized**, the provider may not have noticed a reorg yet. It is not penalized, and if no provider has the proven block, the client gets the other one, which is not cached. With `strict = true` in `[verification]`, it gets an error instead
+- **If it is not finalized**, the provider may not have noticed a reorg yet. It is not penalized, and if no provider has the proven block, the client gets the other one, which is not cached. With `strict = true` in `[verification]`, it gets an error instead. Also with consensus, the proven block wins against a majority
+
+Very rarely, a block that two thirds of the committee have signed is still replaced. Until Prism has the proof for the next one, usually 12 to 24 seconds, it then prefers the replaced block
 
 As with every check, no provider is taken out of service.
 
@@ -92,7 +94,7 @@ URLs can contain [environment variables](../config/config.md), for example `http
 
 ## If Something Does Not Work
 
-**The light client never stops requests.** If no new block can be proven for five minutes, there is a warning in the log, and answers are used as without it. Finalized blocks stay proven. The others are forgotten, because they can have been replaced since then. When it works again, the log says so.
+**The light client never stops requests.** If no new block can be proven for two minutes, there is a warning in the log, and answers are used as without it. Finalized blocks stay proven. The others are forgotten, because they can have been replaced since then. When it works again, the log says so.
 
 | Problem | Effect |
 |---------|--------|
@@ -100,7 +102,7 @@ URLs can contain [environment variables](../config/config.md), for example `http
 | The services do not agree at the start | Nothing is proven until they do |
 | No provider supports `eth_getProof` for the newest blocks | Only new and finalized blocks are proven, not those before the start. The log says so |
 | **A hard fork of Ethereum** | **Prism needs a new version in time.** The signatures depend on the fork, so an old version proves nothing after it |
-| The clock of the server is more than a few seconds slow | New blocks look as if they were from the future, and are refused |
+| The clock of the server is wrong | Nothing new is proven. A few seconds do not matter |
 
 ## Costs
 

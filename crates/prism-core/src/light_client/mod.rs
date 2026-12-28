@@ -48,7 +48,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::{sync::broadcast, task::JoinHandle};
+use tokio::{sync::broadcast, task::JoinHandle, time::timeout};
 use tracing::{debug, error, info, warn};
 use url::Url;
 
@@ -64,9 +64,12 @@ const SIGNATURE_DELAY: Duration = Duration::from_secs(3);
 /// Blocks are finalized once per epoch.
 const SLOTS_PER_EPOCH: u64 = 32;
 
-/// Without a new block for this many slots, 5 minutes, the blocks that are not finalized count as
+/// Without a new block for this many slots, 2 minutes, the blocks that are not finalized count as
 /// unknown.
-const MAX_SLOTS_BEHIND: u64 = 25;
+const MAX_SLOTS_BEHIND: u64 = 10;
+
+/// Longest time between two steps, also if the clock of the server was changed.
+const MAX_DELAY: Duration = Duration::from_secs(15);
 
 /// After this many slots without a block, the other beacon nodes are asked as well.
 const SLOTS_UNTIL_OTHER_NODES: u64 = 3;
@@ -83,6 +86,11 @@ const BLOCKS_PER_PROOF: u64 = 1000;
 
 /// How long a provider is not asked for proofs after it failed, and how long to wait if all did.
 const PROOF_PAUSE: Duration = Duration::from_secs(600);
+
+/// How long a provider may take for a proof, and how many are asked for one. New blocks have to
+/// wait for this.
+const PROOF_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_PROOF_ATTEMPTS: usize = 3;
 
 /// How often the next sync committee is requested while it is not known. It is known soon after
 /// the change, and needed one day later.
@@ -275,6 +283,8 @@ impl LightClient {
         let slot = self.slot();
         if self.follower.as_ref().is_none_or(|follower| follower.is_lost(slot)) {
             if let Err(error) = self.start_over().await {
+                self.upstream_manager.proven_blocks().forget_after_finalized();
+                self.head = None;
                 self.warn(&error);
                 return RESTART_DELAY;
             }
@@ -297,7 +307,9 @@ impl LightClient {
         let behind = slot.saturating_sub(self.head.map_or(0, |head| head.slot));
         if behind > MAX_SLOTS_BEHIND {
             self.upstream_manager.proven_blocks().forget_after_finalized();
-            self.warn(&"no beacon node has a new block");
+            self.warn(
+                &"no beacon node has a valid new block, or the clock of this server is wrong",
+            );
             return POLL_INTERVAL;
         }
         if std::mem::take(&mut self.has_warned) {
@@ -324,7 +336,7 @@ impl LightClient {
             return POLL_INTERVAL;
         };
         let expected = follower::start_of_slot(head.slot + 2) + SIGNATURE_DELAY;
-        expected.saturating_sub(now).max(POLL_INTERVAL)
+        expected.saturating_sub(now).clamp(POLL_INTERVAL, MAX_DELAY)
     }
 
     /// Finds a starting point, and follows the committees from there.
@@ -343,10 +355,13 @@ impl LightClient {
                     continue;
                 }
             };
-            let Some(finalized) = follower.finalized() else {
+            if follower.is_lost(slot) {
+                debug!(beacon = beacon.name(), "beacon node does not have the newest committees");
                 continue;
-            };
+            }
+            let finalized = follower.finalized();
             let proven = self.upstream_manager.proven_blocks();
+            let is_known = proven.contains((finalized.number, finalized.hash));
             if proven.finalize((finalized.number, finalized.hash)).is_err() {
                 proven.clear();
                 return Err(StartError::Contradiction);
@@ -362,7 +377,7 @@ impl LightClient {
             self.follower = Some(follower);
             self.head = None;
             self.asked_for_finalized = 0;
-            self.confirm(&[(finalized.number, finalized.hash)]).await;
+            self.confirm(&[(finalized.number, finalized.hash)], is_known).await;
             return Ok(());
         }
         Err(StartError::NoBeaconNode)
@@ -375,11 +390,11 @@ impl LightClient {
         slot: u64,
     ) -> Result<Follower, BeaconError> {
         let mut follower = Follower::new(&beacon.bootstrap(checkpoint).await?, checkpoint)?;
-        if slot.saturating_sub(follower.finalized_slot()) > MAX_START_AGE {
+        if slot.saturating_sub(follower.finalized().slot) > MAX_START_AGE {
             warn!(%checkpoint, "the starting point of the light client is older than two weeks");
         }
         let last = follower::period_of(slot);
-        for period in follower::period_of(follower.finalized_slot())..=last {
+        for period in follower::period_of(follower.finalized().slot)..=last {
             let result = match beacon.update(period).await {
                 Ok(update) => follower.add_committee(&update, slot).map_err(Into::into),
                 Err(error) => Err(error),
@@ -451,13 +466,14 @@ impl LightClient {
             return Ok(());
         };
         // It is finalized two epochs later at the earliest
-        if slot < follower.finalized_slot() + 3 * SLOTS_PER_EPOCH ||
-            slot < self.asked_for_finalized + SLOTS_PER_EPOCH / 4
-        {
+        // The last request is in the future if the clock was changed
+        let was_asked = (self.asked_for_finalized..self.asked_for_finalized + SLOTS_PER_EPOCH / 4)
+            .contains(&slot);
+        if slot < follower.finalized().slot + 3 * SLOTS_PER_EPOCH || was_asked {
             return Ok(());
         }
         self.asked_for_finalized = slot;
-        let before = follower.finalized_slot();
+        let before = follower.finalized().slot;
         for index in order {
             let beacon = &self.beacons[index];
             let result = match beacon.finality_update().await {
@@ -467,10 +483,12 @@ impl LightClient {
             match result {
                 Ok(finalized) if finalized.slot > before => {
                     let block = (finalized.number, finalized.hash);
-                    self.upstream_manager.proven_blocks().finalize(block)?;
+                    let proven = self.upstream_manager.proven_blocks();
+                    let is_known = proven.contains(block);
+                    proven.finalize(block)?;
                     debug!(block = finalized.number, "finalized block proven");
                     record_proven_block("finalized", finalized.number);
-                    self.confirm(&[block]).await;
+                    self.confirm(&[block], is_known).await;
                     self.reorg_manager.update_finalized_block(finalized.number).await;
                     return Ok(());
                 }
@@ -527,24 +545,27 @@ impl LightClient {
         if head.number <= finalized {
             return Ok(());
         }
-        let mut new = Vec::new();
+        let (mut new, mut is_linked) = (Vec::new(), true);
         if !proven.add_head(id, head.parent_hash) {
             let first = finalized.max(head.number.saturating_sub(history::LENGTH));
             // Without the ones in between, the new block is still proven
-            new = self.prove(&head, first, head.number).await.unwrap_or_default();
+            let before = self.prove(&head, first, head.number).await;
+            is_linked = before.is_some();
+            new = before.unwrap_or_default();
             proven.replace_after_finalized(id, &new)?;
         }
         new.push(id);
         debug!(block = head.number, with = new.len(), "block proven");
         record_proven_block("head", head.number);
-        self.confirm(&new).await;
+        self.confirm(&new, is_linked).await;
         Ok(())
     }
 
-    /// Removes other blocks at these heights from the cache.
-    async fn confirm(&self, blocks: &[BlockId]) {
+    /// Removes other blocks at these heights from the cache, and also what a reorg can have
+    /// replaced before them, unless those blocks are proven as well.
+    async fn confirm(&self, blocks: &[BlockId], is_linked: bool) {
         let blocks: Vec<_> = blocks.iter().map(|(number, hash)| (*number, hash.0)).collect();
-        self.reorg_manager.confirm_blocks(&blocks).await;
+        self.reorg_manager.confirm_blocks(&blocks, is_linked).await;
     }
 
     /// Proves some more of the blocks before the first one, until all that the newest state
@@ -562,7 +583,7 @@ impl LightClient {
         let first = limit.max(oldest.saturating_sub(BLOCKS_PER_PROOF));
         if let Some(older) = self.prove(&head, first, oldest).await {
             self.upstream_manager.proven_blocks().add_older(&older);
-            self.confirm(&older).await;
+            self.confirm(&older, true).await;
             if first == limit {
                 info!(first, "light client has proven all blocks of the last day");
             } else {
@@ -590,16 +611,17 @@ impl LightClient {
         upstreams.retain(|upstream| !self.without_proofs.contains_key(&upstream.config().name));
         upstreams.sort_by_key(|upstream| upstream.should_be_avoided());
         let has_upstreams = !upstreams.is_empty();
-        for upstream in upstreams {
-            let error = match upstream.send(&request).await {
-                Ok(response) => {
+        for upstream in upstreams.into_iter().take(MAX_PROOF_ATTEMPTS) {
+            let error = match timeout(PROOF_TIMEOUT, upstream.send(&request)).await {
+                Ok(Ok(response)) => {
                     let answer = response.result.unwrap_or_default();
                     match history::verify(anchor, numbers, answer) {
                         Ok(blocks) => return Some(blocks),
                         Err(error) => error,
                     }
                 }
-                Err(error) => error.to_string(),
+                Ok(Err(error)) => error.to_string(),
+                Err(_) => "timeout".to_string(),
             };
             let name = Arc::clone(&upstream.config().name);
             debug!(upstream = %name, error, "provider cannot prove older blocks");

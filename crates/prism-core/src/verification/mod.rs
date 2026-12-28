@@ -58,7 +58,7 @@ use content::{Comparison, Comparisons, KnownBlock, KnownBlocks, KnownTransaction
 use doubts::{Difference, Doubts};
 use lru::LruCache;
 use parking_lot::Mutex;
-use proven::ProvenBlocks;
+use proven::{Proven, ProvenBlocks};
 use rules::{Form, Rule, Weight};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -327,7 +327,7 @@ impl Requested {
 
     /// Returns the number and the hash of the block that this answer is about. If the request
     /// contains a number, this one counts and not the one in the answer.
-    fn block_in(self, result: &Value) -> Option<(u64, B256)> {
+    pub(crate) fn block_in(self, result: &Value) -> Option<(u64, B256)> {
         let (names, object) = match self {
             Self::Block(_) => (["number", "hash"], result),
             Self::Transaction(_) => (["blockNumber", "blockHash"], result),
@@ -575,7 +575,7 @@ impl Verifier {
         let Some((number, found)) = requested.block_in(result) else {
             return;
         };
-        let Some(expected) = self.proven.hash(number) else {
+        let Some(Proven { hash: expected, is_final }) = self.proven.get(number) else {
             return;
         };
         let is_checked = matches!(report.outcome, Outcome::Verified(_));
@@ -588,13 +588,15 @@ impl Verifier {
             PartOutcome::Mismatch
         };
         report.parts.push((Check::Chain, outcome));
-        // Another difference says more
-        if outcome == PartOutcome::Mismatch && !matches!(report.outcome, Outcome::Mismatch(_)) {
+        // Another difference says more, but only this one shows that a block is certainly wrong
+        let has_other =
+            matches!(&report.outcome, Outcome::Mismatch(other) if other.is_wrong || !is_final);
+        if outcome == PartOutcome::Mismatch && !has_other {
             report.outcome = Outcome::Mismatch(Mismatch {
                 check: Check::Chain,
                 what: "block of the proven chain",
                 block: Some(number),
-                is_wrong: self.proven.is_final(number),
+                is_wrong: is_final,
                 is_other_block: false,
                 form: Form::default(),
                 subject: expected,
@@ -816,9 +818,8 @@ impl Verifier {
     /// it can also come from a provider that has not noticed a reorg yet.
     pub(crate) fn is_wrong(&self, mismatch: &Mismatch, upstream: &Arc<str>) -> bool {
         if mismatch.check == Check::Chain {
-            return mismatch.block.is_some_and(|number| {
-                self.proven.is_final(number) && self.proven.hash(number) != Some(mismatch.found)
-            });
+            let proven = mismatch.block.and_then(|number| self.proven.get(number));
+            return proven.is_some_and(|proven| proven.is_final && proven.hash != mismatch.found);
         }
         let mut matches = self.matches.lock();
         let providers = matches.get(&(mismatch.check, mismatch.subject));

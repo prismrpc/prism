@@ -69,10 +69,10 @@ pub(super) struct ProvenBlock {
 }
 
 impl ProvenBlock {
-    /// Returns `None` for a block whose header does not contain these values.
-    fn read(header: &LightClientHeader) -> Option<Self> {
-        let execution = header.execution().ok()?;
-        Some(Self {
+    /// Fails for a block whose header does not contain these values.
+    fn read(header: &LightClientHeader) -> Result<Self, Rejected> {
+        let execution = header.execution().map_err(|()| Rejected::UnknownFormat)?;
+        Ok(Self {
             slot: header.beacon().slot,
             number: *execution.block_number(),
             hash: *execution.block_hash(),
@@ -81,6 +81,9 @@ impl ProvenBlock {
         })
     }
 }
+
+/// A committee signs for one period, and the next one is known before.
+const PERIODS_IN_REACH: u64 = 1;
 
 /// Why something from a beacon node is not used.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -103,6 +106,9 @@ impl Rejected {
 /// Follows the chain from a starting point, with the signatures of the sync committees.
 pub(super) struct Follower {
     store: LightClientStore<Spec>,
+    /// The finalized block of the store. It is read before the store changes, so that an update in
+    /// an unknown format cannot get in the way of others
+    finalized: ProvenBlock,
     forks: Forks,
 }
 
@@ -112,32 +118,35 @@ impl Follower {
     pub(super) fn new(bootstrap: &Bootstrap<Spec>, checkpoint: B256) -> Result<Self, Rejected> {
         let forks = forks();
         verify_bootstrap(bootstrap, checkpoint, &forks).map_err(Rejected::because)?;
+        let finalized = ProvenBlock::read(&bootstrap.header())?;
         let mut store = LightClientStore::default();
         apply_bootstrap(&mut store, bootstrap);
-        Ok(Self { store, forks })
+        Ok(Self { store, finalized, forks })
     }
 
     /// Returns the finalized block that was reached.
-    pub(super) fn finalized(&self) -> Option<ProvenBlock> {
-        ProvenBlock::read(&self.store.finalized_header)
+    pub(super) fn finalized(&self) -> ProvenBlock {
+        self.finalized
     }
 
-    /// Returns the slot of the finalized block.
-    pub(super) fn finalized_slot(&self) -> u64 {
-        self.store.finalized_header.beacon().slot
+    /// Takes over a finalized block that was read before the update, if the store has it now.
+    fn set_finalized(&mut self, finalized: ProvenBlock) {
+        if self.store.finalized_header.beacon().slot == finalized.slot {
+            self.finalized = finalized;
+        }
     }
 
     /// Returns the period whose update contains the next sync committee, if it is not known yet.
     /// Each committee signs for about 27 hours.
     pub(super) fn missing_period(&self) -> Option<u64> {
-        let period = calc_sync_period::<Spec>(self.finalized_slot());
+        let period = period_of(self.finalized.slot);
         self.store.next_sync_committee.is_none().then_some(period)
     }
 
-    /// Returns `true` if the committee of this slot cannot be reached one after the other anymore.
+    /// Returns `true` if the committee of this slot cannot be known, because nothing was finalized
+    /// for more than a day. Then only a new start helps.
     pub(super) fn is_lost(&self, slot: u64) -> bool {
-        let period = calc_sync_period::<Spec>(self.finalized_slot());
-        self.missing_period().is_some() && calc_sync_period::<Spec>(slot) > period + 1
+        period_of(slot) > period_of(self.finalized.slot) + PERIODS_IN_REACH
     }
 
     /// Takes the next sync committee from the update of a period. Returns `false` if the update is
@@ -150,9 +159,11 @@ impl Follower {
         verify_update(update, slot, &self.store, GENESIS_ROOT, &self.forks)
             .map_err(Rejected::because)?;
         Self::count_signatures(update.sync_aggregate())?;
-        let before = (self.finalized_slot(), self.missing_period());
+        let finalized = ProvenBlock::read(&update.finalized_header())?;
+        let before = (self.finalized, self.missing_period());
         apply_update(&mut self.store, update);
-        Ok(before != (self.finalized_slot(), self.missing_period()))
+        self.set_finalized(finalized);
+        Ok(before != (self.finalized, self.missing_period()))
     }
 
     /// Returns the newest block that the committee has signed.
@@ -164,7 +175,7 @@ impl Follower {
         verify_optimistic_update(update, slot, &self.store, GENESIS_ROOT, &self.forks)
             .map_err(Rejected::because)?;
         Self::count_signatures(update.sync_aggregate())?;
-        let head = ProvenBlock::read(&update.attested_header()).ok_or(Rejected::UnknownFormat)?;
+        let head = ProvenBlock::read(&update.attested_header())?;
         apply_optimistic_update(&mut self.store, update);
         Ok(head)
     }
@@ -178,8 +189,10 @@ impl Follower {
         verify_finality_update(update, slot, &self.store, GENESIS_ROOT, &self.forks)
             .map_err(Rejected::because)?;
         Self::count_signatures(update.sync_aggregate())?;
+        let finalized = ProvenBlock::read(&update.finalized_header())?;
         apply_finality_update(&mut self.store, update);
-        self.finalized().ok_or(Rejected::UnknownFormat)
+        self.set_finalized(finalized);
+        Ok(self.finalized)
     }
 
     fn count_signatures(aggregate: &SyncAggregate<Spec>) -> Result<(), Rejected> {
@@ -194,6 +207,7 @@ impl Follower {
 #[cfg(test)]
 mod tests {
     use super::{super::test_data::TestData, *};
+    use helios_consensus_core::types::LightClientHeaderGloas;
     use serde_json::json;
 
     fn follower(data: &TestData) -> Follower {
@@ -213,7 +227,7 @@ mod tests {
     fn test_the_chain_is_followed_over_a_change_of_the_committee() {
         let data = TestData::mainnet();
         let mut follower = follower(&data);
-        let start = follower.finalized_slot();
+        let start = follower.finalized().slot;
         assert!(follower.missing_period().is_some());
         assert!(!follower.is_lost(data.slot()));
         assert!(follower.is_lost(data.slot() + 8192));
@@ -222,12 +236,31 @@ mod tests {
         assert!(follower.add_head(&data.optimistic_update(), data.slot()).is_err());
 
         let mut follower = current(&data);
-        assert!(follower.finalized_slot() > start);
+        assert!(follower.finalized().slot > start);
         let head = follower.add_head(&data.optimistic_update(), data.slot()).unwrap();
         assert_eq!((head.number, head.hash), data.head());
         let finalized = follower.add_finalized(&data.finality_update(), data.slot()).unwrap();
         assert_eq!((finalized.number, finalized.hash), data.finalized());
-        assert_eq!(follower.finalized(), Some(finalized));
+        assert_eq!(follower.finalized(), finalized);
+
+        // The next committee is known, but not the one after it
+        assert_eq!(follower.missing_period(), None);
+        assert!(!follower.is_lost(data.slot() + 8192));
+        assert!(follower.is_lost(data.slot() + 2 * 8192));
+    }
+
+    /// The header that is planned for the hard fork Gloas has no number and no state root. It can
+    /// be made from a real block already.
+    #[test]
+    fn test_blocks_in_an_unknown_format_change_nothing() {
+        let data = TestData::mainnet();
+        let header = LightClientHeader::Gloas(LightClientHeaderGloas::default());
+        assert_eq!(ProvenBlock::read(&header), Err(Rejected::UnknownFormat));
+
+        let mut follower = current(&data);
+        let before = follower.finalized();
+        follower.set_finalized(ProvenBlock { slot: before.slot + 1, ..before });
+        assert_eq!(follower.finalized(), before);
     }
 
     #[test]
