@@ -213,10 +213,10 @@ async fn describe_upstream(state: &AdminState, upstream: &UpstreamEndpoint) -> U
     let scoring_engine = manager.get_scoring_engine();
     let config = upstream.config();
     let health = upstream.get_health().await;
-    let chain_tip = state.chain_state.current_tip();
-
-    #[allow(clippy::cast_possible_wrap)]
-    let block_lag = health.latest_block.map_or(0, |latest| chain_tip.saturating_sub(latest) as i64);
+    // Measured when the upstream reported a block. The chain has moved on since the last health
+    // check, which does not mean that the upstream is behind
+    let block_lag = scoring_engine.get_block_lag(&config.name).unwrap_or(0);
+    let block_lag = i64::try_from(block_lag).unwrap_or(i64::MAX);
 
     // Get scoring metrics if available
     let score = scoring_engine.get_score(&config.name);
