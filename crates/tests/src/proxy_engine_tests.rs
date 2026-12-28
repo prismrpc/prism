@@ -561,9 +561,9 @@ fn mock_block(upstream: &mut RpcMockBuilder, block: &str, result: &Value) -> moc
         .get_server()
         .mock("POST", "/")
         .match_body(Matcher::PartialJson(
-            json!({"id": 7, "method": "eth_getBlockByNumber", "params": [block, true]}),
+            json!({"id": 1, "method": "eth_getBlockByNumber", "params": [block, true]}),
         ))
-        .with_body(json!({"jsonrpc": "2.0", "id": 7, "result": result}).to_string())
+        .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string())
         .create()
 }
 
@@ -650,8 +650,8 @@ async fn test_receipts_of_the_latest_block_do_not_lag_behind_another_provider() 
     let _ = chain_state.update_tip_simple(1000).await;
     let mut mock_receipts = |lags: bool, tag: Value, number: &str| {
         let upstream = if lags { &mut lagging } else { &mut current };
-        let request = json!({"id": 7, "method": "eth_getBlockReceipts", "params": [tag]});
-        let answer = json!({"jsonrpc": "2.0", "id": 7, "result": [{"blockNumber": number}]});
+        let request = json!({"id": 1, "method": "eth_getBlockReceipts", "params": [tag]});
+        let answer = json!({"jsonrpc": "2.0", "id": 1, "result": [{"blockNumber": number}]});
         upstream
             .get_server()
             .mock("POST", "/")
@@ -684,8 +684,8 @@ fn mock_block_receipts(upstream: &mut RpcMockBuilder, receipts: &Value) -> mocki
     upstream
         .get_server()
         .mock("POST", "/")
-        .match_body(Matcher::PartialJson(json!({"id": 7, "method": "eth_getBlockReceipts"})))
-        .with_body(json!({"jsonrpc": "2.0", "id": 7, "result": receipts}).to_string())
+        .match_body(Matcher::PartialJson(json!({"id": 1, "method": "eth_getBlockReceipts"})))
+        .with_body(json!({"jsonrpc": "2.0", "id": 1, "result": receipts}).to_string())
         .create()
 }
 

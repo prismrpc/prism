@@ -5,7 +5,8 @@ use super::{
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use sqlx::{sqlite::SqliteConnectOptions, Pool, Row, Sqlite, SqlitePool};
-use std::{collections::HashMap, path::Path, str::FromStr};
+use std::{collections::HashMap, path::Path, str::FromStr, sync::Arc};
+use tokio::sync::Semaphore;
 
 /// Tables and indexes of the API key database.
 const SCHEMA: &str = include_str!("../../../../db/init.sql");
@@ -126,7 +127,13 @@ pub trait ApiKeyRepository: Send + Sync {
 
 pub struct SqliteRepository {
     pool: Pool<Sqlite>,
+    /// Limits how many keys are verified at the same time
+    verifications: Arc<Semaphore>,
 }
+
+/// How many keys are verified at the same time. Each one needs 64 MB of memory for a moment, and
+/// several threads.
+const MAX_VERIFICATIONS: usize = 4;
 
 impl SqliteRepository {
     /// Opens the API key database. Creates the file and its tables if they do not exist yet.
@@ -153,7 +160,7 @@ impl SqliteRepository {
         let pool = SqlitePool::connect_with(options).await?;
         Self::ensure_schema(&pool).await?;
 
-        Ok(Self { pool })
+        Ok(Self { pool, verifications: Arc::new(Semaphore::new(MAX_VERIFICATIONS)) })
     }
 
     /// Creates the tables in a new database and rejects databases with an outdated schema.
@@ -307,12 +314,15 @@ impl ApiKeyRepository for SqliteRepository {
             Some(key) => {
                 // Argon2 is slow on purpose, so keep it off the threads that serve requests
                 let (plaintext_key, hash) = (plaintext_key.to_string(), key.key_hash.clone());
-                let verified =
-                    tokio::task::spawn_blocking(move || ApiKey::verify_key(&plaintext_key, &hash))
-                        .await
-                        .map_err(|e| {
-                            AuthError::DatabaseError(format!("key verification failed: {e}"))
-                        })?;
+                // Never closed, so this cannot fail
+                let permit = Arc::clone(&self.verifications).acquire_owned().await;
+                let verified = tokio::task::spawn_blocking(move || {
+                    // Kept until the end, also if the client does not wait for the answer
+                    let _permit = permit;
+                    ApiKey::verify_key(&plaintext_key, &hash)
+                })
+                .await
+                .map_err(|e| AuthError::DatabaseError(format!("key verification failed: {e}")))?;
 
                 if verified {
                     Ok(Some(key))

@@ -45,6 +45,9 @@ pub struct ApiKeyAuth {
 
 struct CachedAuth {
     key: AuthenticatedKey,
+    /// The hash that the key was verified with
+    hash: String,
+    expires_at: Option<DateTime<Utc>>,
     cached_at: Instant,
 }
 
@@ -155,11 +158,14 @@ impl ApiKeyAuth {
         }
 
         let changes = self.changes.load(Ordering::Acquire);
-        let api_key_record = self
-            .repository
-            .find_and_verify_key(api_key)
-            .await?
-            .ok_or(AuthError::InvalidApiKey)?;
+        let api_key_record = match self.find_verified_key(api_key).await? {
+            Some(known) => known,
+            None => self
+                .repository
+                .find_and_verify_key(api_key)
+                .await?
+                .ok_or(AuthError::InvalidApiKey)?,
+        };
 
         if !api_key_record.is_active {
             return Err(AuthError::InactiveApiKey);
@@ -192,7 +198,12 @@ impl ApiKeyAuth {
 
         self.cache.insert(
             api_key.to_string(),
-            CachedAuth { key: authenticated.clone(), cached_at: Instant::now() },
+            CachedAuth {
+                key: authenticated.clone(),
+                hash: api_key_record.key_hash,
+                expires_at: api_key_record.expires_at,
+                cached_at: Instant::now(),
+            },
         );
         // A key can be changed or revoked while it is verified
         if self.changes.load(Ordering::Acquire) != changes {
@@ -206,7 +217,19 @@ impl ApiKeyAuth {
         self.cache
             .get(api_key)
             .filter(|cached| cached.cached_at.elapsed() < KEY_CACHE_TTL)
+            .filter(|cached| cached.expires_at.is_none_or(|expires_at| Utc::now() <= expires_at))
             .map(|cached| cached.key.clone())
+    }
+
+    /// Reads a key from the database that was verified before. Verifying it again would take a lot
+    /// of time and memory, and is not needed as long as its hash is still the same.
+    async fn find_verified_key(&self, api_key: &str) -> Result<Option<ApiKey>, AuthError> {
+        let Some(hash) = self.cache.get(api_key).map(|cached| cached.hash.clone()) else {
+            return Ok(None);
+        };
+        let blind_index = ApiKey::compute_blind_index(api_key);
+        let found = self.repository.find_by_blind_index(&blind_index).await?;
+        Ok(found.filter(|key| key.key_hash == hash))
     }
 
     /// Makes the next request with this key read it from the database again. Call it after changing
@@ -388,9 +411,15 @@ mod tests {
 
         async fn find_by_blind_index(
             &self,
-            _blind_index: &str,
+            blind_index: &str,
         ) -> Result<Option<ApiKey>, AuthError> {
-            Ok(None)
+            Ok(self
+                .keys
+                .lock()
+                .await
+                .iter()
+                .find(|key| key.blind_index == blind_index)
+                .cloned())
         }
 
         async fn find_by_hash(&self, _key_hash: &str) -> Result<Option<ApiKey>, AuthError> {
@@ -519,6 +548,49 @@ mod tests {
         assert_eq!(authenticated.id, 1);
         assert_eq!(authenticated.name, "test_key");
         assert_eq!(authenticated.allowed_methods.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_a_known_key_is_not_verified_again() {
+        const KEY: &str = "rpc_test_key_12345";
+        let repo = Arc::new(MockRepository::new());
+        let mut key = create_test_api_key(1, "test_key");
+        key.blind_index = ApiKey::compute_blind_index(KEY);
+        repo.add_key(key).await;
+        let auth = ApiKeyAuth::new(repo.clone());
+        let authenticate_later = || {
+            for mut cached in auth.cache.iter_mut() {
+                cached.cached_at = Instant::now().checked_sub(KEY_CACHE_TTL).unwrap();
+            }
+            auth.authenticate(KEY)
+        };
+        for _ in 0..3 {
+            assert!(authenticate_later().await.is_ok());
+        }
+        assert_eq!(repo.find_calls.load(Ordering::SeqCst), 1);
+
+        // But changes are still noticed
+        repo.keys.lock().await[0].is_active = false;
+        assert!(matches!(authenticate_later().await, Err(AuthError::InactiveApiKey)));
+        repo.keys.lock().await[0].is_active = true;
+        repo.keys.lock().await[0].key_hash = "other".to_string();
+        assert!(authenticate_later().await.is_ok());
+        assert_eq!(repo.find_calls.load(Ordering::SeqCst), 2);
+        repo.keys.lock().await.clear();
+        assert!(matches!(authenticate_later().await, Err(AuthError::InvalidApiKey)));
+    }
+
+    #[tokio::test]
+    async fn test_a_key_does_not_work_after_its_expiry_date() {
+        let repo = Arc::new(MockRepository::new());
+        let mut key = create_test_api_key(1, "test_key");
+        key.expires_at = Some(Utc::now() + ChronoDuration::milliseconds(200));
+        repo.add_key(key).await;
+        let auth = ApiKeyAuth::new(repo);
+        assert!(auth.authenticate("rpc_test_key_12345").await.is_ok());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let result = auth.authenticate("rpc_test_key_12345").await;
+        assert!(matches!(result, Err(AuthError::ExpiredApiKey)));
     }
 
     #[tokio::test]

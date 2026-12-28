@@ -13,6 +13,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * `eth_getLogs` up to `latest`, without `toBlock`, or with a `toBlock` above the newest block could go to a provider that lags behind. It returned the logs it had without an error, so the logs of a block that `eth_blockNumber` had already returned could be missing. Now a provider that has the newest block is asked. With consensus, this is the newest block that `min_count` providers have
 * If a provider returned no logs for old blocks, for example because it does not keep their receipts, Prism took this for a reorg and removed the correct logs from the cache. For finalized blocks, it now asks another provider, and uses the answer that contains the cached logs
 * If a provider got new blocks while it answered `eth_getLogs`, these blocks could be cached as blocks without logs. This needed a provider that was far behind
+* A client could take providers out of use for everyone with a request id that they do not support, for example `1.5`, because their answer looked like a failure. Prism now uses its own ids. An id that is not a string, a number or `null` is an error
+* The answers of a batch had no limit together, so a small request could use up the memory of the server. `max_response_size_mb` in `[upstreams]` now also applies to a whole batch. The requests after that get an error with code -32602, and are not sent to a provider
+* Connections without a request are closed after 120 seconds. They stayed open forever before, also if the client was gone. If a load balancer in front of Prism keeps connections open for longer, set its limit below this
+* With many API keys, each one was verified again every minute, which needs 64 MB of memory and a lot of time. This is now only done once for each key, and for at most four keys at the same time
+* An API key worked for up to a minute after its expiry date
+* A transaction without a request id was not sent, but Prism answered with a success status. It is sent now, still without an answer
 
 ## [Released]
 

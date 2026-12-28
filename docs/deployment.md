@@ -554,7 +554,7 @@ prism-cli config test-upstreams
 **High memory usage:**
 - Reduce cache sizes in configuration
 - Lower `retain_blocks` value
-- Lower `max_response_size_mb` in `[upstreams]`, if the memory rises with large answers, for example to `eth_getLogs`
+- Lower `max_response_size_mb` in `[upstreams]`, if the memory rises with large answers, for example to `eth_getLogs`, or with large batches
 
 **Authentication database errors:**
 - Ensure `/app/db` volume is mounted
