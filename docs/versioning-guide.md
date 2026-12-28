@@ -36,88 +36,13 @@ For testing releases before they're stable:
 0.1.0          → Stable release
 ```
 
-## Git Tagging Best Practices
+## Tags
 
-### Creating Tags
+Tags of versions start with `v`, for example `v0.1.0` or `v0.2.0-beta.1`. The release workflow sets them, so do not push them yourself.
 
-```bash
-# Annotated tags (recommended for releases)
-git tag -a v0.1.0 -m "Initial public release"
+## Creating a Release
 
-# Push tags to remote
-git push origin v0.1.0
-
-# Or push all tags
-git push origin --tags
-```
-
-### Tag Naming Convention
-
-Always prefix with `v` for version tags:
-
-```
- v0.1.0, v1.0.0, v0.2.0-beta.1
- 0.1.0, release-0.1.0, version-0.1.0
-```
-
-This is important because:
-1. GitHub recognizes `v*.*.*` pattern for releases
-2. The release workflow is configured to trigger on `v*.*.*` tags
-3. It's the Rust ecosystem convention
-
-## Creating Your First Release (v0.1.0)
-
-### Step 1: Verify Everything is Ready
-
-```bash
-# Run the full validation
-cargo make pre-commit
-
-# Verify release build works
-cargo make build-release
-```
-
-### Step 2: Update CHANGELOG Date
-
-Edit `CHANGELOG.md` and change:
-```markdown
-## [0.1.0] - 2024-XX-XX
-```
-to the actual release date.
-
-### Step 3: Create the Release
-
-```bash
-# 1. Commit any final changes
-git add -A
-git commit -m "chore: prepare v0.1.0 release"
-
-# 2. Create annotated tag
-git tag -a v0.1.0 -m "Initial public release of Prism RPC Aggregator
-
-Features:
-- Intelligent request routing with consensus, hedging, and scoring
-- Multi-layer caching system with partial range fulfillment
-- Load balancing with automatic failover
-- API key authentication with rate limiting
-- Prometheus metrics and structured logging
-- Docker and binary deployment support"
-
-# 3. Push to GitHub
-git push origin main      # or your branch
-git push origin v0.1.0    # triggers release workflow
-```
-
-### What Happens Automatically
-
-Once you push the tag, GitHub Actions will:
-
-1. **Build binaries** for Linux (x86_64, ARM64, musl) and macOS (Intel, Apple Silicon), with checksums
-2. **Create a draft release** with the binaries, which only maintainers can see
-3. **Push Docker image** to `ghcr.io/prismrpc/prism:0.1.0`
-4. **Make the release public** at `github.com/prismrpc/prism/releases`
-
-If a build or the draft fails, nothing is published, and the previous release stays the latest one.
+A merge into `main` with a new version in `Cargo.toml` builds the binaries and Docker images, and publishes them. The [release process](../.github/RELEASE_PROCESS.md) describes the steps.
 
 ## Version Strategy Recommendation
 

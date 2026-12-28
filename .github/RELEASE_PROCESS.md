@@ -19,101 +19,63 @@ Prism follows [Semantic Versioning](https://semver.org/):
 | Bug fix | PATCH | Fixed memory leak |
 | Documentation only | No release needed | - |
 
-## Pre-Release Checklist
-
-Before creating a release:
-
-- [ ] All tests pass: `cargo make test`
-- [ ] Clippy clean: `cargo make clippy`
-- [ ] Build succeeds: `cargo make build-release`
-- [ ] Update version in `Cargo.toml` (workspace section, line 8)
-- [ ] Update `CHANGELOG.md` with release notes
-- [ ] Ensure `README.md` is up to date
-
 ## Creating a Release
 
-### 1. Update Version
+A merge into `main` releases the version in `Cargo.toml`, if that version has no tag yet. The tag is set at the end, so do not push it yourself.
 
-Edit `Cargo.toml` workspace section:
+### 1. Open a pull request with the new version
 
-```toml
-[workspace.package]
-version = "0.2.0"  # Update this
-```
+Create a branch from `develop`, change the version in these files, and open a pull request against `develop`:
 
-### 2. Update CHANGELOG
+- `Cargo.toml` (section `[workspace.package]`), and `Cargo.lock` with `cargo update --workspace`
+- `CHANGELOG.md`: move the entries of `[Unreleased]` into a section for the version
+- `Dockerfile`, `docker/docker-compose.prod.yml` and `docs/deployment.md`
 
-Add release date and move items from `[Unreleased]`:
+`.github/scripts/check-version.sh` finds files that were missed. It also runs for every pull request.
 
-```markdown
-## [Unreleased]
+### 2. Merge `develop` into `main`
 
-## [0.2.0] - 2024-01-15
+This starts the release workflow:
 
-### Added
-- New feature X
+1. Build the binaries and Docker images for all platforms, and start each binary once
+2. Create a draft release with all files, which only maintainers can see
+3. Push the Docker images
+4. Make the release public, which sets the tag
+5. Attach the list of components (SBOM), and check that the published files and images run
 
-### Fixed
-- Bug in Y
-```
+If step 1 or 2 fails, nothing is public. A merge without a new version releases nothing.
 
-### 3. Commit Version Bump
+### Dry run
 
-```bash
-git add Cargo.toml Cargo.lock CHANGELOG.md
-git commit -m "chore: bump version to 0.2.0"
-```
-
-### 4. Create and Push Tag
+If a pull request changes the build or the release workflow, build everything without publishing:
 
 ```bash
-# Create annotated tag
-git tag -a v0.2.0 -m "Release v0.2.0"
-
-# Push commit and tag
-git push origin main
-git push origin v0.2.0
+gh workflow run release.yml --ref your-branch -f dry_run=true
 ```
 
-### 5. Verify Release
-
-1. Check GitHub Actions - release workflow should trigger
-2. Verify the Releases page shows new release
-3. Verify Docker image at `ghcr.io/prism/prism:0.2.0`
-4. Download and test a binary
+This skips steps 2 to 5.
 
 ## Pre-release Versions
 
-For testing before stable release:
-
-```bash
-# Alpha (early testing)
-git tag -a v0.2.0-alpha.1 -m "Alpha release for testing"
-
-# Beta (feature complete, needs testing)
-git tag -a v0.2.0-beta.1 -m "Beta release"
-
-# Release candidate (final testing)
-git tag -a v0.2.0-rc.1 -m "Release candidate 1"
-```
-
-Pre-releases:
+Use a version such as `0.2.0-alpha.1`, `0.2.0-beta.1` or `0.2.0-rc.1`. Pre-releases:
 - Are marked as "Pre-release" on GitHub
 - Docker images tagged but NOT marked as `latest`
 - Good for community testing before stable release
 
 ## Hotfix Process
 
-For urgent fixes to a released version:
+For urgent fixes to a released version, without the other changes on `develop`:
 
 ```bash
-# Create hotfix branch from tag
+# Create a branch from the tag, fix the bug, and change the version as described above
 git checkout -b hotfix/0.1.1 v0.1.0
+git push origin hotfix/0.1.1
 
-# Make fix, commit, then tag
-git tag -a v0.1.1 -m "Hotfix: critical bug fix"
-git push origin v0.1.1
+# Release the version of this branch
+gh workflow run release.yml --ref hotfix/0.1.1 -f dry_run=false
 ```
+
+This also moves `latest` to the hotfix. Then merge the fix into `develop`.
 
 ## Version History Guidelines
 
@@ -131,10 +93,16 @@ Consider releasing 1.0.0 when:
 
 ## Troubleshooting
 
-### Release workflow didn't trigger
-- Ensure tag matches pattern `v*.*.*`
-- Check you pushed the tag: `git push origin v0.1.0`
-- Verify workflow file exists in `.github/workflows/release.yml`
+### Nothing was released after a merge into `main`
+- The job "Get Version" says why. Usually the version in `Cargo.toml` already has a tag
+
+### A job failed
+- If the reason was temporary, use "Re-run failed jobs"
+- Otherwise fix it with a pull request. The next merge into `main` updates the draft and continues with the same version, as long as it has no tag
+
+### "Publish Release" failed with "Resource not accessible by integration"
+- GitHub does not let a workflow tag a commit that changes workflow files, unless it is the newest commit of a branch. This can happen if something else was merged into `main` in the meantime
+- Set the tag on the commit of the release run yourself, then use "Re-run failed jobs"
 
 ### Docker image not published
 - Check GitHub Actions logs for errors

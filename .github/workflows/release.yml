@@ -1,26 +1,28 @@
 # =============================================================================
 # Prism RPC Aggregator - Release Workflow
-# Builds and publishes binaries for multiple platforms on version tags
+# A merge into main releases the version in Cargo.toml if it has no tag yet:
+# build everything, create a draft, push the Docker images, make the draft
+# public (this sets the tag), then check what users get
 # =============================================================================
 
 name: Release
 
 on:
   push:
-    tags:
-      - 'v*.*.*'  # Triggers on version tags like v0.1.0, v1.2.3
+    branches: [main]
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Dry run (build only, skip push/release)'
+        description: 'Dry run (build only). Without it, the version of the chosen branch is released'
         type: boolean
         default: true
-      test_version:
-        description: 'Test version (e.g., 0.0.0-test)'
-        default: '0.0.0-test'
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -34,37 +36,53 @@ jobs:
     name: Get Version
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.get_version.outputs.version }}
-      dry_run: ${{ steps.check_dry_run.outputs.dry_run }}
+      version: ${{ steps.version.outputs.version }}
+      build: ${{ steps.version.outputs.build }}
+      publish: ${{ steps.version.outputs.publish }}
     steps:
-      - name: Get version from tag or input
-        id: get_version
-        run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "version=${{ inputs.test_version }}" >> $GITHUB_OUTPUT
-            echo "Using test version: ${{ inputs.test_version }}"
-          else
-            VERSION="${GITHUB_REF#refs/tags/v}"
-            echo "version=${VERSION}" >> $GITHUB_OUTPUT
-            echo "Using tag version: ${VERSION}"
-          fi
+      - name: Checkout code
+        uses: actions/checkout@v4
 
-      - name: Check if dry run
-        id: check_dry_run
+      - name: Decide what to do
+        id: version
+        env:
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
-            echo "dry_run=true" >> $GITHUB_OUTPUT
-            echo " DRY RUN MODE - will build but skip publishing"
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+
+          # 0: the tag exists, 2: it does not, anything else is an error
+          found=0
+          git ls-remote --exit-code origin "refs/tags/v$version" || found=$?
+          case $found in 0|2) ;; *) exit "$found" ;; esac
+
+          build=true
+          publish=true
+          if [ "$DRY_RUN" = true ]; then
+            publish=false
+            message="Dry run for $version, nothing is published"
+          elif [ "$found" = 0 ]; then
+            build=false
+            publish=false
+            message="v$version is already released, nothing to do"
           else
-            echo "dry_run=false" >> $GITHUB_OUTPUT
-            echo " RELEASE MODE - will build and publish"
+            .github/scripts/check-version.sh
+            message="Releasing v$version"
           fi
+          {
+            echo "version=$version"
+            echo "build=$build"
+            echo "publish=$publish"
+          } >> "$GITHUB_OUTPUT"
+          echo "$message" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # ---------------------------------------------------------------------------
   # Build Admin UI (once, all binaries contain the same files)
   # ---------------------------------------------------------------------------
   build-ui:
     name: Build Admin UI
+    needs: get-version
+    if: ${{ needs.get-version.outputs.build == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -183,6 +201,12 @@ jobs:
           GIT_COMMIT: ${{ github.sha }}
         run: BUILD_DATE=$(date -u +%F) cargo build --release --target ${{ matrix.target }} --bin server --bin cli
 
+      - name: Check that the binaries run
+        shell: bash
+        run: |
+          test "$(target/${{ matrix.target }}/release/server --version)" = "prism-server ${{ needs.get-version.outputs.version }}"
+          test "$(target/${{ matrix.target }}/release/cli --version)" = "prism-cli ${{ needs.get-version.outputs.version }}"
+
       - name: Check the needed glibc version
         if: matrix.container
         run: |
@@ -221,6 +245,7 @@ jobs:
   build-docker:
     name: Build Docker (${{ matrix.platform }})
     needs: get-version
+    if: ${{ needs.get-version.outputs.build == 'true' }}
     strategy:
       fail-fast: false
       matrix:
@@ -242,7 +267,7 @@ jobs:
         uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
-        if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+        if: ${{ needs.get-version.outputs.publish == 'true' }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -266,19 +291,19 @@ jobs:
           build-args: |
             GIT_COMMIT=${{ github.sha }}
             BUILD_DATE=${{ steps.date.outputs.date }}
-          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=${{ needs.get-version.outputs.dry_run != 'true' }},name-canonical=true,push=${{ needs.get-version.outputs.dry_run != 'true' }}
+          outputs: type=image,name=ghcr.io/${{ github.repository }},push-by-digest=${{ needs.get-version.outputs.publish == 'true' }},name-canonical=true,push=${{ needs.get-version.outputs.publish == 'true' }}
           cache-from: type=gha,scope=${{ steps.platform.outputs.name }}
           cache-to: type=gha,mode=max,scope=${{ steps.platform.outputs.name }}
 
       - name: Export digest
-        if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+        if: ${{ needs.get-version.outputs.publish == 'true' }}
         run: |
           mkdir -p /tmp/digests
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
 
       - name: Upload digest
-        if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+        if: ${{ needs.get-version.outputs.publish == 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: digests-${{ steps.platform.outputs.name }}
@@ -290,7 +315,7 @@ jobs:
         run: |
           echo "## Docker Build Summary (${{ matrix.platform }})" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
-          if [ "${{ needs.get-version.outputs.dry_run }}" = "true" ]; then
+          if [ "${{ needs.get-version.outputs.publish }}" != "true" ]; then
             echo " **Dry Run** - Image built but NOT pushed" >> $GITHUB_STEP_SUMMARY
           else
             echo "[SUCCESS] **Built** \`${{ matrix.platform }}\` image" >> $GITHUB_STEP_SUMMARY
@@ -303,7 +328,7 @@ jobs:
   draft-release:
     name: Draft Release
     needs: [get-version, build-binaries, build-docker]
-    if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+    if: ${{ needs.get-version.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -327,6 +352,7 @@ jobs:
         with:
           tag_name: v${{ needs.get-version.outputs.version }}
           name: Prism v${{ needs.get-version.outputs.version }}
+          target_commitish: ${{ github.sha }}
           draft: true
           prerelease: ${{ contains(needs.get-version.outputs.version, '-rc') || contains(needs.get-version.outputs.version, '-beta') || contains(needs.get-version.outputs.version, '-alpha') }}
           generate_release_notes: true
@@ -371,6 +397,8 @@ jobs:
           gh release view "v${{ needs.get-version.outputs.version }}" --json isDraft,assets \
             --jq 'if .isDraft then .assets[].name else error("the release is already public") end' | sort > uploaded
           ls dist | sort | diff - uploaded
+          # The tag is set on this commit when the draft becomes public
+          test "$(gh release view "v${{ needs.get-version.outputs.version }}" --json targetCommitish --jq .targetCommitish)" = "${{ github.sha }}"
 
   # ---------------------------------------------------------------------------
   # Merge Docker Manifests (combines amd64 + arm64 into multi-arch image)
@@ -379,7 +407,7 @@ jobs:
     name: Merge Docker Manifests
     # Also moves the tag "latest", so it waits for the draft with all files
     needs: [get-version, build-docker, draft-release]
-    if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+    if: ${{ needs.get-version.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -431,13 +459,13 @@ jobs:
           echo "Platforms: linux/amd64, linux/arm64" >> $GITHUB_STEP_SUMMARY
 
   # ---------------------------------------------------------------------------
-  # Make the draft public (skip during dry run). "releases/latest" points to the
-  # new release from then on
+  # Make the draft public (skip during dry run). This sets the tag, and
+  # "releases/latest" points to the new release from then on
   # ---------------------------------------------------------------------------
   publish-release:
     name: Publish Release
     needs: [get-version, merge-docker]
-    if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+    if: ${{ needs.get-version.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -454,7 +482,7 @@ jobs:
   docker-sbom:
     name: Generate SBOM
     needs: [get-version, publish-release]
-    if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+    if: ${{ needs.get-version.outputs.publish == 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -480,3 +508,45 @@ jobs:
         with:
           tag_name: v${{ needs.get-version.outputs.version }}
           files: sbom.spdx.json
+
+  # ---------------------------------------------------------------------------
+  # Download what was published, like a user would, and check that it runs
+  # ---------------------------------------------------------------------------
+  check-release:
+    name: Check Release (${{ matrix.os }})
+    needs: [get-version, publish-release]
+    if: ${{ needs.get-version.outputs.publish == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            archives: linux-x86_64 linux-x86_64-musl
+          - os: ubuntu-24.04-arm
+            archives: linux-arm64
+          - os: macos-latest
+            archives: darwin-arm64 darwin-x86_64
+    runs-on: ${{ matrix.os }}
+    permissions: {}
+    env:
+      VERSION: ${{ needs.get-version.outputs.version }}
+    steps:
+      - name: Check the binaries
+        shell: bash
+        run: |
+          for name in ${{ matrix.archives }}; do
+            mkdir "$name" && cd "$name"
+            for file in "prism-$name.tar.gz" "prism-$name.tar.gz.sha256"; do
+              curl -fsSLO --retry 5 --retry-all-errors "https://github.com/${{ github.repository }}/releases/download/v$VERSION/$file"
+            done
+            shasum -a 256 -c "prism-$name.tar.gz.sha256"
+            tar xzf "prism-$name.tar.gz"
+            test "$(./prism-server --version)" = "prism-server $VERSION"
+            test "$(./prism-cli --version)" = "prism-cli $VERSION"
+            cd ..
+          done
+
+      - name: Check the Docker image
+        if: runner.os == 'Linux'
+        run: |
+          test "$(docker run --rm --entrypoint prism-server "ghcr.io/${{ github.repository }}:$VERSION" --version)" = "prism-server $VERSION"
