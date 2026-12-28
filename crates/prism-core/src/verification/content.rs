@@ -6,6 +6,7 @@
 use super::{
     fields::{self, Fields, FromHex},
     header::ParsedHeader,
+    logs::LogQuery,
     receipt::ParsedReceipt,
     rules::{Rule, Types},
     transaction::ParsedTransaction,
@@ -15,7 +16,7 @@ use alloy_consensus::{
     proofs::calculate_withdrawals_root, Header, EMPTY_OMMER_ROOT_HASH, EMPTY_ROOT_HASH,
 };
 use alloy_eips::eip4895::Withdrawal;
-use alloy_primitives::{Address, B256, U256};
+use alloy_primitives::{Address, Bloom, B256, U256};
 use alloy_trie::root::ordered_trie_root_encoded;
 use rayon::prelude::*;
 use serde_json::Value;
@@ -31,6 +32,7 @@ pub(super) struct KnownBlock {
     timestamp: u64,
     base_fee: Option<u64>,
     receipts_root: B256,
+    logs_bloom: Bloom,
 }
 
 impl KnownBlock {
@@ -40,7 +42,13 @@ impl KnownBlock {
             timestamp: header.timestamp,
             base_fee: header.base_fee_per_gas,
             receipts_root: header.receipts_root,
+            logs_bloom: header.logs_bloom,
         }
+    }
+
+    /// Returns `false` if the block certainly has no log that belongs to the filter.
+    pub(super) fn may_have_logs(&self, query: &LogQuery) -> bool {
+        query.may_be_in(&self.logs_bloom)
     }
 
     pub(super) fn has_no_receipts(&self) -> bool {
@@ -557,6 +565,18 @@ pub(super) fn compare_receipts(
     Ok(comparisons)
 }
 
+/// Returns `true` if both receipts have the same form, but different content, as far as the block
+/// covers it. One that cannot be read, or that has a status instead of a root, only has another
+/// form.
+pub(super) fn is_other_receipt(first: &Value, second: &Value) -> bool {
+    let read = |receipt| ParsedReceipt::read(receipt).ok();
+    let hash = |receipt: &Value| fields::read::<B256>(&receipt["blockHash"]).ok();
+    read(first).zip(read(second)).is_some_and(|(parsed, other)| {
+        parsed.has_status == other.has_status &&
+            (parsed.encoded != other.encoded || hash(first) != hash(second))
+    })
+}
+
 fn compare_receipt_with_transaction(
     receipt: &ParsedReceipt<'_>,
     transaction: &KnownTransaction,
@@ -581,12 +601,20 @@ fn compare_receipt_with_transaction(
         (Some(_), contract) => {
             comparisons.compare_nothing(check, Rule::ContractAddress, None::<Address>, contract);
         }
-        // Client software does not agree on the address if the transaction failed
-        (None, Some(contract)) if receipt.is_success => {
+        (None, contract) => {
             let created = transaction.sender.create(transaction.nonce);
-            comparisons.compare(check, Rule::ContractAddress, created, contract);
+            match contract {
+                Some(contract) if receipt.is_success => {
+                    comparisons.compare(check, Rule::ContractAddress, created, contract);
+                }
+                // Client software does not agree on the address if the transaction failed
+                None if !receipt.is_success => comparisons.not_hashed.push("contractAddress"),
+                Some(contract) if contract == created => {
+                    comparisons.not_hashed.push("contractAddress");
+                }
+                _ => comparisons.add_missing(check, "contractAddress"),
+            }
         }
-        (None, _) => comparisons.not_hashed.push("contractAddress"),
     }
 
     let (check, price) = (Check::Fields, transaction.gas_price);

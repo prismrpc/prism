@@ -47,12 +47,13 @@ mod variables;
 
 use crate::{
     cache::CacheManagerConfig,
+    light_client::LightClientConfig,
     types::UpstreamConfig,
     upstream::{
         http_client::DEFAULT_MAX_RESPONSE_SIZE_MB, ConsensusConfig, HedgeConfig, ScoringConfig,
     },
     utils::MASKED,
-    verification::VerificationConfig,
+    verification::{VerificationConfig, MAINNET},
 };
 use config::{Config, ConfigError, Environment, File};
 use serde::{Deserialize, Serialize};
@@ -428,6 +429,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub verification: VerificationConfig,
 
+    /// Whether the blocks of Ethereum mainnet are proven with the signatures of its validators.
+    #[serde(default)]
+    pub light_client: LightClientConfig,
+
     /// Paths of the settings in the file that Prism does not know, for example
     /// `upstreams.providers[0].wieght`. [`Self::validate`] logs a warning for each.
     #[serde(skip)]
@@ -553,6 +558,7 @@ impl Default for AppConfig {
             scoring: ScoringConfig::default(),
             consensus: ConsensusConfig::default(),
             verification: VerificationConfig::default(),
+            light_client: LightClientConfig::default(),
             unknown_settings: Vec::new(),
         }
     }
@@ -704,6 +710,7 @@ impl AppConfig {
     /// - At least one upstream provider is configured
     /// - All URLs are properly formatted
     /// - All providers have the same chain ID
+    /// - The light client is only used for Ethereum mainnet
     /// - All numeric values are greater than zero where required
     /// - Logging level and format are known
     ///
@@ -767,6 +774,9 @@ impl AppConfig {
             );
         }
 
+        self.validate_verification()?;
+        self.validate_light_client()?;
+
         if self.server.bind_port == 0 {
             return Err("Bind port must be greater than 0".to_string());
         }
@@ -819,6 +829,63 @@ impl AppConfig {
             }
         }
 
+        Ok(())
+    }
+
+    fn validate_verification(&self) -> Result<(), String> {
+        if self.consensus.enabled && self.consensus.compare_hashes && !self.verification.enabled {
+            return Err("consensus.compare_hashes needs verification.enabled = true, because the \
+                        content of an answer is compared with the hash"
+                .to_string());
+        }
+        let VerificationConfig { enabled, receipts, logs, max_log_blocks, .. } = self.verification;
+        if enabled && (receipts || logs) && !self.cache.enabled {
+            return Err("verification.receipts and verification.logs need cache.enabled = true, \
+                        because each check requests a whole block"
+                .to_string());
+        }
+        let methods = &self.consensus.methods;
+        let needs_agreement = |method: &str| methods.iter().any(|other| other == method);
+        let replaces_agreement = (receipts && needs_agreement("eth_getTransactionReceipt")) ||
+            (logs && needs_agreement("eth_getLogs"));
+        if enabled &&
+            self.consensus.enabled &&
+            replaces_agreement &&
+            !needs_agreement("eth_getBlockByNumber")
+        {
+            return Err("verification.receipts and verification.logs need eth_getBlockByNumber in \
+                        consensus.methods if consensus is used for receipts or logs, because the \
+                        answer is taken from the block"
+                .to_string());
+        }
+        if enabled && logs && max_log_blocks == 0 {
+            return Err("verification.max_log_blocks must be greater than 0".to_string());
+        }
+        Ok(())
+    }
+
+    fn validate_light_client(&self) -> Result<(), String> {
+        self.light_client.validate()?;
+        if !self.light_client.enabled {
+            if self.verification.enabled && self.verification.state_proofs {
+                return Err("verification.state_proofs needs light_client.enabled = true, because \
+                            proofs are checked against proven blocks"
+                    .to_string());
+            }
+            return Ok(());
+        }
+        if !self.verification.enabled {
+            return Err("light_client needs verification.enabled = true, because the check of \
+                        answers uses the proven blocks"
+                .to_string());
+        }
+        let is_other = |provider: &&UpstreamProvider| provider.chain_id != MAINNET;
+        if let Some(provider) = self.upstreams.providers.iter().find(is_other) {
+            return Err(format!(
+                "light_client only works for Ethereum mainnet, but {} has chain_id {}",
+                provider.name, provider.chain_id
+            ));
+        }
         Ok(())
     }
 
@@ -1215,11 +1282,80 @@ cache_ttl_seconds = 600
             ("[verification]\nstrict = true", true, true),
         ] {
             let config = load_toml(toml);
-            assert_eq!(config.verification, VerificationConfig { enabled, strict }, "{toml}");
+            let expected = VerificationConfig { enabled, strict, ..VerificationConfig::default() };
+            assert_eq!(config.verification, expected, "{toml}");
             assert_eq!(config.unknown_settings, Vec::<String>::new());
         }
         let config = load_toml("[verification]\nenable = false");
         assert_eq!(config.unknown_settings, ["verification.enable"]);
+    }
+
+    #[test]
+    fn test_light_client_is_off_and_its_settings_are_checked() {
+        let load = |toml: &str| {
+            let mut config = load_toml(toml);
+            config.upstreams = AppConfig::default().upstreams;
+            config
+        };
+        let config = load("");
+        assert_eq!(config.light_client, LightClientConfig::default());
+        assert!(!config.light_client.enabled);
+        // Invalid settings do not matter then
+        assert_eq!(load("[light_client]\nbeacon_urls = []").validate(), Ok(()));
+
+        let hash = "0x".to_string() + &"ab".repeat(32);
+        for (settings, error) in [
+            (String::new(), None),
+            ("beacon_urls = [\"http://localhost:5052\"]".into(), None),
+            (format!("checkpoint = \"{hash}\"\ncheckpoint_urls = []"), None),
+            ("checkpoint_urls = []".into(), Some("checkpoint_urls must not be empty")),
+            ("beacon_urls = []".into(), Some("beacon_urls must not be empty")),
+            ("beacon_urls = [\"https://a.io\", \"a.io\"]".into(), Some("beacon_urls[1] is not")),
+            ("checkpoint = \"0x12\"".into(), Some("checkpoint is not a block hash")),
+            ("[verification]\nenabled = false".into(), Some("needs verification.enabled")),
+            ("[verification]\nstate_proofs = true".into(), None),
+        ] {
+            let result = load(&format!("[light_client]\nenabled = true\n{settings}")).validate();
+            match error {
+                None => assert_eq!(result, Ok(()), "{settings}"),
+                Some(error) => assert!(result.unwrap_err().contains(error), "{settings}"),
+            }
+        }
+
+        let result = load(
+            "[consensus]\nenabled = true\ncompare_hashes = true\n[verification]\nenabled = false",
+        )
+        .validate();
+        assert!(result.unwrap_err().contains("compare_hashes needs verification.enabled"));
+
+        for (settings, error) in [
+            ("receipts = true", None),
+            ("logs = true", None),
+            ("receipts = true\n[cache]\nenabled = false", Some("need cache.enabled")),
+            ("logs = true\n[cache]\nenabled = false", Some("need cache.enabled")),
+            ("logs = true\nmax_log_blocks = 0", Some("max_log_blocks must be")),
+            (
+                "logs = true\n[consensus]\nenabled = true\nmethods = [\"eth_getLogs\"]",
+                Some("need eth_getBlockByNumber in consensus.methods"),
+            ),
+            ("receipts = true\n[consensus]\nenabled = true\nmethods = [\"eth_getLogs\"]", None),
+            ("receipts = true\nlogs = true\n[consensus]\nenabled = true", None),
+        ] {
+            let result = load(&format!("[verification]\n{settings}")).validate();
+            match error {
+                None => assert_eq!(result, Ok(()), "{settings}"),
+                Some(error) => assert!(result.unwrap_err().contains(error), "{settings}"),
+            }
+        }
+
+        let result = load("[verification]\nstate_proofs = true").validate();
+        assert!(result.unwrap_err().contains("state_proofs needs light_client.enabled"));
+
+        let mut config = load("[light_client]\nenabled = true");
+        for provider in &mut config.upstreams.providers {
+            provider.chain_id = 10;
+        }
+        assert!(config.validate().unwrap_err().contains("only works for Ethereum mainnet"));
     }
 
     #[test]

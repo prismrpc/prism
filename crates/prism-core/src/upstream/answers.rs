@@ -11,7 +11,8 @@ use crate::{
     metrics::record_answer_check,
     types::{Agreement, JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
     verification::{
-        Check, Mismatch, Outcome, PartOutcome, Parts, Reason, Report, Requested, Verified, Verifier,
+        Check, Mismatch, Outcome, PartOutcome, Parts, Reason, ReceiptsMatch, Report, Requested,
+        Verified, Verifier,
     },
 };
 use alloy_primitives::B256;
@@ -229,7 +230,16 @@ impl AnswerChecks {
                 Relation::None
             };
         }
-        let is_verified = answer.parts.contains(&(check, PartOutcome::Verified));
+        let has_verified = |check| answer.parts.contains(&(check, PartOutcome::Verified));
+        if has_verified(Check::Chain) {
+            // It is the proven block. After a reorg, a transaction can be in another one
+            let is_same_height = first.mismatch.block.is_some() &&
+                requested.block_in(result).map(|(number, _)| number) == first.mismatch.block;
+            if is_same_height || matches!(requested, Requested::Transaction(_)) {
+                return Relation::Replacement;
+            }
+        }
+        let is_verified = has_verified(check);
         if is_verified && (is_other_block || requested.hash_in(result) == Some(subject)) {
             return Relation::Replacement;
         }
@@ -258,12 +268,26 @@ impl AnswerChecks {
     /// Penalizes an upstream, because another one had content that matches the same hash.
     fn penalize(&self, accused: &Accused) {
         let check = accused.mismatch.check;
-        let Accused { upstream, consequences, .. } = accused;
-        tracing::warn!(
-            %upstream,
-            check = check.as_str(),
-            "provider sent wrong content, another one has content that matches the same hash"
-        );
+        let Accused { upstream, .. } = accused;
+        if check == Check::Chain {
+            tracing::warn!(
+                %upstream,
+                block = accused.mismatch.block,
+                "provider sent a block that is not part of the chain, the light client has proven \
+                 another one"
+            );
+        } else {
+            tracing::warn!(
+                %upstream,
+                check = check.as_str(),
+                "provider sent wrong content, another one has content that matches the same hash"
+            );
+        }
+        self.punish(check, upstream, &accused.consequences);
+    }
+
+    /// Counts wrong content, and lets the upstream be asked last for a while.
+    fn punish(&self, check: Check, upstream: &Arc<str>, consequences: &Consequences) {
         record_answer_check(upstream, check.as_str(), "wrong");
         consequences.failed_requests.fetch_add(1, Ordering::Relaxed);
         let until = super::endpoint::now_ms() + PAUSE_MS;
@@ -326,6 +350,46 @@ impl AnswerCheck {
         &self.shared
     }
 
+    /// Returns `true` if the light client has proven another block for this number.
+    pub(super) fn has_other_proven_block(&self, number: u64, hash: [u8; 32]) -> bool {
+        self.shared.verifier.proven_blocks().has_other((number, hash.into()))
+    }
+
+    /// Counts whether the state of an account matches the proven block.
+    pub(super) fn record_state(&self, is_proven: bool) {
+        let outcome = if is_proven {
+            PartOutcome::Verified
+        } else {
+            PartOutcome::Mismatch
+        };
+        record_answer_check(&self.upstream, Check::State.as_str(), outcome.as_str());
+    }
+
+    /// Returns the receipts of this block again, unless only those may be cached that were compared
+    /// completely, and these were not.
+    pub(super) async fn cacheable_receipts(&self, block: B256, receipts: Value) -> Option<Value> {
+        let verifier = Arc::clone(&self.shared.verifier);
+        if !verifier.caches_only_checked_receipts() {
+            return Some(receipts);
+        }
+        let check = tokio::task::spawn_blocking(move || {
+            let result = verifier.compare_receipts(block, receipts.as_array()?);
+            (result == ReceiptsMatch::Yes).then_some(receipts)
+        });
+        check.await.ok().flatten()
+    }
+
+    /// Penalizes the upstream, because what it sent for this block is certainly wrong.
+    pub(super) fn penalize_wrong(&self, check: Check, block: u64) {
+        tracing::warn!(
+            upstream = %self.upstream,
+            block,
+            check = check.as_str(),
+            "provider sent content that does not match the block"
+        );
+        self.shared.punish(check, &self.upstream, &self.consequences);
+    }
+
     /// Returns the answer, or [`UpstreamError::HashMismatch`] if it does not match its hash.
     pub(super) async fn check(
         &self,
@@ -379,7 +443,8 @@ impl AnswerCheck {
                 let accused = Accused { upstream, mismatch: mismatch.clone(), consequences };
                 if mismatch.is_wrong {
                     self.shared.penalize(&accused);
-                } else {
+                } else if mismatch.check != Check::Chain {
+                    // A replaced block is normal during a reorg
                     self.shared.accuse(accused);
                 }
                 Err(Box::new(mismatch))

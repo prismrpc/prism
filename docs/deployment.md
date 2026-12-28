@@ -20,7 +20,7 @@ The fastest way to get Prism running:
 
 ```bash
 # Pull the Docker image
-docker pull ghcr.io/prismrpc/prism:0.4.0
+docker pull ghcr.io/prismrpc/prism:0.5.0
 
 # Create a config file, then replace the example provider URLs in it with yours
 curl -o config.toml https://raw.githubusercontent.com/prismrpc/prism/main/config/docker.toml
@@ -31,7 +31,7 @@ docker run -d \
   -p 3030:3030 \
   -v $(pwd)/config.toml:/app/config/config.toml:ro \
   -v prism-db:/app/db \
-  ghcr.io/prismrpc/prism:0.4.0
+  ghcr.io/prismrpc/prism:0.5.0
 
 # Create an API key. It is shown only once
 docker exec prism prism-cli auth create --name my-app
@@ -58,7 +58,7 @@ curl -X POST http://localhost:3030/ \
 
 ```bash
 # Pull the image
-docker pull ghcr.io/prismrpc/prism:0.4.0
+docker pull ghcr.io/prismrpc/prism:0.5.0
 
 # Create directories
 mkdir -p config db
@@ -74,7 +74,7 @@ docker run -d \
   -p 3030:3030 \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
   -v $(pwd)/db:/app/db \
-  ghcr.io/prismrpc/prism:0.4.0
+  ghcr.io/prismrpc/prism:0.5.0
 ```
 
 ### Using Docker Compose
@@ -127,10 +127,10 @@ Download from [GitHub Releases](https://github.com/prismrpc/prism/releases):
 
 ```bash
 # Linux x86_64
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.4.0/prism-linux-x86_64.tar.gz
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.5.0/prism-linux-x86_64.tar.gz
 
 # Verify checksum
-curl -LO https://github.com/prismrpc/prism/releases/download/v0.4.0/prism-linux-x86_64.tar.gz.sha256
+curl -LO https://github.com/prismrpc/prism/releases/download/v0.5.0/prism-linux-x86_64.tar.gz.sha256
 sha256sum -c prism-linux-x86_64.tar.gz.sha256
 
 # Extract
@@ -294,7 +294,7 @@ cargo run --bin cli -- config validate
 # Or with Docker
 docker run --rm --entrypoint prism-cli \
   -v $(pwd)/config/config.toml:/app/config/config.toml:ro \
-  ghcr.io/prismrpc/prism:0.4.0 \
+  ghcr.io/prismrpc/prism:0.5.0 \
   config validate
 ```
 
@@ -336,13 +336,19 @@ rpc_consensus_queries_total{method,outcome}   # agreed, conflict, timing or too_
 
 # Checks against the block hash
 rpc_answer_checks_total{upstream,check,outcome}   # verified, mismatch, wrong, differs, unchecked or suspended
+
+# Light client, if it is enabled
+rpc_light_client_block{kind}   # Newest proven block: head or finalized
+
+# Requests that are checked with state_proofs, receipts or logs in [verification]
+rpc_checked_requests_total{method,outcome}   # checked, not_checked or wrong
 ```
 
 Methods that Prism does not support are counted as `method="unsupported"`.
 
 `outcome="conflict"` means that providers contradict each other, so one of them has wrong data. The log then contains a warning with their names. See [consensus](./components/consensus/README.md#key-metrics-to-track) for the other values.
 
-`outcome="wrong"` means that a provider returned a block, transaction or receipts that do not match their hash, while another one had content that does. See [verification](./components/verification/README.md).
+`outcome="wrong"` means that a provider returned a block, transaction or receipts that do not match their hash, while another one had content that does. See [verification](./components/verification/README.md). With `check="chain"`, the block is not the one that the [light client](./components/light-client/README.md) has proven.
 
 For percentiles, add up the buckets first:
 

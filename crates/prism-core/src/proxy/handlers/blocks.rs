@@ -16,13 +16,14 @@ use crate::{
     types::{Agreement, CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
     upstream::consensus::CachedData,
     utils::{block_param::BlockTag, BlockParameter},
+    verification::ReceiptsMatch,
 };
 
 use super::super::{errors::ProxyError, utils::parse_hash};
 
 /// Block that an `eth_getBlockReceipts` request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequestedBlock {
+pub(crate) enum RequestedBlock {
     Number(u64),
     Hash([u8; 32]),
 }
@@ -33,7 +34,7 @@ impl RequestedBlock {
     ///
     /// Returns `None` for tags, and for everything that Prism does not know, such as
     /// `requireCanonical` or invalid parameters. A provider has to answer those.
-    fn from_params(params: Option<&Value>) -> Option<Self> {
+    pub(crate) fn from_params(params: Option<&Value>) -> Option<Self> {
         let [block] = params?.as_array()?.as_slice() else {
             return None;
         };
@@ -53,6 +54,13 @@ impl RequestedBlock {
             _ => None,
         }
     }
+}
+
+/// What was known before the receipts of a block were requested. It limits what may be cached.
+#[derive(Clone, Copy)]
+pub(crate) struct ReceiptsFetch {
+    snapshot: CacheSnapshot,
+    safe_block: u64,
 }
 
 /// Handler for block-related RPC methods.
@@ -234,24 +242,48 @@ impl BlocksHandler {
         debug!(?block, "block receipts cache miss, fetching from upstream");
         self.ctx.metrics_collector.record_cache_miss("eth_getBlockReceipts");
 
-        let cache_manager = &self.ctx.cache_manager;
-        let snapshot = cache_manager.log_cache.snapshot();
-        let safe_block = cache_manager.log_cache.safe_block(cache_manager.get_current_tip());
-        let response = self.ctx.forward_to_upstream(&request).await?;
-
-        if let Some(receipts) = response.result.as_ref().and_then(Value::as_array) {
-            if self.ctx.may_cache(response.agreement, CachedData::Receipts).await {
-                let with_logs = self.ctx.may_cache(response.agreement, CachedData::Logs).await;
-                let safe_block = with_logs.then_some(safe_block);
-                self.cache_receipts_from_response(receipts, block, snapshot, safe_block).await;
-            }
-        }
-
+        let (response, started) = self.fetch_receipts(&request).await?;
+        self.cache_receipts(&response, block, started).await;
         Ok(response)
     }
 
+    /// Requests the receipts of a block, without using or changing the cache.
+    pub(crate) async fn fetch_receipts(
+        &self,
+        request: &JsonRpcRequest,
+    ) -> Result<(JsonRpcResponse, ReceiptsFetch), ProxyError> {
+        let started = self.start_receipts_fetch();
+        Ok((self.ctx.forward_to_upstream(request).await?, started))
+    }
+
+    /// Returns the state of the cache before receipts are requested.
+    pub(crate) fn start_receipts_fetch(&self) -> ReceiptsFetch {
+        let cache_manager = &self.ctx.cache_manager;
+        ReceiptsFetch {
+            snapshot: cache_manager.log_cache.snapshot(),
+            safe_block: cache_manager.log_cache.safe_block(cache_manager.get_current_tip()),
+        }
+    }
+
+    /// Caches the answer to [`Self::fetch_receipts`], as far as consensus allows it.
+    pub(crate) async fn cache_receipts(
+        &self,
+        response: &JsonRpcResponse,
+        block: RequestedBlock,
+        ReceiptsFetch { snapshot, safe_block }: ReceiptsFetch,
+    ) {
+        let Some(receipts) = response.result.as_ref().and_then(Value::as_array) else {
+            return;
+        };
+        if self.ctx.may_cache(response.agreement, CachedData::Receipts).await {
+            let with_logs = self.ctx.may_cache(response.agreement, CachedData::Logs).await;
+            let safe_block = with_logs.then_some(safe_block);
+            self.cache_receipts_from_response(receipts, block, snapshot, safe_block).await;
+        }
+    }
+
     /// Builds the list of all receipts of a block, or returns `None` if one of them is missing.
-    fn receipts_from_cache(&self, block: RequestedBlock) -> Option<Value> {
+    pub(crate) fn receipts_from_cache(&self, block: RequestedBlock) -> Option<Value> {
         let cache_manager = &self.ctx.cache_manager;
         // Not with the functions for whole blocks, which count for the hit rate of block requests
         let hash = match block {
@@ -310,6 +342,13 @@ impl BlocksHandler {
                 transaction_count = body.transactions.len(),
                 "provider returned other receipts than those of the cached block, not caching them"
             );
+            return;
+        }
+        let verifier = self.ctx.upstream_manager.verifier();
+        if verifier.caches_only_checked_receipts() &&
+            verifier.compare_receipts(header.hash.into(), receipts) != ReceiptsMatch::Yes
+        {
+            debug!(?block, "the receipts were not checked, not caching them");
             return;
         }
         let is_confirmed = matches!(block, RequestedBlock::Number(_));

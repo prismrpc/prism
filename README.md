@@ -24,6 +24,7 @@ Prism sits between your services and one or more Ethereum RPC providers. Your ap
 | **Reorgs** | Prism follows the chain tip and removes replaced blocks from the cache |
 | **Consensus** | Optionally asks several providers, compares their answers, and caches only what enough of them agree on. If they contradict each other, the client gets an error |
 | **Checked answers** | Blocks, transactions and the receipts of a block are checked against the block hash. If an answer does not match, other providers are asked. [What this covers](docs/components/verification/README.md) |
+| **Light client** | Optional, for Ethereum mainnet. Proves which blocks are part of the chain with the signatures of the validators, so that a provider cannot invent one. Built in, needs only the URL of a beacon node, by default a public one. [How it works](docs/components/light-client/README.md) |
 | **Hedging** | Optionally asks a second provider if the first one takes longer than usual |
 | **API keys** | Optional, with allowed methods, rate limits and daily limits |
 | **Metrics** | For Prometheus |

@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Released]
 
+## [Version 0.5.0](https://github.com/prismrpc/prism/releases/tag/v0.5.0)
+
+### Added
+* Optional light client for Ethereum mainnet. It proves which blocks are part of the chain, with the signatures of Ethereum's validators, and Prism compares the blocks, transactions and block receipts of all providers with them. A provider can then no longer invent a block, or return one that was replaced, once the block is proven. This takes about 12 seconds for a new block. When it starts, it also proves the blocks of the last 27 hours. If the block of a provider is not the proven one, other providers are asked. For finalized blocks, the client gets an error if none has the right one. It is a part of Prism, so there is no other program to run. It needs a beacon node, by default a public one, and a new version of Prism for each hard fork. `eth_call` is not proven, and balances, single receipts and logs only with the settings below. Turn it on with `enabled = true` in the new section `[light_client]`. See [light client](docs/components/light-client/README.md)
+* Balances, nonces, contract code and storage can be proven as well, with `state_proofs = true` in `[verification]` and the light client. Prism then requests them with `eth_getProof`, and checks the proof against a proven block. A wrong value is never used. If no provider has a proof, the request is answered as before. `latest` is the newest proven block then, about 12 to 24 seconds behind. See [state proofs](docs/components/light-client/README.md#state-proofs)
+* Single receipts and logs can be compared with their blocks, with `receipts = true` and `logs = true` in `[verification]`. For logs, Prism then takes them from the receipts of the blocks, so a provider cannot change or leave out one. This needs more requests to providers, so both are off by default. Requests for the logs of more than `max_log_blocks` blocks (100 by default) are answered as before. See [single receipts and logs](docs/components/verification/README.md#single-receipts-and-logs)
+* `compare_hashes = true` in `[consensus]` saves traffic. For blocks with full transactions and the receipts of a block, one provider sends the content, which Prism compares with the hash of the block, and the others only confirm this hash. If anything does not match, whole answers are compared as before. It is off by default. See [`compare_hashes`](docs/components/consensus/configuration.md#compare_hashes-bool)
+* `rpc_checked_requests_total` counts requests with these checks, with the labels `method` and `outcome` (`checked`, `not_checked` or `wrong`)
+* `rpc_light_client_block` shows the newest block that is proven, with the label `kind` (`head` or `finalized`). `rpc_answer_checks_total` has the new value `chain` for `check`
+
+### Changed
+* In the library, `AppConfig` has the new field `light_client`, `ConsensusConfig` the new field `compare_hashes`, `VerificationConfig` the new fields `state_proofs`, `receipts`, `logs` and `max_log_blocks`, `Check` the new variants `Chain` and `State`, and `UpstreamError` the new variant `NoMatchingAnswer`
+
+### Fixed
+* New blocks were sometimes not loaded in advance, because a provider announces a block over WebSocket a moment before all of its servers have it. The log then said that the provider returned another block. Prism now asks again for up to four seconds
+
 ## [Version 0.4.0](https://github.com/prismrpc/prism/releases/tag/v0.4.0)
 
 ### Added

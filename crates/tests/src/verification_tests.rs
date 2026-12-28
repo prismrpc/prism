@@ -333,7 +333,11 @@ impl Provider {
         let behavior = Arc::new(Mutex::new(behavior));
         let (methods, current) = (Arc::clone(&requests), Arc::clone(&behavior));
         let respond = move |Json(request): Json<Value>| {
-            methods.lock().unwrap().push(request["method"].as_str().unwrap().to_string());
+            let mut method = request["method"].as_str().unwrap().to_string();
+            if request["params"][1] == false {
+                method += " with hashes";
+            }
+            methods.lock().unwrap().push(method);
             let (reply, delay) = reply(chain, *current.lock().unwrap(), &request);
             let id = request["id"].clone();
             let response = match reply {
@@ -504,17 +508,33 @@ fn with_consensus() -> UpstreamManagerBuilder {
     builder().consensus_config(ConsensusConfig { enabled: true, ..ConsensusConfig::default() })
 }
 
+/// The providers only have to agree on the hash of a block.
+fn with_hashes() -> UpstreamManagerBuilder {
+    let config =
+        ConsensusConfig { enabled: true, compare_hashes: true, ..ConsensusConfig::default() };
+    builder().consensus_config(config)
+}
+
 fn strict() -> UpstreamManagerBuilder {
     let config = VerificationConfig { strict: true, ..VerificationConfig::default() };
     builder().verification_config(config)
 }
 
+/// Asks a second provider if the first one is slow, after the default delay.
+fn with_hedging() -> UpstreamManagerBuilder {
+    builder().hedge_config(HedgeConfig { enabled: true, ..HedgeConfig::default() })
+}
+
 /// The three ways to select a provider without consensus.
+///
+/// Tests count the requests, so a slow machine must not cause a hedged one.
 fn strategies() -> [UpstreamManagerBuilder; 3] {
+    let (enabled, min_delay_ms, max_delay_ms) = (true, 5000, 5000);
+    let hedging = HedgeConfig { enabled, min_delay_ms, max_delay_ms, ..HedgeConfig::default() };
     [
         builder(),
         builder().scoring_config(ScoringConfig { enabled: true, ..ScoringConfig::default() }),
-        builder().hedge_config(HedgeConfig { enabled: true, ..HedgeConfig::default() }),
+        builder().hedge_config(hedging),
     ]
 }
 
@@ -845,6 +865,89 @@ async fn test_wrong_answers_are_no_votes_in_consensus() {
     setup.assert_penalized(&[true, true, false, false]).await;
 }
 
+/// One provider sends the content, and another one only the header.
+#[tokio::test]
+async fn test_providers_only_agree_on_the_hash() {
+    let setup = Setup::new(Chain::Ethereum, &[Honest; 3], with_hashes()).await;
+    let methods = || {
+        let take = |provider: &Provider| std::mem::take(&mut *provider.requests.lock().unwrap());
+        setup.providers.iter().map(take).collect::<Vec<_>>()
+    };
+    let none = Vec::<String>::new();
+    let header = vec![format!("{BY_NUMBER} with hashes")];
+    assert_answer(setup.block(1).await, &setup.chain.block(1), MISS);
+    assert_eq!(methods(), [vec![BY_NUMBER.to_string()], header.clone(), none.clone()]);
+
+    // The hash of this block is known now
+    assert_answer(setup.receipts(1).await, &setup.chain.receipts(1), MISS);
+    assert_eq!(methods(), [vec![RECEIPTS.to_string()], none.clone(), none.clone()]);
+    // Both are cached
+    assert_answer(setup.block(1).await, &setup.chain.block(1), FULL);
+    assert_answer(setup.receipts(1).await, &setup.chain.receipts(1), FULL);
+    assert_eq!(methods(), [none.clone(), none.clone(), none.clone()]);
+
+    // The client knows the hash
+    let block = setup.chain.block(2);
+    let answer = setup.call(BY_HASH, json!([block["hash"], true])).await;
+    assert_answer(answer, &block, MISS);
+    assert_eq!(methods(), [vec![BY_HASH.to_string()], none.clone(), none.clone()]);
+
+    // A reorg can still replace this one, so it is confirmed each time
+    assert_answer(setup.block(TIP).await, &setup.chain.block(TIP), MISS);
+    assert_eq!(methods(), [vec![BY_NUMBER.to_string()], header.clone(), none.clone()]);
+    assert_answer(setup.receipts(TIP).await, &setup.chain.receipts(TIP), MISS);
+    assert_eq!(methods(), [vec![RECEIPTS.to_string()], header, none]);
+}
+
+fn without_contract_address(_: &str, result: &mut Value) {
+    let receipts = result.as_array_mut().unwrap();
+    let mut created = receipts.iter_mut().filter(|receipt| receipt["contractAddress"].is_string());
+    created.next().unwrap()["contractAddress"] = Value::Null;
+}
+
+fn without_gas(_: &str, result: &mut Value) {
+    result[0].as_object_mut().unwrap().remove("gasUsed").unwrap();
+}
+
+/// Then whole answers are compared, so the result is the same as without the setting.
+#[tokio::test]
+async fn test_without_agreement_on_the_hash_whole_answers_are_compared() {
+    for behaviors in [
+        [Changes(wrong), Honest, Honest],
+        [Honest, Changes(wrong), Honest],
+        [Invents, Honest, Honest],
+        [Honest, Invents, Honest],
+        [Changes(evading), Honest, Honest],
+        [Null, Honest, Honest],
+        [Honest, Null, Honest],
+        [Error(-32000, "server error"), Honest, Honest],
+        [Honest, Status(500), Honest],
+        [OnlyReceipts(&Changes(wrong)), Honest, Honest],
+        [OnlyReceipts(&Changes(evading)), Honest, Honest],
+        [OnlyReceipts(&Changes(without_contract_address)), Honest, Honest],
+        [OnlyReceipts(&Changes(without_gas)), Honest, Honest],
+    ] {
+        let setup = Setup::new(Chain::Ethereum, &behaviors, with_hashes()).await;
+        for number in 1..=3 {
+            assert_eq!(setup.block(number).await.0, setup.chain.block(number));
+            assert_eq!(setup.receipts(number).await.0, setup.chain.receipts(number));
+        }
+    }
+
+    let setup = Setup::new(Chain::Ethereum, &[Invents, Honest], with_hashes()).await;
+    let error = setup.try_call(BY_NUMBER, json!([hex(1), true])).await.unwrap_err();
+    assert!(error.contains("onsensus"), "{error}");
+
+    // Their hashes cannot be checked
+    for chain in [Chain::OtherHeader, Chain::OtherReceipts, Chain::OpStack] {
+        let setup = Setup::new(chain, &[Honest; 3], with_hashes()).await;
+        for number in 1..=5 {
+            assert!(setup.block(number).await.0 == chain.block(number), "{chain:?}");
+            assert!(setup.receipts(number).await.0 == chain.receipts(number), "{chain:?}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn test_consensus_on_a_chain_with_other_rules() {
     let setup = Setup::new(Chain::OtherReceipts, &[Honest; 3], with_consensus()).await;
@@ -872,7 +975,8 @@ async fn test_consensus_on_a_chain_with_other_rules() {
 
 #[tokio::test]
 async fn test_checks_can_be_changed_at_runtime() {
-    let config = |enabled, strict| VerificationConfig { enabled, strict };
+    let config =
+        |enabled, strict| VerificationConfig { enabled, strict, ..VerificationConfig::default() };
     let builder = builder().verification_config(config(false, false));
     let setup = Setup::new(Chain::Ethereum, &[Changes(wrong)], builder).await;
     let expected = changed(BY_NUMBER, setup.chain.block(1), wrong);
@@ -1072,8 +1176,8 @@ async fn test_two_others_are_asked_after_earlier_failures() {
 /// The first provider is still working on the request when the second one sends a wrong answer.
 #[tokio::test]
 async fn test_a_slow_provider_is_not_asked_twice() {
-    let [_, _, hedging] = strategies();
-    let setup = Setup::new(Chain::Ethereum, &[Slow(700, &Honest), Changes(wrong)], hedging).await;
+    let behaviors = [Slow(700, &Honest), Changes(wrong)];
+    let setup = Setup::new(Chain::Ethereum, &behaviors, with_hedging()).await;
     for _ in 0..20 {
         setup.upstreams.get_hedge_executor().record_latency("provider-0", 10);
     }
@@ -1360,11 +1464,11 @@ const CHAINS: [Chain; 5] = [
 const STRATEGIES: [&str; 4] = ["time", "score", "hedging", "consensus"];
 
 fn builder_for(strategy: &str) -> UpstreamManagerBuilder {
-    let [time, score, hedging] = strategies();
+    let [time, score, _] = strategies();
     match strategy {
         "time" => time,
         "score" => score,
-        "hedging" => hedging,
+        "hedging" => with_hedging(),
         _ => with_consensus(),
     }
 }
@@ -1562,7 +1666,7 @@ async fn run_scenario(seed: u64) -> Counts {
     let goes_down = random.choose(&[None, Some(0), Some(1), Some(2)]);
     let scenario = format!("seed {seed}: {chain:?}, {names:?}, {strategy}, down: {goes_down:?}");
     let builder = |enabled| {
-        let config = VerificationConfig { enabled, strict: false };
+        let config = VerificationConfig { enabled, ..VerificationConfig::default() };
         builder_for(strategy).verification_config(config)
     };
     let checked = Setup::new(chain, &original, builder(true)).await;

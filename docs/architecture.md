@@ -130,6 +130,8 @@ prism-core/src/
 │   ├── hedging.rs                  # HedgeExecutor (tail latency optimization)
 │   ├── router/
 │   │   ├── mod.rs                  # RoutingContext
+│   │   ├── hashes.rs               # Consensus about the hash of a block
+│   │   ├── state.rs                # Proven balances, nonces, code and storage
 │   │   └── smart.rs                # SmartRouter (consensus/hedging/scoring, failover)
 │   ├── consensus/
 │   │   ├── mod.rs                  # Consensus module exports
@@ -139,6 +141,8 @@ prism-core/src/
 │   └── errors.rs                   # UpstreamError enum
 │
 ├── verification/                   # Verifier (hashes and roots of blocks, transactions, receipts)
+│
+├── light_client/                   # Proof of block hashes with the sync committee (Ethereum mainnet)
 │
 └── utils/
     ├── mod.rs                      # Utility exports
@@ -509,6 +513,7 @@ max_parallel = 2
 See component-specific documentation for detailed configuration:
 - [Consensus System](components/consensus/README.md)
 - [Verification](components/verification/README.md)
+- [Light Client](components/light-client/README.md)
 - [Hedging System](components/hedging/README.md)
 - [Scoring System](components/scoring/README.md)
 

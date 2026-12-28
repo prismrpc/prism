@@ -1,5 +1,5 @@
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 rust-version = "1.102.0"
 authors = ["Redisun <anon@anon.anon>"]
@@ -57,7 +57,10 @@ sha3 = "0.10.8"
 alloy-consensus = { version = "2.9.1", default-features = false, features = ["std"] }
 alloy-eips = { version = "2.9.1", default-features = false, features = ["std"] }
 alloy-primitives = { version = "1.8.1", default-features = false, features = ["std", "secp256k1"] }
-alloy-trie = { version = "0.9.9", default-features = false, features = ["std"] }
+alloy-trie = { version = "0.9.9", default-features = false, features = ["std", "ethereum"] }
+alloy-rlp = { version = "0.3.12", default-features = false, features = ["std"] }
+# Not on crates.io. The package `zemse-helios-consensus-core` there is a copy by somebody else
+helios-consensus-core = { git = "https://github.com/a16z/helios.git", rev = "499f2af7670830932eadd85c4319b0d8c7569781" }
 argon2 = "0.5"
 ring = "0.17.8"
 ahash = "0.8.12"

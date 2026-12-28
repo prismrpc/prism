@@ -63,6 +63,8 @@ alloy-consensus = { workspace = true }
 alloy-eips = { workspace = true }
 alloy-primitives = { workspace = true }
 alloy-trie = { workspace = true }
+alloy-rlp = { workspace = true }
+helios-consensus-core = { workspace = true }
 argon2 = { workspace = true }
 ring = { workspace = true }
 ahash = { workspace = true }

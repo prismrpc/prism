@@ -79,10 +79,20 @@ AppConfig (Root)
 │   ├── low_participants_behavior
 │   ├── methods: Vec<String>
 │   ├── disagreement_penalty
-│   └── timeout_seconds
-└── verification: VerificationConfig
+│   ├── timeout_seconds
+│   └── compare_hashes
+├── verification: VerificationConfig
+│   ├── enabled
+│   ├── strict
+│   ├── state_proofs
+│   ├── receipts
+│   ├── logs
+│   └── max_log_blocks
+└── light_client: LightClientConfig
     ├── enabled
-    └── strict
+    ├── beacon_urls: Vec<String>
+    ├── checkpoint_urls: Vec<String>
+    └── checkpoint: Option<String>
 ```
 
 ## Configuration Structs
@@ -106,6 +116,7 @@ The root configuration container that holds all application settings.
 - `scoring: ScoringConfig` - Multi-factor scoring configuration for upstream selection
 - `consensus: ConsensusConfig` - Consensus and data validation configuration
 - `verification: VerificationConfig` - Check of answers against the block hash
+- `light_client: LightClientConfig` - Proof that blocks are part of the Ethereum mainnet
 
 **Default Implementation (Lines 299-312 in `crates/prism-core/src/config/mod.rs`):**
 Creates a fully functional default configuration suitable for development environments with two example upstream providers (Infura and Alchemy).
@@ -466,6 +477,7 @@ Configuration for consensus validation across multiple upstreams.
 - `disagreement_penalty: f64` - Score penalty for disagreeing upstreams (default: 10.0)
 - `timeout_seconds: u64` - Consensus operation timeout (default: 10)
 - `ignore_fields: HashMap<String, Vec<String>>` - Fields of the result that are not compared, for each method (default: empty). Prism always ignores a few fields that only some client software returns, such as `blockTimestamp` in logs
+- `compare_hashes: bool` - For blocks with full transactions and the receipts of a block, one upstream sends the content, and the others only confirm the hash of the block. Needs `enabled = true` in `[verification]` (default: false)
 
 **Default Methods List** (Lines 83-91 in `crates/prism-core/src/upstream/consensus/config.rs`):
 ```rust
@@ -594,6 +606,10 @@ PRISM__CONSENSUS__TIMEOUT_SECONDS=10
 **Fields:**
 - `enabled: bool` - Check blocks, transactions and the receipts of a block against the block hash (default: true)
 - `strict: bool` - Return an error if no provider has an answer that matches. Only for chains that calculate their hashes like Ethereum (default: false)
+- `state_proofs: bool` - Request balances, nonces, code and storage with a proof. Needs `enabled = true` in `[light_client]`, otherwise Prism does not start. See [State Proofs](../light-client/README.md#state-proofs) (default: false)
+- `receipts: bool` - Compare single receipts with their block. See [Single Receipts and Logs](../verification/README.md#single-receipts-and-logs) (default: false)
+- `logs: bool` - Take the logs for `eth_getLogs` from the receipts of the blocks (default: false)
+- `max_log_blocks: u64` - For more blocks than this in one request, the logs are not checked (default: 100)
 
 If an answer does not match, up to two other providers are asked. If none of them has one that matches, the client gets one that does not, which is not cached. The exception is content that is certainly wrong, because another provider had content that matches the same hash: this is an error. With `strict`, the client gets an error instead of any answer that does not match, also if there is only one provider. Answers that Prism cannot check are still used. See [Verification](../verification/README.md) for what is covered and what is not.
 
@@ -601,6 +617,28 @@ If an answer does not match, up to two other providers are asked. If none of the
 [verification]
 enabled = true
 strict = false
+state_proofs = false
+receipts = false
+logs = false
+max_log_blocks = 100
+```
+
+### LightClientConfig
+
+(`crates/prism-core/src/light_client/mod.rs`)
+
+**Fields:**
+- `enabled: bool` - Prove which blocks are part of the Ethereum mainnet (default: false)
+- `beacon_urls: Vec<String>` - Beacon nodes with the light client API, in the order of preference (default: three public ones)
+- `checkpoint_urls: Vec<String>` - Services that name the starting point. At least three have to agree, or all if there are fewer, and more than half of those that answer (default: eight public ones)
+- `checkpoint: Option<String>` - Hash of a finalized block of the beacon chain as the starting point, instead of `checkpoint_urls`
+
+It needs `enabled = true` in `[verification]`, and `chain_id = 1` for all providers. Otherwise Prism does not start. See [Light Client](../light-client/README.md).
+
+```toml
+[light_client]
+enabled = true
+beacon_urls = ["http://localhost:5052"]
 ```
 
 ## Loading Configuration

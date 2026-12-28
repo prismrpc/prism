@@ -96,6 +96,13 @@ pub struct ConsensusConfig {
     #[serde(default)]
     pub ignore_fields: HashMap<String, Vec<String>>,
 
+    /// Whether the providers only have to agree on the hash of a block with full transactions or
+    /// of a block whose receipts are requested. One of them sends the content, which is compared
+    /// with this hash, see [`crate::verification`]. If anything does not match or cannot be
+    /// compared, the whole answers are compared as usual. Defaults to `false`.
+    #[serde(default)]
+    pub compare_hashes: bool,
+
     // ─────────────────────────────────────────────────────────────────────────
     // Misbehavior tracking configuration
     // ─────────────────────────────────────────────────────────────────────────
@@ -181,6 +188,7 @@ impl Default for ConsensusConfig {
             prefer_non_empty_always: false,
             prefer_larger_responses: false,
             ignore_fields: HashMap::new(),
+            compare_hashes: false,
             // Misbehavior tracking (disabled by default)
             dispute_threshold: None,
             dispute_window_seconds: default_dispute_window(),

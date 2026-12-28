@@ -10,7 +10,7 @@ use crate::{
         log_cache::CacheSnapshot,
         validation::validate_receipt_response,
     },
-    proxy::engine::SharedContext,
+    proxy::{checked::CheckedReceipts, engine::SharedContext},
     types::{Agreement, CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
     upstream::consensus::CachedData,
 };
@@ -23,13 +23,14 @@ use super::super::{errors::ProxyError, utils::parse_hash};
 /// `eth_getTransactionReceipt`.
 pub struct TransactionsHandler {
     ctx: Arc<SharedContext>,
+    checked: CheckedReceipts,
 }
 
 impl TransactionsHandler {
     /// Creates a new `TransactionsHandler` instance with shared context.
     #[must_use]
     pub fn new(ctx: Arc<SharedContext>) -> Self {
-        Self { ctx }
+        Self { checked: CheckedReceipts::new(Arc::clone(&ctx)), ctx }
     }
 
     /// Handles `eth_getTransactionByHash` requests with cache lookup.
@@ -136,6 +137,9 @@ impl TransactionsHandler {
         let snapshot = self.ctx.cache_manager.log_cache.snapshot();
         let response = self.ctx.forward_to_upstream(&request).await?;
 
+        if let Some(checked) = self.checked.check_receipt(&request, &response).await? {
+            return Ok(checked);
+        }
         if let Some(result) = response.result.as_ref() {
             self.cache_receipt_from_response(result, response.agreement, &tx_hash_array, snapshot)
                 .await;
@@ -176,6 +180,9 @@ impl TransactionsHandler {
         snapshot: CacheSnapshot,
     ) {
         if receipt_json.is_null() || !self.ctx.may_cache(agreement, CachedData::Receipts).await {
+            return;
+        }
+        if self.ctx.upstream_manager.verifier().caches_only_checked_receipts() {
             return;
         }
         if !validate_receipt_response(receipt_json, tx_hash) {

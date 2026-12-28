@@ -5,6 +5,9 @@
 //! whether the block with this hash is part of the chain, and no hash is available for the results
 //! of calls, for balances or for the logs of a filter.
 //!
+//! With the [light client](crate::light_client), the hashes of the blocks are proven as well. Then
+//! an answer about another block than the proven one is a difference like the others.
+//!
 //! # A difference is no judgement
 //!
 //! Not every chain calculates hashes like Ethereum, and a hard fork can change it. So a difference
@@ -40,8 +43,11 @@ mod content;
 mod doubts;
 mod fields;
 mod header;
+pub(crate) mod logs;
+pub(crate) mod proven;
 mod receipt;
 mod rules;
+pub(crate) mod state;
 #[cfg(test)]
 pub(crate) mod test_data;
 #[cfg(test)]
@@ -52,8 +58,10 @@ use crate::{types::JsonRpcRequest, utils::BlockParameter};
 use alloy_primitives::B256;
 use content::{Comparison, Comparisons, KnownBlock, KnownBlocks, KnownTransactions};
 use doubts::{Difference, Doubts};
+use logs::LogQuery;
 use lru::LruCache;
 use parking_lot::Mutex;
+use proven::{Proven, ProvenBlocks};
 use rules::{Form, Rule, Weight};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -62,12 +70,12 @@ use std::{
     collections::HashSet,
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
 
-/// How many blocks are remembered to check their receipts later. One takes about 150 bytes.
+/// How many blocks are remembered to check their receipts later. One takes about 400 bytes.
 const KNOWN_BLOCKS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 /// How many transactions are remembered to check their receipts and to reuse their senders. One
@@ -83,6 +91,7 @@ const LONG_CHECK: usize = 32 * 1024;
 /// Settings for the check of answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VerificationConfig {
     /// Whether blocks, transactions and the receipts of a block are checked against their hashes.
     /// If one does not match, up to two other providers are asked. Defaults to `true`.
@@ -92,11 +101,34 @@ pub struct VerificationConfig {
     /// that calculate their hashes in another way. Otherwise it gets one that does not match,
     /// which is not cached, unless it is certainly wrong. Defaults to `false`.
     pub strict: bool,
+
+    /// Whether balances, nonces, code and storage are requested with a proof, which is checked
+    /// against a block that the light client has proven. `latest` is the newest proven block then.
+    /// Defaults to `false`.
+    pub state_proofs: bool,
+
+    /// Whether single receipts are compared with all receipts of their block, which are requested
+    /// in addition. Defaults to `false`.
+    pub receipts: bool,
+
+    /// Whether the logs for `eth_getLogs` are taken from the receipts of the blocks, which are
+    /// requested instead of the logs. Defaults to `false`.
+    pub logs: bool,
+
+    /// For more blocks than this in one request, the logs are not checked. Defaults to 100.
+    pub max_log_blocks: u64,
 }
 
 impl Default for VerificationConfig {
     fn default() -> Self {
-        Self { enabled: true, strict: false }
+        Self {
+            enabled: true,
+            strict: false,
+            state_proofs: false,
+            receipts: false,
+            logs: false,
+            max_log_blocks: 100,
+        }
     }
 }
 
@@ -117,6 +149,10 @@ pub enum Check {
     ReceiptTransactions,
     /// Fields that no hash covers, but that can be calculated
     Fields,
+    /// Whether the block is the one that the light client has proven for its number
+    Chain,
+    /// The state of an account, which was compared with a proven block
+    State,
 }
 
 impl Check {
@@ -131,8 +167,26 @@ impl Check {
             Self::Receipts => "receipts",
             Self::ReceiptTransactions => "receipt_transactions",
             Self::Fields => "fields",
+            Self::Chain => "chain",
+            Self::State => "state",
         }
     }
+}
+
+/// Whether receipts are all the receipts of a block, and everything in them is right that can be
+/// calculated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiptsMatch {
+    Yes,
+    No,
+    /// The block is not known, or something in the receipts. Or a field is missing or wrong that
+    /// no hash covers
+    Unknown,
+}
+
+/// Returns `true` if one of these receipts of a transaction has wrong content.
+pub(crate) fn is_other_receipt(first: &Value, second: &Value) -> bool {
+    content::is_other_receipt(first, second)
 }
 
 /// What was found out about each part of an answer.
@@ -317,6 +371,30 @@ impl Requested {
         fields::read(hash?).ok()
     }
 
+    /// Returns the number and the hash of the block that this answer is about. If the request
+    /// contains a number, this one counts and not the one in the answer.
+    pub(crate) fn block_in(self, result: &Value) -> Option<(u64, B256)> {
+        let (names, object) = match self {
+            Self::Block(_) => (["number", "hash"], result),
+            Self::Transaction(_) => (["blockNumber", "blockHash"], result),
+            Self::Receipts(_) => (["blockNumber", "blockHash"], result.get(0)?),
+        };
+        let number = match self {
+            Self::Block(RequestedBlock::Number(number)) |
+            Self::Receipts(RequestedBlock::Number(number)) => number,
+            _ => fields::read(object.get(names[0])?).ok()?,
+        };
+        Some((number, fields::read(object.get(names[1])?).ok()?))
+    }
+
+    /// Returns `true` if exactly this block is wanted, also if it is not part of the chain.
+    fn names_block_by_hash(self) -> bool {
+        matches!(
+            self,
+            Self::Block(RequestedBlock::Hash(_)) | Self::Receipts(RequestedBlock::Hash(_))
+        )
+    }
+
     /// Returns the part that is checked first.
     fn first_check(self) -> Check {
         match self {
@@ -386,9 +464,12 @@ type Matches = LruCache<(Check, B256), SmallVec<[(Arc<str>, Form); 2]>>;
 /// forms.
 const MAX_MATCHES: usize = 4;
 
+/// The chain ID of Ethereum, the only chain that the light client knows.
+pub(crate) const MAINNET: u64 = 1;
+
 /// The chains that store nothing else than the withdrawals in their root: Ethereum, Sepolia, Hoodi
 /// and Gnosis.
-const CHAINS_WITH_WITHDRAWALS: [u64; 4] = [1, 11_155_111, 560_048, 100];
+const CHAINS_WITH_WITHDRAWALS: [u64; 4] = [MAINNET, 11_155_111, 560_048, 100];
 
 /// Checks answers, and remembers what matched.
 ///
@@ -396,10 +477,16 @@ const CHAINS_WITH_WITHDRAWALS: [u64; 4] = [1, 11_155_111, 560_048, 100];
 pub struct Verifier {
     is_enabled: AtomicBool,
     is_strict: AtomicBool,
+    has_state_proofs: AtomicBool,
+    has_checked_receipts: AtomicBool,
+    has_checked_logs: AtomicBool,
+    max_log_blocks: AtomicU64,
     doubts: Doubts,
     memory: Memory,
     /// Who had content that matches
     matches: Mutex<Matches>,
+    /// What the light client has proven. Empty without it
+    proven: ProvenBlocks,
     /// What was logged already
     reported: Mutex<HashSet<(u64, Check, Reason)>>,
 }
@@ -418,12 +505,17 @@ impl Verifier {
         Self {
             is_enabled: AtomicBool::new(config.enabled),
             is_strict: AtomicBool::new(config.strict),
+            has_state_proofs: AtomicBool::new(config.state_proofs),
+            has_checked_receipts: AtomicBool::new(config.receipts),
+            has_checked_logs: AtomicBool::new(config.logs),
+            max_log_blocks: AtomicU64::new(config.max_log_blocks),
             doubts: Doubts::default(),
             memory: Memory {
                 blocks: Mutex::new(LruCache::new(KNOWN_BLOCKS)),
                 transactions: Mutex::new(transactions),
             },
             matches: Mutex::new(LruCache::new(MATCHES)),
+            proven: ProvenBlocks::default(),
             reported: Mutex::default(),
         }
     }
@@ -432,12 +524,23 @@ impl Verifier {
     pub fn update_config(&self, config: &VerificationConfig) {
         self.is_enabled.store(config.enabled, Ordering::Relaxed);
         self.is_strict.store(config.strict, Ordering::Relaxed);
+        self.has_state_proofs.store(config.state_proofs, Ordering::Relaxed);
+        self.has_checked_receipts.store(config.receipts, Ordering::Relaxed);
+        self.has_checked_logs.store(config.logs, Ordering::Relaxed);
+        self.max_log_blocks.store(config.max_log_blocks, Ordering::Relaxed);
     }
 
     /// Returns the current configuration.
     #[must_use]
     pub fn config(&self) -> VerificationConfig {
-        VerificationConfig { enabled: self.is_enabled(), strict: self.is_strict() }
+        VerificationConfig {
+            enabled: self.is_enabled(),
+            strict: self.is_strict(),
+            state_proofs: self.has_state_proofs.load(Ordering::Relaxed),
+            receipts: self.has_checked_receipts.load(Ordering::Relaxed),
+            logs: self.has_checked_logs.load(Ordering::Relaxed),
+            max_log_blocks: self.max_log_blocks.load(Ordering::Relaxed),
+        }
     }
 
     /// Returns whether answers should be checked.
@@ -450,6 +553,67 @@ impl Verifier {
     #[must_use]
     pub fn is_strict(&self) -> bool {
         self.is_strict.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether the state of accounts should be requested with a proof.
+    #[must_use]
+    pub fn has_state_proofs(&self) -> bool {
+        self.is_enabled() && self.has_state_proofs.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether single receipts should be compared with their block.
+    #[must_use]
+    pub fn has_checked_receipts(&self) -> bool {
+        self.is_enabled() && self.has_checked_receipts.load(Ordering::Relaxed)
+    }
+
+    /// Returns for how many blocks in one request the logs should be checked, if they should.
+    #[must_use]
+    pub fn max_checked_log_blocks(&self) -> Option<u64> {
+        (self.is_enabled() && self.has_checked_logs.load(Ordering::Relaxed))
+            .then(|| self.max_log_blocks.load(Ordering::Relaxed))
+    }
+
+    /// Returns `true` if only receipts and logs that were compared with their block may be cached.
+    /// So everything in the cache is checked, and does not have to be checked again.
+    pub(crate) fn caches_only_checked_receipts(&self) -> bool {
+        self.has_checked_receipts() || self.max_checked_log_blocks().is_some()
+    }
+
+    /// Returns the number of a block whose header matches its hash, if it is remembered, and if
+    /// wanted also its transactions.
+    pub(crate) fn number_of(&self, hash: B256, with_transactions: bool) -> Option<u64> {
+        let block = self.memory.block(&hash)?;
+        (!with_transactions || self.memory.transactions(&hash).is_some()).then_some(block.number)
+    }
+
+    /// Returns `false` if this block certainly has no log that belongs to the filter.
+    pub(crate) fn may_have_logs(&self, hash: B256, query: &LogQuery) -> bool {
+        self.memory.block(&hash).is_none_or(|block| block.may_have_logs(query))
+    }
+
+    /// Compares receipts with the block that has this hash. Nothing is remembered or suspended.
+    pub(crate) fn compare_receipts(&self, hash: B256, receipts: &[Value]) -> ReceiptsMatch {
+        let requested = RequestedBlock::Hash(hash);
+        let Ok(comparisons) = content::compare_receipts(receipts, requested, &self.memory) else {
+            return ReceiptsMatch::Unknown;
+        };
+        // The position of a log is not hashed, but clients use it to identify the log
+        let matters = |rule: Rule| rule.weight() == Weight::Hash || rule == Rule::LogIndex;
+        let mut differences = comparisons.list.iter().filter(|other| other.difference.is_some());
+        let has_any = differences.clone().next().is_some();
+        if differences.any(|other| matters(other.rule)) {
+            ReceiptsMatch::No
+        } else if comparisons.has_transactions && comparisons.missing.is_empty() && !has_any {
+            ReceiptsMatch::Yes
+        } else {
+            ReceiptsMatch::Unknown
+        }
+    }
+
+    /// Returns the blocks that are proven to be part of the chain.
+    pub(crate) fn proven_blocks(&self) -> &ProvenBlocks {
+        &self.proven
     }
 
     /// Forgets what was specific for a provider that was removed or replaced. Under another name,
@@ -507,7 +671,7 @@ impl Verifier {
                 None => Err(Reason::Unreadable),
             },
         };
-        match compared {
+        let mut report = match compared {
             Ok(comparisons) => self.decide(chain_id, upstream, requested, comparisons),
             Err(reason) => {
                 let check = requested.first_check();
@@ -517,6 +681,49 @@ impl Verifier {
                     parts: smallvec![(check, PartOutcome::Unchecked)],
                 }
             }
+        };
+        if chain_id == MAINNET {
+            self.compare_with_chain(requested, result, &mut report);
+        }
+        report
+    }
+
+    /// Compares the hash of the block with the one that the light client has proven for its number.
+    ///
+    /// This also works if nothing else of the answer can be checked. But then it only shows that
+    /// the answer is wrong, and never that it is right.
+    fn compare_with_chain(&self, requested: Requested, result: &Value, report: &mut Report) {
+        let Some((number, found)) = requested.block_in(result) else {
+            return;
+        };
+        let Some(Proven { hash: expected, is_final }) = self.proven.get(number) else {
+            return;
+        };
+        let is_checked = matches!(report.outcome, Outcome::Verified(_));
+        let outcome = if found == expected && is_checked {
+            PartOutcome::Verified
+        } else if found == expected || requested.names_block_by_hash() {
+            // Whoever knows the hash of a replaced block may still ask for it
+            PartOutcome::Unchecked
+        } else {
+            PartOutcome::Mismatch
+        };
+        report.parts.push((Check::Chain, outcome));
+        // Another difference says more, but only this one shows that a block is certainly wrong
+        let has_other =
+            matches!(&report.outcome, Outcome::Mismatch(other) if other.is_wrong || !is_final);
+        if outcome == PartOutcome::Mismatch && !has_other {
+            report.outcome = Outcome::Mismatch(Mismatch {
+                check: Check::Chain,
+                what: "block of the proven chain",
+                block: Some(number),
+                is_wrong: is_final,
+                is_other_block: false,
+                form: Form::default(),
+                subject: expected,
+                expected,
+                found,
+            });
         }
     }
 
@@ -727,7 +934,14 @@ impl Verifier {
 
     /// Returns whether the content is certainly wrong: another provider had content in the same
     /// form that matches the same hash.
+    ///
+    /// A block that is not the proven one is certainly wrong if its height is finalized. Before,
+    /// it can also come from a provider that has not noticed a reorg yet.
     pub(crate) fn is_wrong(&self, mismatch: &Mismatch, upstream: &Arc<str>) -> bool {
+        if mismatch.check == Check::Chain {
+            let proven = mismatch.block.and_then(|number| self.proven.get(number));
+            return proven.is_some_and(|proven| proven.is_final && proven.hash != mismatch.found);
+        }
         let mut matches = self.matches.lock();
         let providers = matches.get(&(mismatch.check, mismatch.subject));
         providers.is_some_and(|all| {

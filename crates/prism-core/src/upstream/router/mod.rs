@@ -3,7 +3,9 @@
 //! This module provides the `SmartRouter` for intelligent request routing
 //! with support for consensus, scoring, hedging, and response-time strategies.
 
+mod hashes;
 mod smart;
+mod state;
 mod transactions;
 
 use smart::Selected;

@@ -20,11 +20,11 @@ There are no additional requests as long as the answers match.
 
 ## What It Does Not Tell
 
-**The content is only checked against the block hash. Nothing here shows that the block with this hash is part of the chain.** A provider can invent a whole block with a hash that fits, or return an old block that was replaced. To compare the block hash between providers, use [consensus](../consensus/README.md).
+**The content is only checked against the block hash. Nothing here shows that the block with this hash is part of the chain.** A provider can invent a whole block with a hash that fits, or return an old block that was replaced. On Ethereum mainnet, the optional [light client](../light-client/README.md) proves the block hash. On other chains, compare it between providers with [consensus](../consensus/README.md).
 
 Not checked at all:
 
-- `eth_getLogs`, `eth_getTransactionReceipt`, `eth_call`, balances, storage, nonces, gas prices and everything else that is not in the table below. The answer has no hash that covers them
+- `eth_getLogs`, `eth_getTransactionReceipt`, `eth_call`, balances, storage, nonces, gas prices and everything else that is not in the table below. The answer has no hash that covers them. Receipts and logs can be [compared with their blocks](#single-receipts-and-logs), which needs more requests. On Ethereum mainnet, balances, nonces, code and storage can be requested with a [proof](../light-client/README.md#state-proofs)
 - The receipts of a block whose header Prism has not checked before. They are checked if the block itself was requested or announced earlier
 - The transaction hashes in a block that was requested without full transactions, unless Prism has checked the full block before
 - An answer that says that something does not exist, and an empty list of receipts for a block number or a tag
@@ -39,7 +39,7 @@ Not checked in the answers below:
 - If a block has uncles, only their existence is compared, and a difference is only counted
 - Fields that no hash covers: `size`, `totalDifficulty`, `blobGasPrice`, and additional fields of BNB Smart Chain (`milliTimestamp`), Base (`timestampMs`), Sonic (`epoch`, `timestampNano`) and Arbitrum (`l1BlockNumber`, `sendCount`, `sendRoot`)
 - Fields that can be calculated, but that client software fills in different ways: `gasPrice`, `effectiveGasPrice`, `gasUsed` and `blobGasUsed` of a receipt, `logIndex`, `removed`, `blockTimestamp`, and the chain ID, the parity and the signers that are repeated in a transaction. Differences are only counted, so a changed value is returned and cached
-- `contractAddress` if the transaction failed or if it is missing
+- `contractAddress` if the transaction failed, or if it is missing
 - `from`, `to`, `transactionHash` and `contractAddress` of receipts, if Prism has not checked the block with full transactions before
 - Position and `gasPrice` of a single transaction, if its block is not known
 - Fields that the answer does not have
@@ -55,6 +55,56 @@ Not checked in the answers below:
 | `eth_getTransactionByHash` | The hash and the sender. The position if Prism has checked the block with its transactions |
 | `eth_getBlockReceipts` | The requested number or hash, and the root of the receipts in the header, which covers the status, the gas and all logs. Also the block and the position of each receipt and log. If the transactions of the block are known, also hash, sender, recipient and the address of a new contract |
 | New blocks that are announced over WebSocket | The block with its transactions, and its receipts with their logs, before they are stored |
+
+## Single Receipts and Logs
+
+No hash covers a single receipt or the result of a filter. A provider can change them, or leave out logs, and nothing in the answer shows it. But the header of a block covers all of its receipts together. With these settings, Prism uses this:
+
+```toml
+[verification]
+receipts = true        # Default: false
+logs = true            # Default: false
+max_log_blocks = 100   # Default
+```
+
+**`receipts`**: for `eth_getTransactionReceipt`, Prism also requests the block and all of its receipts, compares them, and returns the receipt from there. If a provider sent another one, it gets a worse score, and for a minute it is only asked if there is no other one. If nobody has receipts that match, or nobody has a block that contains the transaction, the client gets an error.
+
+**`logs`**: for `eth_getLogs`, Prism does not ask for the logs. It requests the header of each block, which says if the block can have such logs. If so, it requests the block and its receipts, compares them, and takes the logs from there. So no log can be changed, invented or left out. If the receipts do not match, the client gets an error.
+
+If an answer cannot be checked, for example because of an unknown field, up to two other providers are asked. So a single provider cannot avoid the check. This also applies to `gasUsed`, `effectiveGasPrice`, `blobGasUsed` and `blockTimestamp`: no hash covers them, but Prism calculates them, and prefers a provider that has them right.
+
+As for all other checks, this shows that the content belongs to the block. That the block is part of the chain needs the [light client](../light-client/README.md) or [consensus](../consensus/README.md).
+
+| | Requests to providers |
+|---|---|
+| First receipt of a block | Up to 3 instead of 1. After that, the cache has all receipts of the block |
+| Logs | For each block 1, and 2 more if it can have logs that belong to the filter, instead of 1 for all blocks together |
+| New blocks with a WebSocket connection | 0, because they are in the cache already |
+
+Measured on mainnet with one provider that answers in about 45 ms (median of 40 requests, blocks that are not in the cache):
+
+| | Without the check | With the check |
+|---|---|---|
+| First receipt of a block | 44 ms | 150 ms |
+| Further receipts of the block | 45 ms | 1 ms |
+| Logs of one block | 43 ms | 145 ms |
+
+So `logs` fits applications that follow the newest blocks, and not those that read long ranges of old ones. A range with more than `max_log_blocks` blocks is not checked.
+
+These are answered as without the settings:
+
+- A transaction without a receipt. There is nothing to compare, so a provider can still say that a transaction does not exist
+- Logs of more than `max_log_blocks` blocks, of blocks that Prism does not know yet, or with the tags `pending`, `safe` and `finalized`
+- Blocks with something that Prism does not know, for example a new type of transactions, or with a missing or wrong field that no hash covers, if up to three providers all have this. The answer then comes from a single provider
+- Requests for which no provider offers `eth_getBlockReceipts`
+
+They are not cached, so all receipts and logs in the cache are checked. This also applies if only one of the settings is on: with `receipts`, logs are only cached if they come from checked receipts, and with `logs`, a single receipt is not cached. New blocks from a WebSocket connection are only stored with their receipts if those were checked completely. Both settings need the cache.
+
+If [consensus](../consensus/README.md) is used for `eth_getTransactionReceipt` or `eth_getLogs`, these settings replace it: the answer is taken from the block. So `eth_getBlockByNumber` has to be in `consensus.methods` as well.
+
+Prism loads up to 8 blocks at the same time for one request, and up to 64 for all requests for logs together. A batch with many requests for logs still causes many requests to providers. If clients can send any request, set a low `max_log_blocks`. `rpc_checked_requests_total{method,outcome}` counts how many requests are `checked`, `not_checked` or `wrong` (an error).
+
+Use them only for chains whose receipts Prism can check, see [Chains](#chains). On others, requests can fail.
 
 ## What Happens With a Difference
 
@@ -121,6 +171,8 @@ Some providers return `status` in receipts from before the Byzantium hard fork, 
 
 ## With Consensus
 
+With [`compare_hashes = true`](../consensus/configuration.md#compare_hashes-bool), one provider sends a block or its receipts, and the others only confirm the hash. Otherwise:
+
 An answer that does not match is a normal vote, but the result is not cached if it wins. So a majority wins against a single provider, whatever that one sends. The exception are answers that are certainly wrong: they are no votes. This is also the case on a chain that has transactions whose sender did not sign them, see above. If the winner does not match, no provider is penalized.
 
 If an answer only has another form than one that matches the same hash, the one that matches is preferred. With `failure_behavior` or `dispute_behavior` set to `ReturnError`, this needs `min_count` answers that match.
@@ -140,6 +192,8 @@ Further providers are asked until enough of them agree. With `failure_behavior =
 | `receipts` | All receipts of a block with their logs |
 | `receipt_transactions` | Hash, sender, recipient and new contract in these receipts |
 | `fields` | Fields that no hash covers |
+| `state` | The state of an account, compared with a proven block. Only with [state proofs](../light-client/README.md#state-proofs) |
+| `chain` | Whether it is the block that the [light client](../light-client/README.md) has proven. Only counted if there is one |
 
 | `outcome` | Meaning |
 |-----------|---------|
@@ -174,6 +228,7 @@ Most of the time goes into the senders of the transactions, which are remembered
 - `verification/content.rs`: compares an answer with its hashes, without deciding anything
 - `verification/rules.rs`: what each calculation depends on, and what a difference means
 - `verification/doubts.rs`: suspends calculations that do not fit the chain
+- `verification/proven.rs`: the blocks that the light client has proven
 - `verification/mod.rs`: `Verifier` returns `Verified` with the parts that were compared, `Mismatch` or `Unchecked`
 - `upstream/answers.rs`: sets answers aside and finds out who was wrong. `UpstreamEndpoint` checks every answer to a client here
 - `upstream/router/smart.rs`: `ask_others` asks the other providers and chooses an answer. `upstream/consensus/engine.rs` does the same for consensus

@@ -62,6 +62,8 @@ Detailed documentation for each system component is organized in the `components
   - [consensus/configuration.md](components/consensus/configuration.md) - Configuration reference for consensus validation
 - **Verification** - Blocks, transactions and receipts checked against the block hash
   - [verification/README.md](components/verification/README.md) - What is checked, what is not covered, and how false alarms are avoided
+- **Light Client** - Proof that blocks are part of the Ethereum mainnet
+  - [light-client/README.md](components/light-client/README.md) - How it works, whom you trust, and what is not proven
 - **Hedging System** - Tail latency optimization through parallel requests
   - [hedging/README.md](components/hedging/README.md) - Request hedging overview and strategy
   - [hedging/architecture.md](components/hedging/architecture.md) - Hedge executor design and implementation

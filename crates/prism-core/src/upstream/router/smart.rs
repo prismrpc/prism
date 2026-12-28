@@ -29,7 +29,7 @@ const MAX_ATTEMPTS: usize = 3;
 const FAILOVER_WINDOW: Duration = Duration::from_secs(45);
 
 /// How many other upstreams are asked if an answer does not match its hash.
-const MAX_OTHERS: usize = 2;
+pub(super) const MAX_OTHERS: usize = 2;
 
 /// How long another upstream may take to find what the first one does not have, or an answer that
 /// matches its hash.
@@ -50,6 +50,8 @@ const SECOND_OPINION_TIMEOUT: Duration = Duration::from_secs(5);
 ///
 /// If a block, a transaction or the receipts of a block do not match their hash, up to two more
 /// upstreams are asked, see `ask_others`.
+///
+/// If proofs are wanted, the state of an account comes from a proof, see `proven_state`.
 ///
 /// Transactions and the number of pending transactions are special, see
 /// `send_transaction` and `highest_transaction_count`.
@@ -101,12 +103,18 @@ impl SmartRouter {
 
     /// Routes using consensus validation.
     ///
+    /// If the configuration allows it, the upstreams only have to agree on the hash of a block, see
+    /// `agree_on_hash`.
+    ///
     /// The newest block is the newest one that `min_count` upstreams have, see
     /// `with_newest_agreed_block`.
     async fn route_with_consensus(
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
+        if let Some(response) = Self::agree_on_hash(request, ctx).await {
+            return Ok(response);
+        }
         let agreed = Self::ask_for_consensus(request, &[], ctx).await?;
         let agreed = Self::with_newest_agreed_block(request, agreed, ctx).await;
         for upstream_name in &agreed.upstreams {
@@ -229,7 +237,7 @@ impl SmartRouter {
     /// serve this one. Invalid requests and reverts are returned, because they are the same
     /// everywhere. The upstream is selected by score if scoring is enabled, and by response time
     /// otherwise.
-    async fn route_with_failover(
+    pub(super) async fn route_with_failover(
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
     ) -> Result<JsonRpcResponse, UpstreamError> {
@@ -451,7 +459,7 @@ impl SmartRouter {
 
     /// Selects the best of the given upstreams. One that should be avoided at the moment is only
     /// selected if there is no other.
-    async fn select_upstream(
+    pub(super) async fn select_upstream(
         candidates: &[Arc<UpstreamEndpoint>],
         ctx: &RoutingContext,
     ) -> Option<Arc<UpstreamEndpoint>> {
@@ -474,6 +482,29 @@ impl SmartRouter {
         None
     }
 
+    /// Sends the request to the best upstream that is not among the ones that were `asked`, and
+    /// adds it to them. Returns `None` if there is no other one.
+    ///
+    /// This is for answers that do not help although nothing is wrong with them as such, for
+    /// example because they contain something unknown and cannot be checked.
+    pub(in crate::upstream) async fn ask_next(
+        request: &JsonRpcRequest,
+        asked: &mut Vec<Arc<str>>,
+        ctx: &RoutingContext,
+    ) -> Option<Result<JsonRpcResponse, UpstreamError>> {
+        let mut others = ctx.get_capable_upstreams(request).await;
+        others.retain(|other| !asked.contains(&other.config().name));
+        if others.is_empty() {
+            // Prism may not know yet that they have the block
+            others = ctx.find_other_upstreams(request, asked).await;
+        }
+        let upstream = Self::select_upstream(&others, ctx).await?;
+        asked.push(Arc::clone(&upstream.config().name));
+        let answer = Self::send_to_upstream(&upstream, request, ctx);
+        let answer = tokio::time::timeout(SECOND_OPINION_TIMEOUT, answer).await;
+        Some(answer.unwrap_or(Err(UpstreamError::Timeout)))
+    }
+
     /// Sends the request to this upstream and records the outcome for scoring.
     ///
     /// The upstream applies its own timeout for the method. A second, shorter timeout here would
@@ -488,7 +519,7 @@ impl SmartRouter {
     }
 
     /// Like [`Self::send_to_upstream`], but also says what was compared with the hash.
-    async fn send_and_check(
+    pub(super) async fn send_and_check(
         upstream: &Arc<UpstreamEndpoint>,
         request: &JsonRpcRequest,
         ctx: &RoutingContext,
@@ -710,6 +741,11 @@ impl SmartRouter {
         }
         if Self::asks_for_pending_count(request) {
             return Self::highest_transaction_count(request, ctx).await;
+        }
+
+        // A proof is worth more than any number of upstreams that agree
+        if let Some(result) = Self::proven_state(request, ctx).await {
+            return result;
         }
 
         // Priority 1: Check if consensus is required for this method
