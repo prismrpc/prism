@@ -10,7 +10,7 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::{
     cache::{reorg_manager::ReorgManager, CacheManager},
-    metrics::record_upstream_error,
+    metrics::{record_upstream_call_duration, record_upstream_error, UNANSWERED_AFTER},
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig, UpstreamHealth},
     upstream::{
         answers::{AnswerCheck, AnswerChecks, CheckedResponse, Consequences},
@@ -49,9 +49,6 @@ const HEALTH_CACHE_TTL_MS: u64 = 100;
 /// How long an upstream is avoided, if there are others, after it reported a rate limit or took
 /// too long for an expensive request.
 const PAUSE_MS: u64 = 5_000;
-
-/// A request that is cancelled after this time counts as a timeout. See [`UnansweredRequest`]
-const CANCELLED_AS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// How long an answer to [`UpstreamEndpoint::has_block`] is valid.
 pub(super) const HEIGHT_CHECK_INTERVAL: Duration = Duration::from_millis(500);
@@ -127,21 +124,30 @@ pub struct UpstreamEndpoint {
 /// would get the same upstream with every further attempt.
 struct UnansweredRequest<'a> {
     upstream: &'a UpstreamEndpoint,
+    reason: CallReason,
     sent: Instant,
 }
 
 impl UnansweredRequest<'_> {
     /// The request was answered or failed.
     fn finished(self) {
+        self.record_duration();
         std::mem::forget(self);
+    }
+
+    fn record_duration(&self) {
+        if self.reason == CallReason::Client {
+            record_upstream_call_duration(&self.upstream.config.name, self.sent.elapsed());
+        }
     }
 }
 
 impl Drop for UnansweredRequest<'_> {
     fn drop(&mut self) {
-        if self.sent.elapsed() >= CANCELLED_AS_TIMEOUT {
+        if self.sent.elapsed() >= UNANSWERED_AFTER {
             self.upstream.avoid_for_a_moment();
             self.upstream.count_error(&UpstreamError::Timeout);
+            self.record_duration();
         }
     }
 }
@@ -421,7 +427,7 @@ impl UpstreamEndpoint {
         let permit = self.http_client.wait_for_permit(&self.config.url).await?;
         let call = Call::new(&self.config.name, &request.method, reason);
         let start_time = Instant::now();
-        let unanswered = UnansweredRequest { upstream: self, sent: start_time };
+        let unanswered = UnansweredRequest { upstream: self, reason, sent: start_time };
         let result = self
             .http_client
             .send_with_permit(permit, call, &self.config.url, bytes::Bytes::from(body), timeout)

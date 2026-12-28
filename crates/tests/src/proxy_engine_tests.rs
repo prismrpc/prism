@@ -197,6 +197,51 @@ async fn test_valid_request_passes_validation() {
     assert!(result.is_ok(), "Valid request should pass validation: {result:?}");
 }
 
+/// Sends a request to a provider that answers with this error. Returns how many requests were
+/// counted, and how many of them as failed.
+async fn count_with_error(code: i32, message: &str) -> (u64, u64) {
+    let mut provider = RpcMockBuilder::new().await;
+    provider.mock_rpc_error("eth_call", code, message);
+    let engine = create_test_proxy_engine(&provider.url());
+    let request = JsonRpcRequest::new("eth_call", Some(json!([{}, "latest"])), json!(1));
+
+    let response = engine.process_request(request).await.expect("errors are forwarded");
+    assert_eq!(response.error.expect("an error").code, code);
+    let totals = engine.get_metrics_collector().request_totals();
+    (totals.requests, totals.failed)
+}
+
+#[tokio::test]
+async fn test_errors_of_providers_count_as_failed_requests() {
+    for (code, message, failed) in [
+        (-32005, "daily request count exceeded, request rate limited", 1),
+        (-32603, "internal error", 1),
+        (3, "execution reverted", 0),
+        (-32000, "execution reverted", 0),
+        (-32602, "invalid argument 0", 0),
+        (-32000, "missing trie node", 0),
+        (-32000, "block 5 is not available from any provider yet, try again", 1),
+    ] {
+        assert_eq!(count_with_error(code, message).await, (1, failed), "{code} {message}");
+    }
+}
+
+#[tokio::test]
+async fn test_mistakes_of_clients_are_not_counted_as_requests() {
+    let provider = RpcMockBuilder::new().await;
+    let engine = create_test_proxy_engine(&provider.url());
+    for (method, params) in [
+        ("eth_getTransactionReceipt", json!(["0x12"])),
+        ("eth_getBlockByNumber", json!([5, false])),
+    ] {
+        let request = JsonRpcRequest::new(method, Some(params), json!(1));
+        let error = engine.process_request(request).await.expect_err("invalid");
+        assert!(matches!(error, ProxyError::InvalidParams(_)), "{error}");
+    }
+    let totals = engine.get_metrics_collector().request_totals();
+    assert_eq!((totals.requests, totals.failed), (0, 0));
+}
+
 #[tokio::test]
 async fn test_client_is_told_that_an_answer_is_too_large() {
     let mut mock = RpcMockBuilder::new().await;

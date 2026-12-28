@@ -1,12 +1,17 @@
 use futures::FutureExt;
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use crate::{
     alerts::AlertManager,
     cache::CacheManager,
     metrics::{record_upstream_error, MetricsCollector},
     types::{is_method_allowed, Agreement, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
-    upstream::{consensus::CachedData, manager::UpstreamManager, LoadBalancerStats},
+    upstream::{
+        consensus::CachedData,
+        errors::{RpcErrorCategory, UpstreamError},
+        manager::UpstreamManager,
+        LoadBalancerStats,
+    },
 };
 
 use super::{
@@ -48,10 +53,7 @@ impl SharedContext {
         &self,
         request: &JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
-        use crate::{
-            types::{CacheStatus, JsonRpcError},
-            upstream::errors::UpstreamError,
-        };
+        use crate::types::{CacheStatus, JsonRpcError};
 
         // Without this box and the one in `process_request`, the types of the futures contain each
         // other, which is too deep for the compiler
@@ -86,6 +88,19 @@ impl SharedContext {
                 })
             }
         }
+    }
+}
+
+/// Returns `true` if a request got no answer because of Prism or the upstreams, and not because of
+/// what the client asked for.
+fn has_failed(result: &Result<JsonRpcResponse, ProxyError>) -> bool {
+    match result {
+        Ok(response) => response
+            .error
+            .as_ref()
+            .is_some_and(|error| RpcErrorCategory::is_failure(error.code, &error.message)),
+        Err(ProxyError::Upstream(UpstreamError::ResponseTooLarge)) => false,
+        Err(_) => true,
     }
 }
 
@@ -157,6 +172,18 @@ impl ProxyEngine {
         &self,
         request: JsonRpcRequest,
     ) -> Result<JsonRpcResponse, ProxyError> {
+        self.process_request_within(request, Duration::MAX)
+            .await
+            .unwrap_or(Err(ProxyError::Upstream(UpstreamError::Timeout)))
+    }
+
+    /// Like [`Self::process_request`], but returns `None` if there is no answer within this time.
+    /// The request counts as failed then.
+    pub async fn process_request_within(
+        &self,
+        request: JsonRpcRequest,
+        limit: Duration,
+    ) -> Option<Result<JsonRpcResponse, ProxyError>> {
         // Clone method early to avoid borrow issues
         let method = request.method.clone();
 
@@ -166,21 +193,28 @@ impl ProxyEngine {
         });
         if let Err(validation_error) = validated {
             self.ctx.metrics_collector.record_validation_error(&method, &validation_error);
-            return Err(ProxyError::Validation(validation_error));
+            return Some(Err(ProxyError::Validation(validation_error)));
         }
 
         if !is_method_allowed(&method) {
             let error = ProxyError::MethodNotSupported(method.clone());
             self.ctx.metrics_collector.record_proxy_error(&method, &error);
-            return Err(error);
+            return Some(Err(error));
         }
 
-        // Record request metrics with timing
-        let start = std::time::Instant::now();
-        let result = self.handle_request(request).boxed().await;
-        // Use try_into with saturating fallback to handle theoretical overflow
-        // (as_millis returns u128, though overflow requires 213+ day duration)
-        let latency_ms: u64 = start.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
+        // Counts the request also if the client closes the connection before it is finished
+        let running = self.ctx.metrics_collector.start_request(&method);
+        let Ok(result) = tokio::time::timeout(limit, self.handle_request(request).boxed()).await
+        else {
+            running.finish("upstream", false);
+            return None;
+        };
+        if let Err(error @ ProxyError::InvalidParams(_)) = &result {
+            // Like the mistakes that the validation finds
+            running.ignore();
+            self.ctx.metrics_collector.record_proxy_error(&method, error);
+            return Some(result);
+        }
 
         // Determine upstream name from response metadata
         let upstream = if let Ok(ref response) = result {
@@ -196,13 +230,8 @@ impl ProxyEngine {
             "upstream"
         };
 
-        // Record the request
-        self.ctx
-            .metrics_collector
-            .record_request(&method, upstream, result.is_ok(), latency_ms)
-            .await;
-
-        result
+        running.finish(upstream, !has_failed(&result));
+        Some(result)
     }
 
     /// Routes the request to the appropriate handler based on method name.

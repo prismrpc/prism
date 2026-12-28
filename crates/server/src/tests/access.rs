@@ -358,3 +358,31 @@ async fn api_keys_cannot_read_the_admin_token() {
         assert!(!log.contains(TOKEN), "{log}");
     }
 }
+
+#[tokio::test]
+async fn requests_are_counted_if_the_client_gives_up() {
+    let provider = TcpListener::bind("127.0.0.1:0").await.expect("free port");
+    let servers = Servers::start(true, Some(TOKEN)).await;
+    servers
+        .engine
+        .get_upstream_manager()
+        .add_upstream(prism_core::types::UpstreamConfig {
+            url: format!("http://{}/", provider.local_addr().expect("bound")),
+            ..Default::default()
+        });
+    let key = servers.add_key(&[], |_| {}).await;
+    let token = ("X-Admin-Token", TOKEN);
+
+    let request =
+        json!({"jsonrpc": "2.0", "id": 1, "method": "eth_call", "params": [{}, "latest"]});
+    // The first request takes longer, because the key is verified
+    assert_eq!(servers.rpc(&key, &json!({})).await.0, StatusCode::BAD_REQUEST);
+    let answer = tokio::time::timeout(Duration::from_millis(3500), servers.rpc(&key, &request));
+    answer.await.expect_err("the provider does not answer");
+
+    let totals = servers.engine.get_metrics_collector().request_totals();
+    assert_eq!((totals.requests, totals.failed), (1, 1));
+    let (_, usage) = servers.admin(Method::GET, "/admin/apikeys/1/usage", token, None).await;
+    assert_eq!(usage["totalRequests"], 1, "{usage}");
+    assert!(usage.to_string().contains("eth_call"), "{usage}");
+}

@@ -17,7 +17,7 @@ use crate::{
     upstream::{
         consensus::ConsensusEngine,
         endpoint::{UpstreamEndpoint, HEIGHT_CHECK_INTERVAL},
-        errors::UpstreamError,
+        errors::{UpstreamError, NOT_YET_AVAILABLE},
         hedging::HedgeExecutor,
         load_balancer::LoadBalancer,
         scoring::ScoringEngine,
@@ -215,11 +215,7 @@ impl RoutingContext {
                 if self.logs_of_known_block(request, block).await &&
                     self.has_healthy_upstreams().await =>
             {
-                UpstreamError::RpcError(
-                    -32000,
-                    format!("block {block} is not available from any provider yet, try again"),
-                    None,
-                )
+                UpstreamError::RpcError(-32000, format!("block {block} {NOT_YET_AVAILABLE}"), None)
             }
             _ => UpstreamError::NoHealthyUpstreams,
         }

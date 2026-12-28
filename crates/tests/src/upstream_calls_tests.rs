@@ -127,6 +127,23 @@ async fn test_health_checks_are_calls_of_prism_itself() {
 }
 
 #[tokio::test]
+async fn test_duration_of_failed_calls_is_recorded() {
+    let metrics = MetricsCollector::new().unwrap();
+    let client = Arc::new(HttpClient::new().unwrap());
+    let mut server = Server::new_async().await;
+    let body = r#"{"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted"}}"#;
+    server.mock("POST", "/").with_body(body).create_async().await;
+    let upstream = endpoint("reverting", &server.url(), &client);
+
+    upstream.send_request(&request("eth_call")).await.unwrap_err();
+    assert!(!upstream.health_check().await, "only the calls for clients are recorded");
+
+    let output = metrics.get_prometheus_metrics();
+    let line = r#"rpc_upstream_call_duration_seconds_count{upstream="reverting"} 1"#;
+    assert!(output.contains(line), "{line} is missing in:\n{output}");
+}
+
+#[tokio::test]
 async fn test_unsent_requests_are_not_counted_while_the_circuit_breaker_is_open() {
     let client = Arc::new(HttpClient::new().unwrap());
     let upstream = endpoint("broken", "http://127.0.0.1:9", &client);

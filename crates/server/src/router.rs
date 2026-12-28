@@ -7,6 +7,7 @@ use axum::{
 use futures::{stream, StreamExt};
 use prism_core::{
     auth::AuthError,
+    metrics::UNANSWERED_AFTER,
     middleware::KeySession,
     proxy::{ProxyEngine, ProxyError},
     types::{CacheStatus, JsonRpcRequest, JsonRpcResponse},
@@ -19,7 +20,10 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use tokio::{sync::Semaphore, time::timeout};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::timeout,
+};
 use tracing::{info, warn};
 
 /// Maximum number of requests in a batch.
@@ -210,9 +214,9 @@ async fn process_request(
     deadline: Deadline,
     payload: Value,
 ) -> Result<JsonRpcResponse, RequestFailure> {
-    let Ok(Ok(_permit)) = timeout(deadline.remaining(), state.permits.acquire()).await else {
-        warn!("request timed out while waiting for other requests to finish");
-        return Err(RequestFailure::TimedOut);
+    let _permit = match state.permits.try_acquire() {
+        Ok(permit) => permit,
+        Err(_) => wait_for_permit(state, deadline, &payload).await?,
     };
 
     let proxy_engine = &state.proxy_engine;
@@ -233,24 +237,70 @@ async fn process_request(
         }
     }
 
-    let start = Instant::now();
-    let processed = timeout(deadline.remaining(), proxy_engine.process_request(request)).await;
-    let result = if let Ok(result) = processed {
+    let usage = session.map(|session| KeyUsage {
+        session,
+        method: &method,
+        start: tokio::time::Instant::now(),
+        success: None,
+    });
+    let processed = proxy_engine.process_request_within(request, deadline.remaining()).await;
+    let result = if let Some(result) = processed {
         result.map_err(RequestFailure::Failed)
     } else {
         warn!(method = %method, "request timed out");
-        let elapsed_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-        proxy_engine
-            .get_metrics_collector()
-            .record_request(&method, "upstream", false, elapsed_ms)
-            .await;
         Err(RequestFailure::TimedOut)
     };
-    if let Some(session) = session {
-        let success = result.as_ref().is_ok_and(|response| response.error.is_none());
-        session.record(&method, start.elapsed(), success);
+    if let Some(mut usage) = usage {
+        usage.success = Some(result.as_ref().is_ok_and(|response| response.error.is_none()));
     }
     result
+}
+
+/// Waits until fewer requests are processed. If this takes too long, or if the client closes the
+/// connection, the request counts as failed.
+async fn wait_for_permit<'a>(
+    state: &'a RpcState,
+    deadline: Deadline,
+    payload: &Value,
+) -> Result<SemaphorePermit<'a>, RequestFailure> {
+    // Requests that would be rejected are not counted
+    let method = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|method| ProxyEngine::is_method_supported(method));
+    let metrics = state.proxy_engine.get_metrics_collector();
+    let running = method.map(|method| metrics.start_request(method));
+
+    let permit = timeout(deadline.remaining(), state.permits.acquire()).await;
+    let permit = permit.ok().and_then(Result::ok);
+    match running {
+        // Counted by the engine from here on
+        Some(running) if permit.is_some() => running.ignore(),
+        Some(running) => running.finish("upstream", false),
+        None => {}
+    }
+    permit.ok_or_else(|| {
+        warn!("request timed out while waiting for other requests to finish");
+        RequestFailure::TimedOut
+    })
+}
+
+/// Adds a request to the statistics of its API key when it ends, also if the client closes the
+/// connection before the answer. It counts for the limits of the key in any case.
+struct KeyUsage<'a> {
+    session: &'a KeySession,
+    method: &'a str,
+    start: tokio::time::Instant,
+    /// `None` until there is an answer.
+    success: Option<bool>,
+}
+
+impl Drop for KeyUsage<'_> {
+    fn drop(&mut self) {
+        let duration = self.start.elapsed();
+        let success = self.success.unwrap_or(duration < UNANSWERED_AFTER);
+        self.session.record(self.method, duration, success);
+    }
 }
 
 /// Handles JSON-RPC requests (single or batched).
@@ -1100,25 +1150,38 @@ mod tests {
 
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         let summary = engine.get_metrics_collector().get_metrics_summary().await;
-        assert_eq!(summary.total_requests, 1);
+        assert_eq!((summary.total_requests, summary.failed_requests), (1, 1));
     }
 
     #[tokio::test(start_paused = true)]
     async fn test_waiting_for_other_requests_ends_after_the_request_timeout() {
-        let state = RpcState::new(create_test_proxy_engine(), 1, Duration::from_secs(5));
+        let engine = create_test_proxy_engine();
+        let state = RpcState::new(engine.clone(), 1, Duration::from_secs(5));
         let _running = state.permits.clone().try_acquire_owned().unwrap();
         let request = Request::post("/")
             .header("content-type", "application/json")
             .body(Body::from(r#"{"jsonrpc":"2.0","id":7,"method":"eth_chainId"}"#))
             .unwrap();
 
-        let response = timeout(Duration::from_secs(6), handle_rpc(State(state), None, request))
-            .await
-            .expect("the request timeout applies");
+        let response =
+            timeout(Duration::from_secs(6), handle_rpc(State(state.clone()), None, request))
+                .await
+                .expect("the request timeout applies");
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         let answer = body_to_json(response.into_body()).await;
         assert_eq!(answer["error"]["code"], -32002);
         assert_eq!(answer["id"], 7);
+        let totals = engine.get_metrics_collector().request_totals();
+        assert_eq!((totals.requests, totals.failed, totals.latency_ms), (1, 1, 5000));
+
+        // Invalid requests are not counted if they are processed either
+        let invalid = Request::post("/")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":7,"method":"unknown"}"#))
+            .unwrap();
+        let response = handle_rpc(State(state), None, invalid).await;
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(engine.get_metrics_collector().request_totals(), totals);
     }
 
     #[tokio::test]
