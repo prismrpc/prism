@@ -297,12 +297,88 @@ jobs:
           fi
 
   # ---------------------------------------------------------------------------
+  # Create the GitHub release as a draft (skip during dry run). Only maintainers see
+  # it, so nothing is public yet if this fails
+  # ---------------------------------------------------------------------------
+  draft-release:
+    name: Draft Release
+    needs: [get-version, build-binaries, build-docker]
+    if: ${{ needs.get-version.outputs.dry_run != 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          pattern: prism-*
+          merge-multiple: true
+
+      - name: Check that every archive is there
+        working-directory: dist
+        run: |
+          for name in linux-x86_64 linux-x86_64-musl linux-arm64 darwin-x86_64 darwin-arm64; do
+            sha256sum -c "prism-$name.tar.gz.sha256"
+          done
+
+      - name: Create draft
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ needs.get-version.outputs.version }}
+          name: Prism v${{ needs.get-version.outputs.version }}
+          draft: true
+          prerelease: ${{ contains(needs.get-version.outputs.version, '-rc') || contains(needs.get-version.outputs.version, '-beta') || contains(needs.get-version.outputs.version, '-alpha') }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: dist/*
+          body: |
+            ## Prism RPC Aggregator v${{ needs.get-version.outputs.version }}
+
+            High-performance Ethereum RPC aggregator with intelligent caching and load balancing.
+
+            ### Installation
+
+            **Docker (Recommended):**
+            ```bash
+            docker pull ghcr.io/prismrpc/prism:${{ needs.get-version.outputs.version }}
+            ```
+
+            **Binary:**
+            Download the appropriate binary for your platform below, and extract it:
+            ```bash
+            tar xzf prism-<platform>.tar.gz
+            mkdir -p config && cp config.example.toml config/config.toml
+            ```
+            Set the URLs of your providers in `config/config.toml`, then run:
+            ```bash
+            ./prism-server
+            ```
+
+            ### Quick Start
+
+            See the [Deployment Guide](https://github.com/prismrpc/prism/blob/main/docs/deployment.md) for complete instructions.
+
+            ### Checksums
+
+            Each binary archive has a corresponding `.sha256` file for verification.
+
+      - name: Check the files of the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release view "v${{ needs.get-version.outputs.version }}" --json isDraft,assets \
+            --jq 'if .isDraft then .assets[].name else error("the release is already public") end' | sort > uploaded
+          ls dist | sort | diff - uploaded
+
+  # ---------------------------------------------------------------------------
   # Merge Docker Manifests (combines amd64 + arm64 into multi-arch image)
   # ---------------------------------------------------------------------------
   merge-docker:
     name: Merge Docker Manifests
-    # Also moves the tag "latest", so it waits for the binaries
-    needs: [get-version, build-docker, build-binaries]
+    # Also moves the tag "latest", so it waits for the draft with all files
+    needs: [get-version, build-docker, draft-release]
     if: ${{ needs.get-version.outputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     permissions:
@@ -355,70 +431,22 @@ jobs:
           echo "Platforms: linux/amd64, linux/arm64" >> $GITHUB_STEP_SUMMARY
 
   # ---------------------------------------------------------------------------
-  # Publish GitHub Release (skip during dry run). This is the last step, because
-  # "releases/latest" points to the new release from then on
+  # Make the draft public (skip during dry run). "releases/latest" points to the
+  # new release from then on
   # ---------------------------------------------------------------------------
   publish-release:
     name: Publish Release
-    needs: [get-version, build-binaries, merge-docker]
+    needs: [get-version, merge-docker]
     if: ${{ needs.get-version.outputs.dry_run != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download archives
-        uses: actions/download-artifact@v4
-        with:
-          path: dist
-          pattern: prism-*
-          merge-multiple: true
-
-      - name: Check that every archive is there
-        working-directory: dist
-        run: |
-          for name in linux-x86_64 linux-x86_64-musl linux-arm64 darwin-x86_64 darwin-arm64; do
-            sha256sum -c "prism-$name.tar.gz.sha256"
-          done
-
-      - name: Publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ needs.get-version.outputs.version }}
-          name: Prism v${{ needs.get-version.outputs.version }}
-          prerelease: ${{ contains(needs.get-version.outputs.version, '-rc') || contains(needs.get-version.outputs.version, '-beta') || contains(needs.get-version.outputs.version, '-alpha') }}
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: dist/*
-          body: |
-            ## Prism RPC Aggregator v${{ needs.get-version.outputs.version }}
-
-            High-performance Ethereum RPC aggregator with intelligent caching and load balancing.
-
-            ### Installation
-
-            **Docker (Recommended):**
-            ```bash
-            docker pull ghcr.io/prismrpc/prism:${{ needs.get-version.outputs.version }}
-            ```
-
-            **Binary:**
-            Download the appropriate binary for your platform below, and extract it:
-            ```bash
-            tar xzf prism-<platform>.tar.gz
-            mkdir -p config && cp config.example.toml config/config.toml
-            ```
-            Set the URLs of your providers in `config/config.toml`, then run:
-            ```bash
-            ./prism-server
-            ```
-
-            ### Quick Start
-
-            See the [Deployment Guide](https://github.com/prismrpc/prism/blob/main/docs/deployment.md) for complete instructions.
-
-            ### Checksums
-
-            Each binary archive has a corresponding `.sha256` file for verification.
+      - name: Publish the draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release edit "v${{ needs.get-version.outputs.version }}" --draft=false
 
   # ---------------------------------------------------------------------------
   # Generate and Upload SBOM
