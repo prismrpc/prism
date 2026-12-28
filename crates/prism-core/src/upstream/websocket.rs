@@ -35,6 +35,15 @@ use crate::{
 use super::errors::UpstreamError;
 use crate::utils::mask_url;
 
+/// How long to wait before a provider is asked again for a block that it announced, but does not
+/// have yet.
+const NEW_DATA_PAUSES: [Duration; 4] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+];
+
 /// Tracks WebSocket connection failures to avoid endless retry loops.
 ///
 /// Implements exponential backoff and permanent failure detection
@@ -719,21 +728,25 @@ impl WebSocketHandler {
         let may_cache = |data: CachedData| consensus_engine.may_cache(None, data);
         let block_params =
             serde_json::json!([with_hex_u64(head.number, std::string::ToString::to_string), true]);
-        let mut block_response = Self::send_json_request(
+        let block_data = Self::request_new_data(
             http_client,
             url,
             "eth_getBlockByNumber",
-            block_params,
-            Duration::from_secs(10),
+            &block_params,
             upstream_name,
             "block",
+            is_current,
         )
         .await
         .ok_or_else(|| "no block response".to_string())?;
-
-        let Some(block_data) = block_response.get_mut("result").map(serde_json::Value::take) else {
-            return Err("no result in block response".to_string());
-        };
+        if block_data.is_null() {
+            let error = if is_current() {
+                "the provider does not have the block that it announced"
+            } else {
+                "the block was replaced"
+            };
+            return Err(error.to_string());
+        }
         if Head::from_json(&block_data).map(|block| block.hash) != Some(head.hash) {
             return Err("the provider returned another block than it announced".to_string());
         }
@@ -756,8 +769,15 @@ impl WebSocketHandler {
         .await;
 
         let receipts = if may_cache(CachedData::Receipts).await {
-            Self::fetch_receipts_for_block(http_client, url, head, upstream_name, cache_manager)
-                .await
+            Self::fetch_receipts_for_block(
+                http_client,
+                url,
+                head,
+                upstream_name,
+                cache_manager,
+                is_current,
+            )
+            .await
         } else {
             None
         };
@@ -808,6 +828,46 @@ impl WebSocketHandler {
         match check.examine(requested, answer).await {
             (answer, Ok(_)) => Ok(answer),
             (_, Err(mismatch)) => Err(format!("the {} does not match", mismatch.what)),
+        }
+    }
+
+    /// Requests data of a block that was just announced, and returns the result.
+    ///
+    /// The servers behind one URL do not all get a new block at the same time, so the answer can
+    /// be `null` for a moment. Then the same request is repeated a few times, as long as the block
+    /// is still the current one at its height. The result is `null` if this does not help.
+    async fn request_new_data(
+        http_client: &Arc<HttpClient>,
+        url: &str,
+        method: &'static str,
+        params: &serde_json::Value,
+        upstream_name: &str,
+        what: &str,
+        is_current: impl Fn() -> bool,
+    ) -> Option<serde_json::Value> {
+        let mut pauses = NEW_DATA_PAUSES.iter();
+        loop {
+            let mut response = Self::send_json_request(
+                http_client,
+                url,
+                method,
+                params.clone(),
+                Duration::from_secs(10),
+                upstream_name,
+                what,
+            )
+            .await?;
+            let result = response.get_mut("result")?.take();
+            if !result.is_null() {
+                return Some(result);
+            }
+            let Some(pause) = pauses.next() else {
+                return Some(result);
+            };
+            tokio::time::sleep(*pause).await;
+            if !is_current() {
+                return Some(result);
+            }
         }
     }
 
@@ -928,6 +988,7 @@ impl WebSocketHandler {
         head: Head,
         upstream_name: &str,
         cache_manager: &Arc<CacheManager>,
+        is_current: impl Fn() -> bool,
     ) -> Option<(Vec<serde_json::Value>, CacheSnapshot)> {
         let receipts_params =
             serde_json::json!([with_hex_u64(head.number, std::string::ToString::to_string)]);
@@ -935,17 +996,22 @@ impl WebSocketHandler {
         // The block can be replaced while its receipts are fetched.
         let snapshot = cache_manager.log_cache.snapshot();
 
-        let mut response = Self::send_json_request(
+        let result = Self::request_new_data(
             http_client,
             url,
             "eth_getBlockReceipts",
-            receipts_params,
-            Duration::from_secs(10),
+            &receipts_params,
             upstream_name,
             "receipts",
+            is_current,
         )
         .await?;
-        let serde_json::Value::Array(receipts) = response.get_mut("result")?.take() else {
+        let serde_json::Value::Array(receipts) = result else {
+            tracing::debug!(
+                block_number = head.number,
+                upstream = upstream_name,
+                "the provider does not have the receipts of the block that it announced"
+            );
             return None;
         };
 
@@ -1015,6 +1081,7 @@ mod tests {
             head,
             "test-upstream",
             &cache_manager,
+            || true,
         )
         .await
         {
@@ -1111,7 +1178,7 @@ mod tests {
     /// Announces block 100 with the hash `announced`, while the provider returns the block and the
     /// receipts with the hash `returned`.
     async fn announce_block(announced: u8, returned: u8) -> (Arc<CacheManager>, Arc<ReorgManager>) {
-        let (cache_manager, reorg_manager) = announce_to(None, announced, returned).await;
+        let (cache_manager, reorg_manager) = announce_to(None, announced, returned, 0).await;
         // The tip is updated at once, the block is fetched in the background
         assert_eq!(cache_manager.get_current_tip(), 100);
         (cache_manager, reorg_manager)
@@ -1121,6 +1188,7 @@ mod tests {
         answer_check: Option<AnswerCheck>,
         announced: u8,
         returned: u8,
+        times_unknown: usize,
     ) -> (Arc<CacheManager>, Arc<ReorgManager>) {
         let hash = |number: u8| format!("0x{number:064x}");
         let zero = hash(0);
@@ -1131,12 +1199,18 @@ mod tests {
             "receiptsRoot": zero, "transactions": []
         });
         let mut server = mockito::Server::new_async().await;
+        let requests = std::sync::Mutex::new(std::collections::HashMap::new());
         server
             .mock("POST", "/")
             .with_body_from_request(move |request| {
                 let request: serde_json::Value =
                     serde_json::from_slice(request.body().unwrap()).unwrap();
-                let result = match request["method"].as_str() {
+                let method = request["method"].as_str().map(ToString::to_string);
+                let mut requests = requests.lock().unwrap();
+                let count = requests.entry(method.clone()).or_insert(0);
+                *count += 1;
+                let result = match method.as_deref() {
+                    _ if *count <= times_unknown => serde_json::Value::Null,
                     Some("eth_getBlockByNumber") => block.clone(),
                     _ => serde_json::json!([{"blockHash": block["hash"], "logs": []}]),
                 };
@@ -1194,6 +1268,64 @@ mod tests {
         assert_eq!(reorg_manager.get_current_head_hash(), word(1));
     }
 
+    /// The servers behind one URL do not all get a new block at the same time.
+    #[tokio::test]
+    async fn test_a_provider_is_asked_again_for_a_block_that_it_does_not_have_yet() {
+        let (cache_manager, _) = announce_to(None, 1, 1, 1).await;
+        for _ in 0..200 {
+            if cache_manager.get_header_by_number(100).is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(cache_manager.get_header_by_number(100).unwrap().hash, word(1));
+    }
+
+    /// Requests the receipts of block 100, which are `null` at first. Returns whether they were
+    /// found, and how many requests this took.
+    async fn request_late_receipts(times_unknown: usize, is_current: bool) -> (bool, usize) {
+        let mut server = mockito::Server::new_async().await;
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let requests = Arc::clone(&count);
+        server
+            .mock("POST", "/")
+            .with_body_from_request(move |_| {
+                let is_known = requests.fetch_add(1, Ordering::Relaxed) >= times_unknown;
+                let result = is_known.then(|| serde_json::json!([]));
+                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result})
+                    .to_string()
+                    .into_bytes()
+            })
+            .expect_at_least(1)
+            .create_async()
+            .await;
+        let result = WebSocketHandler::request_new_data(
+            &Arc::new(HttpClient::new().unwrap()),
+            &server.url(),
+            "eth_getBlockReceipts",
+            &serde_json::json!(["0x64"]),
+            "test-upstream",
+            "receipts",
+            || is_current,
+        )
+        .await;
+        (!result.unwrap().is_null(), count.load(Ordering::Relaxed))
+    }
+
+    #[tokio::test]
+    async fn test_requests_for_new_data_are_repeated_only_as_long_as_it_makes_sense() {
+        let (at_once, late, never, replaced) = tokio::join!(
+            request_late_receipts(0, true),
+            request_late_receipts(2, true),
+            request_late_receipts(100, true),
+            request_late_receipts(1, false),
+        );
+        assert_eq!(at_once, (true, 1));
+        assert_eq!(late, (true, 3));
+        assert_eq!(never, (false, 1 + NEW_DATA_PAUSES.len()));
+        assert_eq!(replaced, (false, 1));
+    }
+
     #[tokio::test]
     async fn test_announced_block_is_ignored_if_another_one_is_proven() {
         let checks = Arc::new(crate::upstream::AnswerChecks::default());
@@ -1205,7 +1337,7 @@ mod tests {
         let consequences = Consequences::new(Arc::default(), Arc::default());
         let config = UpstreamConfig::default();
         let check = AnswerCheck::new(checks, &config, consequences);
-        let (cache_manager, _) = announce_to(Some(check), 1, 1).await;
+        let (cache_manager, _) = announce_to(Some(check), 1, 1, 0).await;
         assert!(cache_manager.get_header_by_number(100).is_none());
         assert_eq!(cache_manager.get_current_tip(), 0);
     }
