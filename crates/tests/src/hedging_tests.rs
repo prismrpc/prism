@@ -222,7 +222,7 @@ async fn test_hedging_config_update() {
     let executor = HedgeExecutor::new(HedgeConfig::default());
 
     let initial_config = executor.get_config();
-    assert!(!initial_config.enabled);
+    assert!(initial_config.enabled);
 
     let new_config = HedgeConfig {
         enabled: true,
@@ -353,7 +353,7 @@ async fn test_hedging_concurrent_latency_recording() {
 async fn test_hedging_default_values() {
     let config = HedgeConfig::default();
 
-    assert!(!config.enabled);
+    assert!(config.enabled);
     assert_eq!(config.latency_quantile, 0.95);
     assert_eq!(config.min_delay_ms, 50);
     assert_eq!(config.max_delay_ms, 2000);

@@ -26,7 +26,7 @@ pub struct HedgeConfig {
 
 ### `enabled: bool`
 
-**Default**: `false`
+**Default**: `true`
 **Location**: Line 37 in hedging.rs
 
 Controls whether hedging is active globally.
@@ -36,8 +36,7 @@ Controls whether hedging is active globally.
 - `false`: All requests use single upstream (no hedging overhead)
 
 **Use Cases**:
-- Set to `false` for development/testing environments
-- Set to `true` for production deployments requiring low tail latency
+- Set to `false` if every additional request to a provider matters more than long waiting times
 - Can be toggled at runtime via `update_config()` without service restart
 
 **Example**:
@@ -585,14 +584,14 @@ if let Some((_p50, p95, _p99, _avg)) = stats {
 
 **Possible Causes**:
 1. `max_parallel = 1`
-2. Insufficient latency data (< 1 sample)
-3. Only one upstream available
+2. Only one upstream available
+3. Scoring is enabled
 4. All upstreams very fast (primary always responds within delay)
 
 **Solutions**:
 1. Set `max_parallel >= 2`
-2. Ensure requests are being tracked (`record_latency()` called)
-3. Add more upstreams to upstream pool
+2. Add more upstreams to upstream pool
+3. Disable scoring
 4. Lower `min_delay_ms` if appropriate
 
 **Diagnostics**:

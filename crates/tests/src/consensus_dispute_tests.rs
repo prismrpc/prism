@@ -1,6 +1,9 @@
 //! Integration tests for consensus queries whose upstreams disagree, fail or do not answer.
 
-use crate::failover_tests::{Answer, Provider};
+use crate::{
+    failover_tests::{Answer, Provider},
+    manager_builder,
+};
 use prism_core::{
     chain::ChainState,
     metrics::MetricsCollector,
@@ -14,7 +17,7 @@ use prism_core::{
         http_client::HttpClient,
         manager::{CreateUpstreamRequest, UpdateUpstreamRequest},
         scoring::{ScoringConfig, ScoringEngine},
-        UpstreamEndpoint, UpstreamManagerBuilder,
+        UpstreamEndpoint,
     },
 };
 use serde_json::{json, Value};
@@ -411,7 +414,7 @@ async fn failed_upstreams_are_still_no_answer() {
 
 #[tokio::test]
 async fn the_response_names_an_upstream_that_gave_it() {
-    let manager = UpstreamManagerBuilder::new()
+    let manager = manager_builder()
         .chain_state(Arc::new(ChainState::new()))
         .concurrency_limit(100)
         .consensus_config(config())
@@ -899,10 +902,7 @@ async fn a_changed_upstream_does_not_sit_out_for_the_old_one() {
         methods: vec!["eth_getBalance".to_string()],
         ..config()
     };
-    let manager = UpstreamManagerBuilder::new()
-        .chain_state(chain_state)
-        .consensus_config(config)
-        .build();
+    let manager = manager_builder().chain_state(chain_state).consensus_config(config).build();
     let manager = manager.unwrap();
     for name in ["a", "b"] {
         manager.add_upstream(Provider::start(Answer::Result(json!("0x1"))).await.config(name));

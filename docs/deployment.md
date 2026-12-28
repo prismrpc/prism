@@ -231,7 +231,7 @@ sudo systemctl status prism
 [server]
 bind_address = "0.0.0.0"  # Use 0.0.0.0 for Docker
 bind_port = 3030
-max_concurrent_requests = 500
+max_concurrent_requests = 1000
 
 [[upstreams.providers]]
 name = "primary"

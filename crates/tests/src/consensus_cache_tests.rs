@@ -1,5 +1,6 @@
 //! With consensus, the cache only answers with data that enough providers agreed on.
 
+use crate::manager_builder;
 use axum::{routing::post, Json, Router};
 use prism_core::{
     alerts::AlertManager,
@@ -8,7 +9,7 @@ use prism_core::{
     metrics::MetricsCollector,
     proxy::ProxyEngine,
     types::{CacheStatus, JsonRpcRequest, UpstreamConfig},
-    upstream::{ConsensusConfig, DisputeBehavior, UpstreamManager, UpstreamManagerBuilder},
+    upstream::{ConsensusConfig, DisputeBehavior, UpstreamManager},
 };
 use serde_json::{json, Value};
 use std::{
@@ -140,10 +141,7 @@ impl Setup {
         let _ = chain.update_tip_simple(TIP).await;
         let cache = CacheManager::new(&CacheManagerConfig::default(), chain.clone()).unwrap();
         let cache = Arc::new(cache);
-        let upstreams = UpstreamManagerBuilder::new()
-            .chain_state(chain)
-            .consensus_config(consensus)
-            .build();
+        let upstreams = manager_builder().chain_state(chain).consensus_config(consensus).build();
         let upstreams = Arc::new(upstreams.unwrap());
         let engine = ProxyEngine::new(
             cache.clone(),

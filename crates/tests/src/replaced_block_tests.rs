@@ -1,5 +1,5 @@
 //! Data of blocks that a reorg replaced must not be answered from the cache.
-use crate::mock_infrastructure::RpcMockBuilder;
+use crate::{manager_builder, mock_infrastructure::RpcMockBuilder};
 use prism_core::{
     alerts::AlertManager,
     cache::{
@@ -11,7 +11,6 @@ use prism_core::{
     metrics::MetricsCollector,
     proxy::ProxyEngine,
     types::{CacheStatus, JsonRpcRequest, UpstreamConfig},
-    upstream::UpstreamManagerBuilder,
 };
 use serde_json::{json, Value};
 use std::{
@@ -68,7 +67,7 @@ struct Rig {
 fn rig(url: &str) -> Rig {
     let chain = Arc::new(ChainState::new());
     let cache = Arc::new(CacheManager::new(&CacheManagerConfig::default(), chain.clone()).unwrap());
-    let ups = Arc::new(UpstreamManagerBuilder::new().chain_state(chain.clone()).build().unwrap());
+    let ups = Arc::new(manager_builder().chain_state(chain.clone()).build().unwrap());
     ups.add_upstream(UpstreamConfig {
         name: "p".into(),
         url: url.into(),
