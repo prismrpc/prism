@@ -229,7 +229,16 @@ impl AnswerChecks {
                 Relation::None
             };
         }
-        let is_verified = answer.parts.contains(&(check, PartOutcome::Verified));
+        let has_verified = |check| answer.parts.contains(&(check, PartOutcome::Verified));
+        if has_verified(Check::Chain) {
+            // It is the proven block. After a reorg, a transaction can be in another one
+            let is_same_height = first.mismatch.block.is_some() &&
+                requested.block_in(result).map(|(number, _)| number) == first.mismatch.block;
+            if is_same_height || matches!(requested, Requested::Transaction(_)) {
+                return Relation::Replacement;
+            }
+        }
+        let is_verified = has_verified(check);
         if is_verified && (is_other_block || requested.hash_in(result) == Some(subject)) {
             return Relation::Replacement;
         }
@@ -259,11 +268,20 @@ impl AnswerChecks {
     fn penalize(&self, accused: &Accused) {
         let check = accused.mismatch.check;
         let Accused { upstream, consequences, .. } = accused;
-        tracing::warn!(
-            %upstream,
-            check = check.as_str(),
-            "provider sent wrong content, another one has content that matches the same hash"
-        );
+        if check == Check::Chain {
+            tracing::warn!(
+                %upstream,
+                block = accused.mismatch.block,
+                "provider sent a block that is not part of the chain, the light client has proven \
+                 another one"
+            );
+        } else {
+            tracing::warn!(
+                %upstream,
+                check = check.as_str(),
+                "provider sent wrong content, another one has content that matches the same hash"
+            );
+        }
         record_answer_check(upstream, check.as_str(), "wrong");
         consequences.failed_requests.fetch_add(1, Ordering::Relaxed);
         let until = super::endpoint::now_ms() + PAUSE_MS;
@@ -326,6 +344,11 @@ impl AnswerCheck {
         &self.shared
     }
 
+    /// Returns `true` if the light client has proven another block for this number.
+    pub(super) fn has_other_proven_block(&self, number: u64, hash: [u8; 32]) -> bool {
+        self.shared.verifier.proven_blocks().has_other((number, hash.into()))
+    }
+
     /// Returns the answer, or [`UpstreamError::HashMismatch`] if it does not match its hash.
     pub(super) async fn check(
         &self,
@@ -379,7 +402,8 @@ impl AnswerCheck {
                 let accused = Accused { upstream, mismatch: mismatch.clone(), consequences };
                 if mismatch.is_wrong {
                     self.shared.penalize(&accused);
-                } else {
+                } else if mismatch.check != Check::Chain {
+                    // A replaced block is normal during a reorg
                     self.shared.accuse(accused);
                 }
                 Err(Box::new(mismatch))

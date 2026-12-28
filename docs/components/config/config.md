@@ -80,9 +80,14 @@ AppConfig (Root)
 │   ├── methods: Vec<String>
 │   ├── disagreement_penalty
 │   └── timeout_seconds
-└── verification: VerificationConfig
+├── verification: VerificationConfig
+│   ├── enabled
+│   └── strict
+└── light_client: LightClientConfig
     ├── enabled
-    └── strict
+    ├── beacon_urls: Vec<String>
+    ├── checkpoint_urls: Vec<String>
+    └── checkpoint: Option<String>
 ```
 
 ## Configuration Structs
@@ -106,6 +111,7 @@ The root configuration container that holds all application settings.
 - `scoring: ScoringConfig` - Multi-factor scoring configuration for upstream selection
 - `consensus: ConsensusConfig` - Consensus and data validation configuration
 - `verification: VerificationConfig` - Check of answers against the block hash
+- `light_client: LightClientConfig` - Proof that blocks are part of the Ethereum mainnet
 
 **Default Implementation (Lines 299-312 in `crates/prism-core/src/config/mod.rs`):**
 Creates a fully functional default configuration suitable for development environments with two example upstream providers (Infura and Alchemy).
@@ -601,6 +607,24 @@ If an answer does not match, up to two other providers are asked. If none of the
 [verification]
 enabled = true
 strict = false
+```
+
+### LightClientConfig
+
+(`crates/prism-core/src/light_client/mod.rs`)
+
+**Fields:**
+- `enabled: bool` - Prove which blocks are part of the Ethereum mainnet (default: false)
+- `beacon_urls: Vec<String>` - Beacon nodes with the light client API, in the order of preference (default: three public ones)
+- `checkpoint_urls: Vec<String>` - Services that name the starting point. At least three have to agree, or all if there are fewer, and more than half of those that answer (default: eight public ones)
+- `checkpoint: Option<String>` - Hash of a finalized block of the beacon chain as the starting point, instead of `checkpoint_urls`
+
+It needs `enabled = true` in `[verification]`, and `chain_id = 1` for all providers. Otherwise Prism does not start. See [Light Client](../light-client/README.md).
+
+```toml
+[light_client]
+enabled = true
+beacon_urls = ["http://localhost:5052"]
 ```
 
 ## Loading Configuration

@@ -140,6 +140,8 @@ prism-core/src/
 │
 ├── verification/                   # Verifier (hashes and roots of blocks, transactions, receipts)
 │
+├── light_client/                   # Proof of block hashes with the sync committee (Ethereum mainnet)
+│
 └── utils/
     ├── mod.rs                      # Utility exports
     └── hex_buffer.rs               # Hex formatting utilities
@@ -509,6 +511,7 @@ max_parallel = 2
 See component-specific documentation for detailed configuration:
 - [Consensus System](components/consensus/README.md)
 - [Verification](components/verification/README.md)
+- [Light Client](components/light-client/README.md)
 - [Hedging System](components/hedging/README.md)
 - [Scoring System](components/scoring/README.md)
 

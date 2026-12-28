@@ -87,6 +87,7 @@ pub async fn get_info(State(state): State<AdminState>) -> impl IntoResponse {
             ("scoring", upstreams.get_scoring_config().enabled),
             ("consensus", upstreams.is_consensus_enabled().await),
             ("verification", upstreams.get_verification_config().enabled),
+            ("light-client", state.config.light_client.enabled),
             ("circuit-breaker", true),
         ]
         .into_iter()

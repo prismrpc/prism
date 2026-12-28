@@ -9,7 +9,7 @@ use super::{
 use crate::{
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
     utils::mask_url,
-    verification::VerificationConfig,
+    verification::{proven::ProvenBlocks, VerificationConfig},
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -541,6 +541,11 @@ impl UpstreamManager {
     pub fn update_verification_config(&self, config: &VerificationConfig) {
         self.load_balancer.answer_checks().verifier().update_config(config);
         info!("verification configuration updated");
+    }
+
+    /// Returns the blocks that the light client has proven, which answers are compared with.
+    pub(crate) fn proven_blocks(&self) -> &ProvenBlocks {
+        self.load_balancer.answer_checks().verifier().proven_blocks()
     }
 
     /// Returns the current configuration for the check of answers.

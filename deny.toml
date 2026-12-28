@@ -6,4 +6,6 @@ yanked = "deny"
 # Remove an entry as soon as there is a version that Prism can use.
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained, there is no fixed version" },
+    { id = "RUSTSEC-2024-0436", reason = "paste is unmaintained, helios-consensus-core needs it through alloy" },
+    { id = "RUSTSEC-2026-0387", reason = "timing of secret values, the light client only has public ones" },
 ]

@@ -111,6 +111,7 @@ pub mod auth;
 pub mod cache;
 pub mod chain;
 pub mod config;
+pub mod light_client;
 pub mod metrics;
 pub mod middleware;
 pub mod proxy;

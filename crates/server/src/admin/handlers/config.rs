@@ -18,6 +18,7 @@ use prism_core::{
         escape_variables, AdminConfig, AuthConfig, CacheConfig, HealthCheckConfig, LoggingConfig,
         MetricsConfig, ServerConfig, UpstreamProvider, UpstreamsConfig,
     },
+    light_client::LightClientConfig,
     upstream::{ConsensusConfig, DynamicUpstreamConfig, HedgeConfig, ScoringConfig},
     utils::{mask_url, mask_variables, MASKED},
     verification::VerificationConfig,
@@ -88,6 +89,9 @@ pub struct ConfigExport {
 
     /// Whether answers are checked against their hashes.
     pub verification: VerificationConfig,
+
+    /// Whether the blocks of Ethereum mainnet are proven.
+    pub light_client: LightClientConfig,
 }
 
 impl ConfigExport {
@@ -135,10 +139,15 @@ impl ConfigExport {
 
         let mut admin = app_config.admin.clone();
         let mut auth = app_config.auth.clone();
+        let mut light_client = app_config.light_client.clone();
         if !include_secrets {
             auth.database_url = mask_variables(&auth.database_url);
             admin.admin_token = admin.admin_token.map(|_| MASKED.to_string());
             admin.prometheus_url = admin.prometheus_url.as_deref().map(mask_url);
+            for url in light_client.beacon_urls.iter_mut().chain(&mut light_client.checkpoint_urls)
+            {
+                *url = mask_url(url);
+            }
             for provider in &mut providers {
                 provider.https_url = mask_url(&provider.https_url);
                 if let Some(ref ws_url) = provider.wss_url {
@@ -161,6 +170,7 @@ impl ConfigExport {
             scoring: app_config.scoring.clone(),
             consensus: app_config.consensus.clone(),
             verification: app_config.verification.clone(),
+            light_client,
         }
     }
 
@@ -407,7 +417,9 @@ mod tests {
         config.upstreams.providers[0].wss_url = Some("wss://ws-user-key@a.io/".into());
         config.admin.admin_token = Some("secret-admin-token".into());
         config.admin.prometheus_url = Some("http://me:prom-password@localhost:9090".into());
+        config.light_client.beacon_urls = vec!["https://a.io/beacon-key-123456789012/".into()];
         let expected = [
+            ("beacon_urls", "beacon-key-123456789012"),
             ("https_url", "provider-key-123456789"),
             ("wss_url", "ws-user-key"),
             ("admin_token", "secret-admin-token"),

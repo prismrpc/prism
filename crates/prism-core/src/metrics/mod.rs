@@ -327,6 +327,12 @@ pub(crate) fn record_answer_check(upstream: &str, check: &'static str, outcome: 
     .increment(1);
 }
 
+/// Records the newest block that the light client has proven. `kind` is `head` or `finalized`.
+pub(crate) fn record_proven_block(kind: &'static str, number: u64) {
+    #[allow(clippy::cast_precision_loss)]
+    gauge!("rpc_light_client_block", "kind" => kind).set(number as f64);
+}
+
 /// Counts a reorg after which the blocks from `first` to `last` can have been replaced.
 pub(crate) fn record_reorg(first: u64, last: u64) {
     let depth = last.saturating_sub(first).saturating_add(1);

@@ -5,6 +5,9 @@
 //! whether the block with this hash is part of the chain, and no hash is available for the results
 //! of calls, for balances or for the logs of a filter.
 //!
+//! With the [light client](crate::light_client), the hashes of the blocks are proven as well. Then
+//! an answer about another block than the proven one is a difference like the others.
+//!
 //! # A difference is no judgement
 //!
 //! Not every chain calculates hashes like Ethereum, and a hard fork can change it. So a difference
@@ -40,6 +43,7 @@ mod content;
 mod doubts;
 mod fields;
 mod header;
+pub(crate) mod proven;
 mod receipt;
 mod rules;
 #[cfg(test)]
@@ -54,6 +58,7 @@ use content::{Comparison, Comparisons, KnownBlock, KnownBlocks, KnownTransaction
 use doubts::{Difference, Doubts};
 use lru::LruCache;
 use parking_lot::Mutex;
+use proven::{Proven, ProvenBlocks};
 use rules::{Form, Rule, Weight};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -117,6 +122,8 @@ pub enum Check {
     ReceiptTransactions,
     /// Fields that no hash covers, but that can be calculated
     Fields,
+    /// Whether the block is the one that the light client has proven for its number
+    Chain,
 }
 
 impl Check {
@@ -131,6 +138,7 @@ impl Check {
             Self::Receipts => "receipts",
             Self::ReceiptTransactions => "receipt_transactions",
             Self::Fields => "fields",
+            Self::Chain => "chain",
         }
     }
 }
@@ -317,6 +325,30 @@ impl Requested {
         fields::read(hash?).ok()
     }
 
+    /// Returns the number and the hash of the block that this answer is about. If the request
+    /// contains a number, this one counts and not the one in the answer.
+    pub(crate) fn block_in(self, result: &Value) -> Option<(u64, B256)> {
+        let (names, object) = match self {
+            Self::Block(_) => (["number", "hash"], result),
+            Self::Transaction(_) => (["blockNumber", "blockHash"], result),
+            Self::Receipts(_) => (["blockNumber", "blockHash"], result.get(0)?),
+        };
+        let number = match self {
+            Self::Block(RequestedBlock::Number(number)) |
+            Self::Receipts(RequestedBlock::Number(number)) => number,
+            _ => fields::read(object.get(names[0])?).ok()?,
+        };
+        Some((number, fields::read(object.get(names[1])?).ok()?))
+    }
+
+    /// Returns `true` if exactly this block is wanted, also if it is not part of the chain.
+    fn names_block_by_hash(self) -> bool {
+        matches!(
+            self,
+            Self::Block(RequestedBlock::Hash(_)) | Self::Receipts(RequestedBlock::Hash(_))
+        )
+    }
+
     /// Returns the part that is checked first.
     fn first_check(self) -> Check {
         match self {
@@ -386,9 +418,12 @@ type Matches = LruCache<(Check, B256), SmallVec<[(Arc<str>, Form); 2]>>;
 /// forms.
 const MAX_MATCHES: usize = 4;
 
+/// The chain ID of Ethereum, the only chain that the light client knows.
+pub(crate) const MAINNET: u64 = 1;
+
 /// The chains that store nothing else than the withdrawals in their root: Ethereum, Sepolia, Hoodi
 /// and Gnosis.
-const CHAINS_WITH_WITHDRAWALS: [u64; 4] = [1, 11_155_111, 560_048, 100];
+const CHAINS_WITH_WITHDRAWALS: [u64; 4] = [MAINNET, 11_155_111, 560_048, 100];
 
 /// Checks answers, and remembers what matched.
 ///
@@ -400,6 +435,8 @@ pub struct Verifier {
     memory: Memory,
     /// Who had content that matches
     matches: Mutex<Matches>,
+    /// What the light client has proven. Empty without it
+    proven: ProvenBlocks,
     /// What was logged already
     reported: Mutex<HashSet<(u64, Check, Reason)>>,
 }
@@ -424,6 +461,7 @@ impl Verifier {
                 transactions: Mutex::new(transactions),
             },
             matches: Mutex::new(LruCache::new(MATCHES)),
+            proven: ProvenBlocks::default(),
             reported: Mutex::default(),
         }
     }
@@ -450,6 +488,11 @@ impl Verifier {
     #[must_use]
     pub fn is_strict(&self) -> bool {
         self.is_strict.load(Ordering::Relaxed)
+    }
+
+    /// Returns the blocks that are proven to be part of the chain.
+    pub(crate) fn proven_blocks(&self) -> &ProvenBlocks {
+        &self.proven
     }
 
     /// Forgets what was specific for a provider that was removed or replaced. Under another name,
@@ -507,7 +550,7 @@ impl Verifier {
                 None => Err(Reason::Unreadable),
             },
         };
-        match compared {
+        let mut report = match compared {
             Ok(comparisons) => self.decide(chain_id, upstream, requested, comparisons),
             Err(reason) => {
                 let check = requested.first_check();
@@ -517,6 +560,49 @@ impl Verifier {
                     parts: smallvec![(check, PartOutcome::Unchecked)],
                 }
             }
+        };
+        if chain_id == MAINNET {
+            self.compare_with_chain(requested, result, &mut report);
+        }
+        report
+    }
+
+    /// Compares the hash of the block with the one that the light client has proven for its number.
+    ///
+    /// This also works if nothing else of the answer can be checked. But then it only shows that
+    /// the answer is wrong, and never that it is right.
+    fn compare_with_chain(&self, requested: Requested, result: &Value, report: &mut Report) {
+        let Some((number, found)) = requested.block_in(result) else {
+            return;
+        };
+        let Some(Proven { hash: expected, is_final }) = self.proven.get(number) else {
+            return;
+        };
+        let is_checked = matches!(report.outcome, Outcome::Verified(_));
+        let outcome = if found == expected && is_checked {
+            PartOutcome::Verified
+        } else if found == expected || requested.names_block_by_hash() {
+            // Whoever knows the hash of a replaced block may still ask for it
+            PartOutcome::Unchecked
+        } else {
+            PartOutcome::Mismatch
+        };
+        report.parts.push((Check::Chain, outcome));
+        // Another difference says more, but only this one shows that a block is certainly wrong
+        let has_other =
+            matches!(&report.outcome, Outcome::Mismatch(other) if other.is_wrong || !is_final);
+        if outcome == PartOutcome::Mismatch && !has_other {
+            report.outcome = Outcome::Mismatch(Mismatch {
+                check: Check::Chain,
+                what: "block of the proven chain",
+                block: Some(number),
+                is_wrong: is_final,
+                is_other_block: false,
+                form: Form::default(),
+                subject: expected,
+                expected,
+                found,
+            });
         }
     }
 
@@ -727,7 +813,14 @@ impl Verifier {
 
     /// Returns whether the content is certainly wrong: another provider had content in the same
     /// form that matches the same hash.
+    ///
+    /// A block that is not the proven one is certainly wrong if its height is finalized. Before,
+    /// it can also come from a provider that has not noticed a reorg yet.
     pub(crate) fn is_wrong(&self, mismatch: &Mismatch, upstream: &Arc<str>) -> bool {
+        if mismatch.check == Check::Chain {
+            let proven = mismatch.block.and_then(|number| self.proven.get(number));
+            return proven.is_some_and(|proven| proven.is_final && proven.hash != mismatch.found);
+        }
         let mut matches = self.matches.lock();
         let providers = matches.get(&(mismatch.check, mismatch.subject));
         providers.is_some_and(|all| {
