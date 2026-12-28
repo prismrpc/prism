@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * A provider that reported a much too high block number set the newest block for everyone. Prism now compares the providers. If two others are at about the same height, one that is more than 10,000 blocks above them gets no requests until this changes. With only one other provider, its blocks are used if the other one has had no new block for two minutes
 * After a reorg, a provider that had not noticed it yet could put a replaced block into the cache again, where it stayed. This needed a reorg that also replaced the block before the new one
 * A replaced block that was requested by its hash with full transactions could overwrite the transactions of the current block in the cache
+* The admin API shows the URL of a provider without its API key. If a client sent this URL back, for example to change the weight, it replaced the real one, and the key was lost. Now the real URL stays. Other URLs with hidden parts are an error, also in the configuration file
+* An API key with the scope `admin` or `full` could read the `admin_token` in a configuration export with `includeSecrets=true`, and so keep its access after it expired or was revoked. The token is now hidden from API keys. If you gave such a key to someone else, change the token
+* Configuration exports with secrets are in the audit log, with the address of the client and the name of the API key
+* If the configuration could not be loaded, the error could contain an API key or the `admin_token`, because it showed the line of the file or the value. It now has the position or the name of the setting instead
+* `prism-cli auth` did not use the `database_url` of the configuration. In the wrong directory, it created a new, empty database without a message, so new keys did not work and existing ones could not be revoked. It now reads the same configuration as the server and prints which file it uses. Only `auth create` creates a new database, with a warning
 
 ## [Released]
 

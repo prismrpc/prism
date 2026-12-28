@@ -95,6 +95,25 @@ pub fn mask_url(url: &str) -> String {
     parsed.to_string()
 }
 
+/// Returns whether a URL has parts that [`mask_url`] replaced, so that it cannot work.
+///
+/// ```
+/// use prism_core::utils::is_masked_url;
+///
+/// assert!(is_masked_url("https://mainnet.infura.io/v3/0123...cdef"));
+/// assert!(!is_masked_url("https://mainnet.infura.io/v3/0123456789abcdef0123456789abcdef"));
+/// ```
+#[must_use]
+pub fn is_masked_url(url: &str) -> bool {
+    // As in `mask_parts`
+    let is_shortened = |part: &str| {
+        part.split_once("...")
+            .is_some_and(|(start, end)| start.len() == 4 && end.len() == 4)
+    };
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    url.contains(MASKED) || path.split('/').any(is_shortened)
+}
+
 /// Long parts, and shorter ones with digits, are more likely keys than names such as `mainnet`.
 fn looks_like_key(part: &str) -> bool {
     part.len() >= 16 || (part.len() >= 8 && part.contains(|c: char| c.is_ascii_digit()))
@@ -139,6 +158,7 @@ mod tests {
             (format!("https://a.io/?id={KEY}"), "https://a.io/?id=***"),
         ] {
             assert_eq!(mask_url(&url), expected, "{url}");
+            assert!(is_masked_url(expected) && !is_masked_url(&url), "{url}");
         }
     }
 
@@ -152,6 +172,7 @@ mod tests {
             "https://ethereum-rpc.publicnode.com/",
         ] {
             assert_eq!(mask_url(url), url);
+            assert!(!is_masked_url(url), "{url}");
         }
     }
 

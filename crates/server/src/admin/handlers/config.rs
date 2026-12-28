@@ -6,7 +6,7 @@ use axum::{
     extract::{rejection::JsonRejection, ConnectInfo, Query, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    Json,
+    Extension, Json,
 };
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -14,6 +14,7 @@ use utoipa::ToSchema;
 
 use crate::admin::{audit, AdminState};
 use prism_core::{
+    auth::AuthenticatedKey,
     config::{
         escape_variables, AdminConfig, AuthConfig, CacheConfig, HealthCheckConfig, LoggingConfig,
         MetricsConfig, ServerConfig, UpstreamProvider, UpstreamsConfig,
@@ -33,6 +34,7 @@ pub struct ConfigExportQuery {
     pub format: String,
 
     /// Include unmasked secrets (credentials in URLs and the admin token). Defaults to false.
+    /// The admin token stays masked if the request uses an API key.
     #[serde(default, alias = "include_secrets")]
     pub include_secrets: bool,
 
@@ -142,7 +144,6 @@ impl ConfigExport {
         let mut light_client = app_config.light_client.clone();
         if !include_secrets {
             auth.database_url = mask_variables(&auth.database_url);
-            admin.admin_token = admin.admin_token.map(|_| MASKED.to_string());
             admin.prometheus_url = admin.prometheus_url.as_deref().map(mask_url);
             for url in light_client.beacon_urls.iter_mut().chain(&mut light_client.checkpoint_urls)
             {
@@ -156,7 +157,7 @@ impl ConfigExport {
             }
         }
 
-        Self {
+        let mut export = Self {
             environment: app_config.environment.clone(),
             server: app_config.server.clone(),
             upstreams: UpstreamsConfig { providers, ..app_config.upstreams.clone() },
@@ -171,6 +172,16 @@ impl ConfigExport {
             consensus: app_config.consensus.clone(),
             verification: app_config.verification.clone(),
             light_client,
+        };
+        if !include_secrets {
+            export.hide_admin_token();
+        }
+        export
+    }
+
+    fn hide_admin_token(&mut self) {
+        if let Some(token) = &mut self.admin.admin_token {
+            *token = MASKED.to_string();
         }
     }
 
@@ -202,7 +213,7 @@ impl ConfigExport {
     tag = "Config",
     params(
         ("format" = Option<String>, Query, description = "Export format: 'toml' or 'json' (default: toml)"),
-        ("includeSecrets" = Option<bool>, Query, description = "Include unmasked secrets (default: false)"),
+        ("includeSecrets" = Option<bool>, Query, description = "Include unmasked secrets, except for the admin token if the request uses an API key (default: false)"),
         ("dynamicOnly" = Option<bool>, Query, description = "Export only dynamic/runtime upstreams (default: false)")
     ),
     responses(
@@ -214,6 +225,8 @@ impl ConfigExport {
 pub async fn export_config(
     State(state): State<AdminState>,
     headers: HeaderMap,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    api_key: Option<Extension<AuthenticatedKey>>,
     Query(query): Query<ConfigExportQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
@@ -226,34 +239,33 @@ pub async fn export_config(
         ));
     }
 
-    // Security audit: Log if secrets are being exported
+    let key_name = api_key.as_ref().map(|Extension(key)| key.name.as_str());
     if query.include_secrets {
-        tracing::warn!(
-            correlation_id = ?correlation_id,
-            format = %query.format,
-            dynamic_only = query.dynamic_only,
-            "config export with unmasked secrets requested"
-        );
-    } else {
-        tracing::info!(
-            correlation_id = ?correlation_id,
-            format = %query.format,
-            dynamic_only = query.dynamic_only,
-            "config export requested (secrets masked)"
-        );
+        audit::log_export("config", "secrets", Some(addr), key_name);
     }
+    tracing::info!(
+        correlation_id = ?correlation_id,
+        format = %query.format,
+        include_secrets = query.include_secrets,
+        dynamic_only = query.dynamic_only,
+        "config export requested"
+    );
 
     // Get dynamic upstreams from the registry
     let dynamic_registry = state.proxy_engine.get_upstream_manager().get_dynamic_registry();
     let dynamic_upstreams = dynamic_registry.list_all();
 
     // Build the merged config
-    let config_export = ConfigExport::from_app_config(
+    let mut config_export = ConfigExport::from_app_config(
         &state.config,
         dynamic_upstreams,
         query.include_secrets,
         query.dynamic_only,
     );
+    if api_key.is_some() {
+        // The token has no expiry and cannot be revoked, unlike the key
+        config_export.hide_admin_token();
+    }
 
     let content_type = if query.format == "json" {
         "application/json"

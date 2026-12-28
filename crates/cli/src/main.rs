@@ -2,7 +2,7 @@
 #![cfg_attr(test, allow(clippy::assert_is_empty))]
 
 use clap::{Parser, Subcommand};
-use prism_core::auth::repository::SqliteRepository;
+use prism_core::{auth::repository::SqliteRepository, config::AppConfig};
 use std::process::ExitCode;
 
 mod commands;
@@ -18,6 +18,8 @@ struct Cli {
     #[command(subcommand)]
     command: Commands,
 
+    /// API key database, for example `sqlite:///opt/prism/db/auth.db` (default: `DATABASE_URL`,
+    /// then `auth.database_url` of the configuration)
     #[arg(long)]
     database: Option<String>,
 }
@@ -99,15 +101,54 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Returns the database that a server with the same configuration uses.
+fn configured_database() -> Result<String, String> {
+    match AppConfig::load() {
+        Ok(config) => Ok(config.auth.database_url),
+        Err(e) => Err(format!(
+            "The configuration, which names the API key database, cannot be loaded: {e}. \
+             Use --database to choose the database"
+        )),
+    }
+}
+
+/// Opens the API key database and shows where it is. Only `auth create` creates a new one, because
+/// for all other commands a missing file means that it is the wrong place.
+async fn open_database(
+    database_url: &str,
+    command: &AuthCommands,
+) -> Result<SqliteRepository, Box<dyn std::error::Error>> {
+    let file = SqliteRepository::file_of(database_url)?;
+    let is_new = !file.exists();
+    let file = file.display();
+    if is_new && !matches!(command, AuthCommands::Create { .. }) {
+        return Err(format!(
+            "There is no API key database at {file}. Run this command in the working directory of \
+             the server, or use --database to choose the database"
+        )
+        .into());
+    }
+
+    let repo = SqliteRepository::new(database_url).await?;
+    if is_new {
+        eprintln!(
+            "[WARNING] Created a new API key database: {file}. If the server already has one, it \
+             does not see this key. Then use --database to choose the database of the server"
+        );
+    } else {
+        eprintln!("[INFO] API key database: {file}");
+    }
+    Ok(repo)
+}
+
 async fn run(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Commands::Auth(auth_command) => {
             let database_url = cli
                 .database
                 .or_else(|| std::env::var("DATABASE_URL").ok())
-                .unwrap_or_else(|| "sqlite://db/auth.db".to_string());
-
-            let repo = SqliteRepository::new(&database_url).await?;
+                .map_or_else(configured_database, Ok)?;
+            let repo = open_database(&database_url, &auth_command).await?;
             handle_auth_command(auth_command, repo).await?;
         }
 

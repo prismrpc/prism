@@ -437,6 +437,8 @@ prism-cli auth create \
   --daily-limit 100000
 ```
 
+Run it in the working directory of the server and with the same environment variables, so that it finds the same database, for example `cd /opt/prism` for the systemd service. Or use `--database sqlite:///opt/prism/db/auth.db`. The command prints which file it uses.
+
 Prism enforces these limits for every key. Requests over a limit get HTTP 429. If you run several Prism instances, each of them counts on its own.
 
 ### 3. Use a Reverse Proxy

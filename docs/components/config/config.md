@@ -670,8 +670,8 @@ The method uses `Environment::with_prefix("PRISM").separator("__")` which means:
 
 **Error Handling:**
 Returns `ConfigError` if:
-- File parsing fails (invalid TOML syntax)
-- Type conversion fails (e.g., string where number expected)
+- File parsing fails (invalid TOML syntax). The error has the line and column, but not the text of the line, because it can contain an API key
+- Type conversion fails (e.g., string where number expected). The error names the setting, but not the text
 - A required setting is missing, for example the `name` of a provider
 - An environment variable in the file is missing or empty, see below
 

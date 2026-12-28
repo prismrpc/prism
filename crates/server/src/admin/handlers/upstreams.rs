@@ -28,7 +28,7 @@ use prism_core::{
         DynamicUpstreamConfig, UpdateUpstreamRequest as CoreUpdateUpstreamRequest,
         UpstreamEndpoint,
     },
-    utils::mask_url,
+    utils::{is_masked_url, mask_url},
 };
 use std::{net::SocketAddr, sync::Arc};
 
@@ -57,6 +57,9 @@ const MAX_UPSTREAM_WEIGHT: u32 = 1000;
 fn validate_url(url: &str, schemes: [&str; 2]) -> Result<(), String> {
     let parsed = url::Url::parse(url).map_err(|e| format!("Invalid URL: {e}"))?;
 
+    if is_masked_url(url) {
+        return Err("The URL is masked, as in the answers of this API. Use the real URL".to_string());
+    }
     if schemes.contains(&parsed.scheme()) {
         return Ok(());
     }
@@ -936,16 +939,22 @@ pub async fn update_upstream(
 ) -> Result<Json<UpstreamResponse>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
+    let manager = state.proxy_engine.get_upstream_manager();
+    let id = find_dynamic_upstream(manager, &id)?;
+
+    // Clients can send back what they got from this API, where the URL is masked
+    let new_url = request.url.filter(|url| {
+        let current = manager.get_dynamic_registry().get(&id);
+        current.is_none_or(|current| *url != mask_url(&current.url))
+    });
+
     // Validate optional fields if provided
-    if let Some(ref url) = request.url {
+    if let Some(ref url) = new_url {
         validate_url(url, HTTP_SCHEMES).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
     if let Some(weight) = request.weight {
         validate_weight(weight).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
-
-    let manager = state.proxy_engine.get_upstream_manager();
-    let id = find_dynamic_upstream(manager, &id)?;
 
     let old_name = resolve_name(manager, &id);
     if let Some(name) = request.name.as_deref() {
@@ -957,7 +966,7 @@ pub async fn update_upstream(
     // Convert to core request
     let core_request = CoreUpdateUpstreamRequest {
         name: request.name,
-        url: request.url,
+        url: new_url,
         weight: request.weight,
         enabled: request.enabled,
     };
