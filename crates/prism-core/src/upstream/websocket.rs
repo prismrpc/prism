@@ -44,6 +44,20 @@ const NEW_DATA_PAUSES: [Duration; 4] = [
     Duration::from_secs(2),
 ];
 
+/// Why a new block was not completely cached.
+#[derive(Debug, PartialEq, Eq)]
+enum NotCached {
+    /// The provider does not have this yet, although it announced the block
+    NotYet(&'static str),
+    Failed(String),
+}
+
+impl From<String> for NotCached {
+    fn from(reason: String) -> Self {
+        Self::Failed(reason)
+    }
+}
+
 /// Tracks WebSocket connection failures to avoid endless retry loops.
 ///
 /// Implements exponential backoff and permanent failure detection
@@ -648,18 +662,7 @@ impl WebSocketHandler {
         let http_client = Arc::clone(&self.http_client);
         let answer_check = self.answer_check.clone();
         tokio::spawn(async move {
-            let Some(_guard) = cache_manager
-                .begin_fetch_with_timeout(head.number, Duration::from_secs(30))
-                .await
-            else {
-                tracing::debug!(
-                    block_number = head.number,
-                    upstream = %upstream_name,
-                    "block already cached or being fetched, skipping"
-                );
-                return;
-            };
-            if let Err(e) = Self::do_fetch_and_cache_block(
+            let result = Self::fetch_and_cache_block(
                 &upstream_name,
                 &url,
                 &http_client,
@@ -669,12 +672,12 @@ impl WebSocketHandler {
                 &reorg_manager,
                 &consensus_engine,
             )
-            .await
-            {
+            .await;
+            if let Err(error) = result {
                 tracing::warn!(
                     block_number = head.number,
                     upstream = %upstream_name,
-                    error = e,
+                    error,
                     "failed to fully cache block"
                 );
             }
@@ -704,17 +707,14 @@ impl WebSocketHandler {
         );
     }
 
-    /// Fetches and caches a complete block from the upstream provider.
+    /// Fetches and caches a block that was just announced.
     ///
-    /// Retrieves the block with transactions, then fetches receipts separately. Both are requested
-    /// by number, because not every provider finds a new block by its hash at once. So they are
-    /// only cached if they belong to the announced block, and if it was not replaced meanwhile.
-    ///
-    /// They come from one provider, so nothing is stored that is used for a method with consensus.
-    /// If the block or its receipts do not match the announced hash, they are not stored. The first
-    /// request for them asks the providers again.
+    /// The servers behind one URL do not all get a new block at the same time. So the provider is
+    /// asked again a few times if it does not have the block or its receipts yet, as long as the
+    /// block is still the current one at its height. Meanwhile, other providers that announced the
+    /// block can load it.
     #[allow(clippy::too_many_arguments)]
-    async fn do_fetch_and_cache_block(
+    async fn fetch_and_cache_block(
         upstream_name: &str,
         url: &str,
         http_client: &Arc<HttpClient>,
@@ -724,36 +724,90 @@ impl WebSocketHandler {
         reorg_manager: &Arc<ReorgManager>,
         consensus_engine: &Arc<ConsensusEngine>,
     ) -> Result<(), String> {
+        let mut pauses = NEW_DATA_PAUSES.iter();
+        let mut block = None;
+        loop {
+            let guard = cache_manager
+                .begin_fetch_with_timeout(head.number, Duration::from_secs(30))
+                .await;
+            let Some(guard) = guard else {
+                tracing::debug!(
+                    block_number = head.number,
+                    upstream = %upstream_name,
+                    "block already cached or being fetched, skipping"
+                );
+                return Ok(());
+            };
+            let result = Self::do_fetch_and_cache_block(
+                upstream_name,
+                url,
+                http_client,
+                answer_check,
+                head,
+                &mut block,
+                cache_manager,
+                reorg_manager,
+                consensus_engine,
+            )
+            .await;
+            drop(guard);
+            let missing = match result {
+                Ok(()) => return Ok(()),
+                Err(NotCached::Failed(error)) => return Err(error),
+                Err(NotCached::NotYet(missing)) => missing,
+            };
+            let Some(pause) = pauses.next() else {
+                return Err(format!("the provider does not have the {missing} that it announced"));
+            };
+            tokio::time::sleep(*pause).await;
+            if !reorg_manager.validate_block_hash(head.number, head.hash) {
+                return Err("the block was replaced".to_string());
+            }
+        }
+    }
+
+    /// Fetches and caches a complete block from the upstream provider.
+    ///
+    /// Retrieves the block with transactions, then fetches receipts separately. Both are requested
+    /// by number, because not every provider finds a new block by its hash at once. So they are
+    /// only cached if they belong to the announced block, and if it was not replaced meanwhile.
+    ///
+    /// They come from one provider, so nothing is stored that is used for a method with consensus.
+    /// If the block or its receipts do not match the announced hash, they are not stored. The first
+    /// request for them asks the providers again.
+    ///
+    /// `block` keeps the block if only its receipts are missing, for the next attempt.
+    #[allow(clippy::too_many_arguments)]
+    async fn do_fetch_and_cache_block(
+        upstream_name: &str,
+        url: &str,
+        http_client: &Arc<HttpClient>,
+        answer_check: Option<&AnswerCheck>,
+        head: Head,
+        block: &mut Option<serde_json::Value>,
+        cache_manager: &Arc<CacheManager>,
+        reorg_manager: &Arc<ReorgManager>,
+        consensus_engine: &Arc<ConsensusEngine>,
+    ) -> Result<(), NotCached> {
         let is_current = || reorg_manager.validate_block_hash(head.number, head.hash);
         let may_cache = |data: CachedData| consensus_engine.may_cache(None, data);
-        let block_params =
-            serde_json::json!([with_hex_u64(head.number, std::string::ToString::to_string), true]);
-        let block_data = Self::request_new_data(
-            http_client,
-            url,
-            "eth_getBlockByNumber",
-            &block_params,
-            upstream_name,
-            "block",
-            is_current,
-        )
-        .await
-        .ok_or_else(|| "no block response".to_string())?;
-        if block_data.is_null() {
-            let error = if is_current() {
-                "the provider does not have the block that it announced"
-            } else {
-                "the block was replaced"
-            };
-            return Err(error.to_string());
-        }
+        let block_data = if let Some(block) = block.take() {
+            block
+        } else {
+            let params = serde_json::json!([
+                with_hex_u64(head.number, std::string::ToString::to_string),
+                true
+            ]);
+            let method = "eth_getBlockByNumber";
+            Self::request_new_data(http_client, url, method, params, upstream_name, "block").await?
+        };
         if Head::from_json(&block_data).map(|block| block.hash) != Some(head.hash) {
-            return Err("the provider returned another block than it announced".to_string());
+            return Err("the provider returned another block than it announced".to_string().into());
         }
         let requested = Requested::Block(RequestedBlock::Hash(head.hash.into()));
         let block_data = Self::check_answer(answer_check, requested, block_data).await?;
         if !is_current() {
-            return Err("the block was replaced".to_string());
+            return Err("the block was replaced".to_string().into());
         }
         let with_transactions = may_cache(CachedData::Transactions).await;
         if !may_cache(CachedData::Blocks).await {
@@ -769,15 +823,29 @@ impl WebSocketHandler {
         .await;
 
         let receipts = if may_cache(CachedData::Receipts).await {
-            Self::fetch_receipts_for_block(
+            let receipts = Self::fetch_receipts_for_block(
                 http_client,
                 url,
                 head,
                 upstream_name,
                 cache_manager,
-                is_current,
-            )
-            .await
+            );
+            match receipts.await {
+                Ok(receipts) => Some(receipts),
+                Err(missing @ NotCached::NotYet(_)) => {
+                    *block = Some(block_data);
+                    return Err(missing);
+                }
+                Err(NotCached::Failed(error)) => {
+                    tracing::warn!(
+                        block_number = head.number,
+                        upstream = upstream_name,
+                        error,
+                        "cannot cache the receipts of a new block"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -803,10 +871,10 @@ impl WebSocketHandler {
         // The block can also be replaced while it is stored
         if !is_current() {
             cache_manager.invalidate_block(head.number).await;
-            return Err("the block was replaced".to_string());
+            return Err("the block was replaced".to_string().into());
         }
         if let Some(error) = wrong_receipts {
-            return Err(error);
+            return Err(error.into());
         }
         tracing::debug!(
             block_number = head.number,
@@ -833,47 +901,38 @@ impl WebSocketHandler {
 
     /// Requests data of a block that was just announced, and returns the result.
     ///
-    /// The servers behind one URL do not all get a new block at the same time, so the answer can
-    /// be `null` for a moment. Then the same request is repeated a few times, as long as the block
-    /// is still the current one at its height. The result is `null` if this does not help.
+    /// Some providers answer with `null` if they do not have the block yet, others with an error.
     async fn request_new_data(
         http_client: &Arc<HttpClient>,
         url: &str,
         method: &'static str,
-        params: &serde_json::Value,
+        params: serde_json::Value,
         upstream_name: &str,
-        what: &str,
-        is_current: impl Fn() -> bool,
-    ) -> Option<serde_json::Value> {
-        let mut pauses = NEW_DATA_PAUSES.iter();
-        loop {
-            let mut response = Self::send_json_request(
-                http_client,
-                url,
-                method,
-                params.clone(),
-                Duration::from_secs(10),
-                upstream_name,
-                what,
-            )
-            .await?;
-            let result = response.get_mut("result")?.take();
-            if !result.is_null() {
-                return Some(result);
+        what: &'static str,
+    ) -> Result<serde_json::Value, NotCached> {
+        let timeout = Duration::from_secs(10);
+        let mut response =
+            Self::send_json_request(http_client, url, method, params, timeout, upstream_name)
+                .await
+                .map_err(|error| NotCached::Failed(format!("no {what}: {error}")))?;
+        if let Some(error) = response.get("error").filter(|error| !error.is_null()) {
+            let code = error["code"].as_i64().and_then(|code| i32::try_from(code).ok());
+            let message = error["message"].as_str().unwrap_or_default().to_string();
+            let error = UpstreamError::RpcError(code.unwrap_or_default(), message, None);
+            // Asking again would not help
+            if error.is_method_not_offered() || error.is_rate_limit() {
+                return Err(NotCached::Failed(format!("no {what}: {error}")));
             }
-            let Some(pause) = pauses.next() else {
-                return Some(result);
-            };
-            tokio::time::sleep(*pause).await;
-            if !is_current() {
-                return Some(result);
-            }
+            tracing::debug!(what, upstream = upstream_name, %error, "no data of a new block yet");
+            return Err(NotCached::NotYet(what));
+        }
+        match response.get_mut("result").map(serde_json::Value::take) {
+            Some(result) if !result.is_null() => Ok(result),
+            _ => Err(NotCached::NotYet(what)),
         }
     }
 
-    /// Sends a JSON-RPC request and returns the parsed response.
-    ///
-    /// Returns `None` if the request fails, serialization fails, or an RPC error occurs.
+    /// Sends a JSON-RPC request and returns the parsed response, which can contain an error.
     async fn send_json_request(
         http_client: &Arc<HttpClient>,
         url: &str,
@@ -881,65 +940,18 @@ impl WebSocketHandler {
         params: serde_json::Value,
         timeout: Duration,
         upstream_name: &str,
-        what: &str,
-    ) -> Option<serde_json::Value> {
+    ) -> Result<serde_json::Value, UpstreamError> {
         let req = serde_json::json!({
             "jsonrpc": "2.0",
             "id": 1,
             "method": method,
             "params": params
         });
-        let body = match serde_json::to_vec(&req) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::error!(
-                    what = what,
-                    error = %e,
-                    "failed to serialize request"
-                );
-                return None;
-            }
-        };
-
+        let body = bytes::Bytes::from(req.to_string());
         let call = Call::internal(upstream_name, method);
-        let resp_bytes =
-            match http_client.send_request(call, url, bytes::Bytes::from(body), timeout).await {
-                Ok(bytes) => bytes,
-                Err(e) => {
-                    tracing::warn!(
-                        what = what,
-                        upstream = upstream_name,
-                        error = %e,
-                        "failed to fetch"
-                    );
-                    return None;
-                }
-            };
-
-        let json: serde_json::Value = match serde_json::from_slice(&resp_bytes) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::error!(
-                    what = what,
-                    upstream = upstream_name,
-                    error = %e,
-                    "failed to parse response"
-                );
-                return None;
-            }
-        };
-
-        if let Some(error) = json.get("error").filter(|error| !error.is_null()) {
-            tracing::warn!(
-                what = what,
-                upstream = upstream_name,
-                error = ?error,
-                "rpc error"
-            );
-            return None;
-        }
-
-        Some(json)
+        let response = http_client.send_request(call, url, body, timeout).await?;
+        serde_json::from_slice(&response)
+            .map_err(|error| UpstreamError::InvalidResponse(error.to_string()))
     }
 
     /// Caches a block and, if `with_transactions` is set, its transactions.
@@ -981,49 +993,31 @@ impl WebSocketHandler {
 
     /// Fetches the receipts of a block, together with a snapshot of the log cache from before.
     ///
-    /// Returns `None` if a receipt belongs to another block at the same height.
+    /// Fails if a receipt belongs to another block at the same height.
     async fn fetch_receipts_for_block(
         http_client: &Arc<HttpClient>,
         url: &str,
         head: Head,
         upstream_name: &str,
         cache_manager: &Arc<CacheManager>,
-        is_current: impl Fn() -> bool,
-    ) -> Option<(Vec<serde_json::Value>, CacheSnapshot)> {
-        let receipts_params =
+    ) -> Result<(Vec<serde_json::Value>, CacheSnapshot), NotCached> {
+        let params =
             serde_json::json!([with_hex_u64(head.number, std::string::ToString::to_string)]);
 
         // The block can be replaced while its receipts are fetched.
         let snapshot = cache_manager.log_cache.snapshot();
 
-        let result = Self::request_new_data(
-            http_client,
-            url,
-            "eth_getBlockReceipts",
-            &receipts_params,
-            upstream_name,
-            "receipts",
-            is_current,
-        )
-        .await?;
-        let serde_json::Value::Array(receipts) = result else {
-            tracing::debug!(
-                block_number = head.number,
-                upstream = upstream_name,
-                "the provider does not have the receipts of the block that it announced"
-            );
-            return None;
+        let method = "eth_getBlockReceipts";
+        let result =
+            Self::request_new_data(http_client, url, method, params, upstream_name, "receipts");
+        let serde_json::Value::Array(receipts) = result.await? else {
+            return Err(NotCached::Failed("the receipts are not a list".to_string()));
         };
-
         if has_other_block(&receipts, &head.hash) {
-            tracing::warn!(
-                block_number = head.number,
-                upstream = upstream_name,
-                "the receipts belong to another block than the announced one"
-            );
-            return None;
+            let error = "the receipts belong to another block than the announced one";
+            return Err(NotCached::Failed(error.to_string()));
         }
-        Some((receipts, snapshot))
+        Ok((receipts, snapshot))
     }
 }
 
@@ -1075,13 +1069,12 @@ mod tests {
         );
         let head = Head { number: 100, hash: word(2), parent_hash: None };
         let http_client = Arc::new(HttpClient::new().expect("valid test client"));
-        if let Some((receipts, snapshot)) = WebSocketHandler::fetch_receipts_for_block(
+        if let Ok((receipts, snapshot)) = WebSocketHandler::fetch_receipts_for_block(
             &http_client,
             &server.url(),
             head,
             "test-upstream",
             &cache_manager,
-            || true,
         )
         .await
         {
@@ -1281,49 +1274,76 @@ mod tests {
         assert_eq!(cache_manager.get_header_by_number(100).unwrap().hash, word(1));
     }
 
-    /// Requests the receipts of block 100, which are `null` at first. Returns whether they were
-    /// found, and how many requests this took.
-    async fn request_late_receipts(times_unknown: usize, is_current: bool) -> (bool, usize) {
+    /// Requests the receipts of block 100 from a provider with this answer.
+    async fn request_receipts(answer: serde_json::Value) -> Result<serde_json::Value, NotCached> {
         let mut server = mockito::Server::new_async().await;
-        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let requests = Arc::clone(&count);
-        server
-            .mock("POST", "/")
-            .with_body_from_request(move |_| {
-                let is_known = requests.fetch_add(1, Ordering::Relaxed) >= times_unknown;
-                let result = is_known.then(|| serde_json::json!([]));
-                serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": result})
-                    .to_string()
-                    .into_bytes()
-            })
-            .expect_at_least(1)
-            .create_async()
-            .await;
-        let result = WebSocketHandler::request_new_data(
+        server.mock("POST", "/").with_body(answer.to_string()).create_async().await;
+        WebSocketHandler::request_new_data(
             &Arc::new(HttpClient::new().unwrap()),
             &server.url(),
             "eth_getBlockReceipts",
-            &serde_json::json!(["0x64"]),
+            serde_json::json!(["0x64"]),
             "test-upstream",
             "receipts",
-            || is_current,
         )
-        .await;
-        (!result.unwrap().is_null(), count.load(Ordering::Relaxed))
+        .await
     }
 
     #[tokio::test]
-    async fn test_requests_for_new_data_are_repeated_only_as_long_as_it_makes_sense() {
-        let (at_once, late, never, replaced) = tokio::join!(
-            request_late_receipts(0, true),
-            request_late_receipts(2, true),
-            request_late_receipts(100, true),
-            request_late_receipts(1, false),
+    async fn test_which_answers_mean_that_the_provider_needs_a_moment() {
+        let error = |code: i32, message: &str| serde_json::json!({"error": {"code": code, "message": message}});
+        let found = request_receipts(serde_json::json!({"result": []})).await;
+        assert_eq!(found, Ok(serde_json::json!([])));
+        for answer in [
+            serde_json::json!({"result": null}),
+            error(-32000, "header not found"),
+            error(-32001, "unknown block"),
+        ] {
+            let result = request_receipts(answer.clone()).await;
+            assert_eq!(result, Err(NotCached::NotYet("receipts")), "{answer}");
+        }
+        for answer in [
+            error(-32601, "the method eth_getBlockReceipts does not exist"),
+            error(-32005, "rate limit exceeded"),
+        ] {
+            let result = request_receipts(answer.clone()).await;
+            assert!(matches!(result, Err(NotCached::Failed(_))), "{answer}: {result:?}");
+        }
+    }
+
+    /// The provider that announced the block first does not have it. The other one does not have to
+    /// wait until the first one has given up.
+    #[tokio::test]
+    async fn test_another_provider_can_load_the_block_during_the_pauses() {
+        let chain_state = Arc::new(crate::chain::ChainState::new());
+        let config = crate::cache::CacheManagerConfig::default();
+        let cache = Arc::new(CacheManager::new(&config, Arc::clone(&chain_state)).unwrap());
+        let config = crate::cache::reorg_manager::ReorgManagerConfig::default();
+        let reorgs = Arc::new(ReorgManager::new(config, chain_state, Arc::clone(&cache)));
+        let head = Head { number: 100, hash: word(1), parent_hash: Some(word(0)) };
+        reorgs.update_head(head).await;
+
+        let mut server = mockito::Server::new_async().await;
+        server
+            .mock("POST", "/")
+            .with_body(r#"{"jsonrpc": "2.0", "id": 1, "result": null}"#)
+            .create_async()
+            .await;
+        let (url, client) = (server.url(), Arc::new(HttpClient::new().unwrap()));
+        let consensus = without_consensus();
+        let first = WebSocketHandler::fetch_and_cache_block(
+            "first", &url, &client, None, head, &cache, &reorgs, &consensus,
         );
-        assert_eq!(at_once, (true, 1));
-        assert_eq!(late, (true, 3));
-        assert_eq!(never, (false, 1 + NEW_DATA_PAUSES.len()));
-        assert_eq!(replaced, (false, 1));
+        let second = async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let start = Instant::now();
+            let guard = cache.begin_fetch_with_timeout(100, Duration::from_secs(30)).await;
+            assert!(guard.is_some());
+            start.elapsed()
+        };
+        let (result, waited) = tokio::join!(first, second);
+        assert_eq!(result.unwrap_err(), "the provider does not have the block that it announced");
+        assert!(waited < Duration::from_millis(400), "{waited:?}");
     }
 
     #[tokio::test]
