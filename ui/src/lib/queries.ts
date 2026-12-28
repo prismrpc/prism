@@ -6,7 +6,12 @@ import type { TimeRange } from "@/lib/types"
 
 export const queryClient = new QueryClient({
   defaultOptions: {
+    // Prism can be on this machine or in this network, so it does not matter if the browser is
+    // offline. By default, everything would wait without a message, and an action that someone has
+    // cancelled in the meantime would still be sent later
+    mutations: { networkMode: "always" },
     queries: {
+      networkMode: "always",
       staleTime: 5_000,
       // An answer such as "not found" stays the same if Prism is asked again
       retry: (failures, error) => failures < 1 && !(error instanceof ApiError && error.status > 0),

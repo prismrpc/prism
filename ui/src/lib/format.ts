@@ -24,7 +24,11 @@ export function milliseconds(value: number) {
   return `${value < 10 && value % 1 ? value.toFixed(1) : Math.round(value)} ms`
 }
 
-export const perSecond = (value: number) => `${value >= 100 ? count(value) : Number(value.toFixed(value >= 10 ? 1 : 2))}/s`
+/** Small rates keep two digits that are not zero, because one request per hour is not nothing. */
+export function perSecond(value: number) {
+  if (value >= 100) return `${count(value)}/s`
+  return `${Number(value < 1 ? value.toPrecision(2) : value.toFixed(value >= 10 ? 1 : 2))}/s`
+}
 
 export function bytes(value: number) {
   if (value < 1024) return `${value} B`

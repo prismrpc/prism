@@ -712,12 +712,19 @@ impl UpstreamManager {
             }
         }
 
+        let is_other_url = updates.url.as_ref().is_some_and(|url| *url != current.url);
+        if is_other_url && updates.ws_url.is_none() && current.ws_url.is_some() {
+            warn!(
+                name = %current.name,
+                "provider has a new URL, so its old WebSocket URL is not used anymore"
+            );
+        }
         let registry_update = DynamicUpstreamUpdate {
             name: updates.name.clone(),
             url: updates.url.clone(),
+            ws_url: updates.ws_url.clone().or_else(|| is_other_url.then_some(None)),
             weight: updates.weight,
             enabled: updates.enabled,
-            ..Default::default()
         };
         self.dynamic_registry
             .update(id, registry_update)
@@ -726,8 +733,9 @@ impl UpstreamManager {
             UpstreamError::InvalidRequest("Failed to retrieve updated config".to_string())
         })?;
 
-        let is_same_server =
-            updated_config.name == current.name && updated_config.url == current.url;
+        let is_same_server = updated_config.name == current.name &&
+            updated_config.url == current.url &&
+            updated_config.ws_url == current.ws_url;
         if current.enabled && updated_config.enabled && is_same_server {
             if let Some(upstream) = self.load_balancer.get_upstream_by_name(&current.name) {
                 upstream.set_weight(updated_config.weight);
@@ -806,6 +814,9 @@ pub struct CreateUpstreamRequest {
 pub struct UpdateUpstreamRequest {
     pub name: Option<String>,
     pub url: Option<String>,
+    /// The new WebSocket URL, or `Some(None)` to remove it. With `None` it stays, unless `url`
+    /// changes: the old one belongs to another server or has an old API key, so it is removed.
+    pub ws_url: Option<Option<String>>,
     pub weight: Option<u32>,
     pub enabled: Option<bool>,
 }
@@ -865,6 +876,11 @@ fn validate_upstream_updates(updates: &UpdateUpstreamRequest) -> Result<(), Upst
     if let Some(ref url) = updates.url {
         if url::Url::parse(url).is_err() {
             return Err(UpstreamError::InvalidRequest("Invalid URL".to_string()));
+        }
+    }
+    if let Some(Some(ref ws_url)) = updates.ws_url {
+        if url::Url::parse(ws_url).is_err() {
+            return Err(UpstreamError::InvalidRequest("Invalid WebSocket URL".to_string()));
         }
     }
 

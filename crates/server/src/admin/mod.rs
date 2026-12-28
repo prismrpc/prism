@@ -249,6 +249,7 @@ async fn add_security_headers(mut response: Response) -> Response {
         types::HealthCheckResult,
         types::HealthHistoryEntry,
         types::SuccessResponse,
+        types::CircuitBreakerResetResponse,
         types::CreateUpstreamRequest,
         types::UpdateUpstreamRequest,
         types::UpstreamResponse,

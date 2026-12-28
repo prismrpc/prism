@@ -1,9 +1,10 @@
 import { useState } from "react"
+import { Ago } from "@/components/ago"
 import { Loaded, PageHeader, Section, TableScroll } from "@/components/page"
 import { DeleteRule, RuleDialog } from "@/components/rule-dialogs"
 import { SeverityStatus, Status } from "@/components/status"
 import { api } from "@/lib/api"
-import { ago, count, describeCondition, duration, plural } from "@/lib/format"
+import { count, describeCondition, duration, plural } from "@/lib/format"
 import { useAction, useAlerts, useRules } from "@/lib/queries"
 import type { Alert, AlertRule } from "@/lib/types"
 
@@ -36,9 +37,17 @@ function AlertTable({ alerts, rules }: { alerts: Alert[]; rules: AlertRule[] }) 
               </td>
               <td className="min-w-64">{alert.message}</td>
               <td>{ruleName(alert.rule_id)}</td>
-              <td className="whitespace-nowrap">{ago(alert.created_at)}</td>
+              <td className="whitespace-nowrap"><Ago time={alert.created_at} /></td>
               <td className="whitespace-nowrap">
-                {alert.status === "resolved" ? `Resolved ${ago(alert.resolved_at ?? alert.created_at)}` : alert.status === "acknowledged" ? "Acknowledged" : "New"}
+                {alert.status === "resolved" ? (
+                  <>
+                    Resolved <Ago time={alert.resolved_at ?? alert.created_at} />
+                  </>
+                ) : alert.status === "acknowledged" ? (
+                  "Acknowledged"
+                ) : (
+                  "New"
+                )}
               </td>
               <td className="number">
                 {alert.status !== "resolved" && (

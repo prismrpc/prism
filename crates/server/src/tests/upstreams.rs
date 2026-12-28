@@ -145,6 +145,69 @@ async fn masked_urls_do_not_replace_the_real_ones() {
 }
 
 #[tokio::test]
+async fn websocket_url_can_be_changed_and_belongs_to_the_url() {
+    const WS: &str = "ws://127.0.0.1:1/v3/0123456789abcdef0123456789abcdef";
+    let servers = start("http://127.0.0.1:1").await;
+    let mut new = upstream("added");
+    new["wsUrl"] = json!(WS);
+    let (_, created) = request(&servers, Method::POST, "", Some(&new)).await;
+    let path = format!("/{}", created["id"].as_str().expect("upstreams have an ID"));
+    let used = || {
+        let upstreams = servers.engine.get_upstream_manager().get_all_upstreams();
+        upstreams[1].config().ws_url.clone()
+    };
+    let (_, shown) = request(&servers, Method::GET, &path, None).await;
+    let masked = shown["wsUrl"].as_str().expect("the WebSocket URL is shown");
+    assert_eq!(masked, "ws://127.0.0.1:1/v3/0123...cdef");
+
+    let other = "ws://127.0.0.1:2/";
+    for (change, expected) in [
+        (json!({"weight": 3}), Some(WS)),
+        // What the API returned can be sent back, also with a new URL
+        (json!({"url": "http://127.0.0.1:2/", "wsUrl": masked}), Some(WS)),
+        (json!({"wsUrl": other}), Some(other)),
+        (json!({"url": "http://127.0.0.1:2/"}), Some(other)),
+        (json!({"url": "http://127.0.0.1:3/"}), None),
+        (json!({"url": "http://127.0.0.1:4/", "wsUrl": other}), Some(other)),
+        (json!({"wsUrl": null}), None),
+    ] {
+        let (status, body) = request(&servers, Method::PUT, &path, Some(&change)).await;
+        assert_eq!(status, StatusCode::OK, "{change}: {body}");
+        assert_eq!(used().as_deref(), expected, "{change}");
+    }
+    for invalid in ["http://127.0.0.1:2/", "ws://127.0.0.1/***", ""] {
+        let change = json!({"wsUrl": invalid});
+        let (status, _) = request(&servers, Method::PUT, &path, Some(&change)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid}");
+    }
+}
+
+#[tokio::test]
+async fn reset_of_the_circuit_breaker_says_whether_the_upstream_works() {
+    let servers = start("http://127.0.0.1:1").await;
+    let path = "/alchemy/circuit-breaker/reset";
+    let (status, body) = request(&servers, Method::PUT, path, None).await;
+    assert_eq!((status, body), (StatusCode::OK, json!({"success": true, "healthy": false})));
+}
+
+#[tokio::test]
+async fn config_export_has_the_current_weights() {
+    let mut config = create_test_config_no_auth();
+    config.upstreams.providers[0].weight = 1;
+    let provider = config.to_legacy_upstreams().remove(0);
+    let path = format!("/admin/upstreams/{}/weight", provider.name);
+    let servers = Servers::start_with(&config).await;
+    servers.engine.get_upstream_manager().add_upstream(provider);
+
+    let none = super::access::NO_HEADER;
+    let (status, _) = servers.admin(Method::PUT, &path, none, Some(&json!({"weight": 7}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, export) =
+        servers.admin(Method::GET, "/admin/config/export?format=json", none, None).await;
+    assert_eq!(export["upstreams"]["providers"][0]["weight"], 7);
+}
+
+#[tokio::test]
 async fn configured_upstreams_cannot_be_replaced_or_deleted() {
     let servers = start("http://127.0.0.1:1").await;
     let id = create(&servers, "added").await;

@@ -11,7 +11,7 @@ export function HistoryHint({ metrics }: { metrics: Metrics<unknown> }) {
     </>
   ) : (
     <>
-      Prometheus has no history of this server yet. If it stays that way, check {url} and <span className="code">prometheus_labels</span> under{" "}
+      Prometheus has no readings for this time. If it stays that way although apps send requests, check {url} and <span className="code">prometheus_labels</span> under{" "}
       {section}.
     </>
   )

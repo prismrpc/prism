@@ -38,6 +38,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * Requests that ended while they waited for others to finish were missing in the metrics. They now count as failed. The same applies to requests whose client closed the connection after more than 3 seconds, also in the statistics of API keys
 * The average time to answer in the admin UI was much too high if there were many fast and few slow requests. It now includes every request. The number of requests and the hit rate in the same place are complete under load as well
 * The page of a provider in the admin UI only showed calls whose answer was used. It now includes calls that failed or were reverted, with the new metric `rpc_upstream_call_duration_seconds`. The chart for the time to answer is empty for the time before the update
+* The WebSocket URL of a provider that was added in the admin UI could not be changed. After a change of its URL, Prism still used the old one, which can have another server or an old API key. There is a field for it now, and `wsUrl` in `PUT /admin/upstreams/{id}`. If only the URL changes, the old WebSocket URL is removed. `null` removes it as well
+* Admin UI: a second new API key replaced the first one on the page, although each can only be seen once. The button for the new one said "Copied" already
+* Admin UI: if the browser was offline, the page stopped to update without a message, although Prism can be on the same machine. Actions that were cancelled in this time were sent later
+* Admin UI: errors were hidden once a page had shown something, so a provider that was deleted in the meantime still looked healthy
+* Admin UI: the share of the cache on the overview looked as if it was for all requests. It is for blocks, transactions, receipts and logs, and says so now. The time range can be chosen as well if there were none of these requests in this time
+* Admin UI: times such as "just now" did not change while the page was open
+* Admin UI: "End the pause" said that a provider gets requests again, also if it was still down. `PUT /admin/upstreams/{id}/circuit-breaker/reset` now returns `healthy`
+* Admin UI: "Pause updates" did not stop all updates of the logs, and further entries could appear twice. Small request rates were shown as 0/s. The choice of methods for an API key was lost after a switch to all methods. Screen readers did not say the values of the charts
+* The configuration export has the current weights of all providers
 
 ## [Released]
 

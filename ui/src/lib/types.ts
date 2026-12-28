@@ -63,6 +63,8 @@ export type Provider = {
   name: string
   /** Credentials in it are masked, so it must never be sent back. */
   url: string
+  /** Masked like `url`. */
+  wsUrl?: string
   enabled: boolean
   status: Health
   circuitBreakerState: BreakerState
@@ -91,7 +93,8 @@ export type HealthEntry = { timestamp: string; healthy: boolean; latencyMs?: num
 export type HealthCheckResult = { upstreamId: string; success: boolean; latency?: number; error?: string }
 
 export type NewProvider = { name: string; url: string; wsUrl?: string; weight: number; chainId: number; timeoutSeconds: number }
-export type ProviderChanges = { name?: string; url?: string; weight?: number; enabled?: boolean }
+/** Without `wsUrl`, a new `url` removes it. */
+export type ProviderChanges = { name?: string; url?: string; wsUrl?: string; weight?: number; enabled?: boolean }
 
 export type CacheType = "block" | "logs" | "transaction" | "all"
 
@@ -157,6 +160,8 @@ export type LogEntry = {
   fields: Record<string, unknown>
 }
 export type LogPage = { entries: LogEntry[]; total: number; hasMore: boolean }
+/** `to` is the time of the newest entry on the first page. Later ones would move the others to the next page. */
+export type LogPosition = { offset: number; to?: string }
 export type LogFilter = { level?: string; target?: string; search?: string }
 
 export type ApiKey = {

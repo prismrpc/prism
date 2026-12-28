@@ -15,10 +15,11 @@ use crate::admin::{
     audit,
     prometheus::parse_time_range,
     types::{
-        BulkHealthCheckResponse, CircuitBreakerMetrics, CircuitBreakerState, HealthCheckResult,
-        HealthHistoryEntry, LatencyDataPoint, RequestMethodData, SuccessResponse, TimeRangeQuery,
-        Upstream, UpstreamCalls, UpstreamMetrics, UpstreamRequestDistribution, UpstreamResponse,
-        UpstreamScoringFactor, UpstreamStatus,
+        BulkHealthCheckResponse, CircuitBreakerMetrics, CircuitBreakerResetResponse,
+        CircuitBreakerState, HealthCheckResult, HealthHistoryEntry, LatencyDataPoint,
+        RequestMethodData, SuccessResponse, TimeRangeQuery, Upstream, UpstreamCalls,
+        UpstreamMetrics, UpstreamRequestDistribution, UpstreamResponse, UpstreamScoringFactor,
+        UpstreamStatus,
     },
     AdminState,
 };
@@ -230,6 +231,7 @@ async fn describe_upstream(state: &AdminState, upstream: &UpstreamEndpoint) -> U
         id: id_of(manager, upstream),
         name: config.name.to_string(),
         url: mask_url(&config.url),
+        ws_url: config.ws_url.as_deref().map(mask_url),
         enabled: true,
         status: if health.is_healthy {
             UpstreamStatus::Healthy
@@ -260,6 +262,7 @@ fn describe_disabled_upstream(
         id: upstream.id,
         name: upstream.name,
         url: mask_url(&upstream.url),
+        ws_url: upstream.ws_url.as_deref().map(mask_url),
         enabled: false,
         status: UpstreamStatus::Unhealthy,
         circuit_breaker_state: CircuitBreakerState::Closed,
@@ -580,7 +583,7 @@ pub async fn trigger_all_health_checks(
         ("id" = String, Path, description = "Upstream ID")
     ),
     responses(
-        (status = 200, description = "Circuit breaker reset successfully", body = SuccessResponse),
+        (status = 200, description = "Circuit breaker reset successfully", body = CircuitBreakerResetResponse),
         (status = 404, description = "Upstream not found"),
         (status = 409, description = "Upstream is disabled")
     )
@@ -590,7 +593,7 @@ pub async fn reset_circuit_breaker(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<Json<SuccessResponse>, (StatusCode, String)> {
+) -> Result<Json<CircuitBreakerResetResponse>, (StatusCode, String)> {
     let correlation_id = crate::admin::get_correlation_id(&headers);
 
     let u = find_upstream(state.proxy_engine.get_upstream_manager(), &id)?;
@@ -611,7 +614,7 @@ pub async fn reset_circuit_breaker(
         "reset circuit breaker"
     );
 
-    Ok(Json(SuccessResponse { success: true }))
+    Ok(Json(CircuitBreakerResetResponse { success: true, healthy: is_healthy }))
 }
 
 /// PUT /admin/upstreams/:id/weight
@@ -942,15 +945,20 @@ pub async fn update_upstream(
     let manager = state.proxy_engine.get_upstream_manager();
     let id = find_dynamic_upstream(manager, &id)?;
 
-    // Clients can send back what they got from this API, where the URL is masked
-    let new_url = request.url.filter(|url| {
-        let current = manager.get_dynamic_registry().get(&id);
-        current.is_none_or(|current| *url != mask_url(&current.url))
-    });
+    // Clients can send back what they got from this API, where the URLs are masked
+    let current = manager.get_dynamic_registry().get(&id).ok_or_else(upstream_not_found)?;
+    let new_url = request.url.filter(|url| *url != mask_url(&current.url));
+    let new_ws_url = match (request.ws_url, current.ws_url) {
+        (Some(Some(url)), Some(current)) if url == mask_url(&current) => Some(Some(current)),
+        (new_ws_url, _) => new_ws_url,
+    };
 
     // Validate optional fields if provided
     if let Some(ref url) = new_url {
         validate_url(url, HTTP_SCHEMES).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    }
+    if let Some(Some(ref ws_url)) = new_ws_url {
+        validate_url(ws_url, WS_SCHEMES).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     }
     if let Some(weight) = request.weight {
         validate_weight(weight).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -967,6 +975,7 @@ pub async fn update_upstream(
     let core_request = CoreUpdateUpstreamRequest {
         name: request.name,
         url: new_url,
+        ws_url: new_ws_url,
         weight: request.weight,
         enabled: request.enabled,
     };
