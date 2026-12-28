@@ -58,6 +58,7 @@
 //! Handlers receive `Arc<SharedContext>` containing shared references to reduce
 //! Arc cloning overhead. Contains: `cache_manager`, `upstream_manager`, metrics.
 
+mod checked;
 pub mod engine;
 pub mod errors;
 pub mod handlers;

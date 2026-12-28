@@ -68,6 +68,9 @@ mod block_receipts_tests;
 mod cache_cleanup_tests;
 
 #[cfg(test)]
+mod checked_receipts_tests;
+
+#[cfg(test)]
 mod hedging_tests;
 
 #[cfg(test)]

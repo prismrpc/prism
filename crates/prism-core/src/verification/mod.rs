@@ -43,6 +43,7 @@ mod content;
 mod doubts;
 mod fields;
 mod header;
+pub(crate) mod logs;
 pub(crate) mod proven;
 mod receipt;
 mod rules;
@@ -57,6 +58,7 @@ use crate::{types::JsonRpcRequest, utils::BlockParameter};
 use alloy_primitives::B256;
 use content::{Comparison, Comparisons, KnownBlock, KnownBlocks, KnownTransactions};
 use doubts::{Difference, Doubts};
+use logs::LogQuery;
 use lru::LruCache;
 use parking_lot::Mutex;
 use proven::{Proven, ProvenBlocks};
@@ -68,12 +70,12 @@ use std::{
     collections::HashSet,
     num::NonZeroUsize,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
 };
 
-/// How many blocks are remembered to check their receipts later. One takes about 150 bytes.
+/// How many blocks are remembered to check their receipts later. One takes about 400 bytes.
 const KNOWN_BLOCKS: NonZeroUsize = NonZeroUsize::new(10_000).unwrap();
 
 /// How many transactions are remembered to check their receipts and to reuse their senders. One
@@ -89,6 +91,7 @@ const LONG_CHECK: usize = 32 * 1024;
 /// Settings for the check of answers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct VerificationConfig {
     /// Whether blocks, transactions and the receipts of a block are checked against their hashes.
     /// If one does not match, up to two other providers are asked. Defaults to `true`.
@@ -103,11 +106,29 @@ pub struct VerificationConfig {
     /// against a block that the light client has proven. `latest` is the newest proven block then.
     /// Defaults to `false`.
     pub state_proofs: bool,
+
+    /// Whether single receipts are compared with all receipts of their block, which are requested
+    /// in addition. Defaults to `false`.
+    pub receipts: bool,
+
+    /// Whether the logs for `eth_getLogs` are taken from the receipts of the blocks, which are
+    /// requested instead of the logs. Defaults to `false`.
+    pub logs: bool,
+
+    /// For more blocks than this in one request, the logs are not checked. Defaults to 100.
+    pub max_log_blocks: u64,
 }
 
 impl Default for VerificationConfig {
     fn default() -> Self {
-        Self { enabled: true, strict: false, state_proofs: false }
+        Self {
+            enabled: true,
+            strict: false,
+            state_proofs: false,
+            receipts: false,
+            logs: false,
+            max_log_blocks: 100,
+        }
     }
 }
 
@@ -150,6 +171,20 @@ impl Check {
             Self::State => "state",
         }
     }
+}
+
+/// Whether receipts are all the receipts of a block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReceiptsMatch {
+    Yes,
+    No,
+    /// The block is not known, or something in the receipts
+    Unknown,
+}
+
+/// Returns `true` if both receipts say the same about the same block.
+pub(crate) fn is_same_receipt(first: &Value, second: &Value) -> bool {
+    content::is_same_receipt(first, second)
 }
 
 /// What was found out about each part of an answer.
@@ -441,6 +476,9 @@ pub struct Verifier {
     is_enabled: AtomicBool,
     is_strict: AtomicBool,
     has_state_proofs: AtomicBool,
+    has_checked_receipts: AtomicBool,
+    has_checked_logs: AtomicBool,
+    max_log_blocks: AtomicU64,
     doubts: Doubts,
     memory: Memory,
     /// Who had content that matches
@@ -466,6 +504,9 @@ impl Verifier {
             is_enabled: AtomicBool::new(config.enabled),
             is_strict: AtomicBool::new(config.strict),
             has_state_proofs: AtomicBool::new(config.state_proofs),
+            has_checked_receipts: AtomicBool::new(config.receipts),
+            has_checked_logs: AtomicBool::new(config.logs),
+            max_log_blocks: AtomicU64::new(config.max_log_blocks),
             doubts: Doubts::default(),
             memory: Memory {
                 blocks: Mutex::new(LruCache::new(KNOWN_BLOCKS)),
@@ -482,6 +523,9 @@ impl Verifier {
         self.is_enabled.store(config.enabled, Ordering::Relaxed);
         self.is_strict.store(config.strict, Ordering::Relaxed);
         self.has_state_proofs.store(config.state_proofs, Ordering::Relaxed);
+        self.has_checked_receipts.store(config.receipts, Ordering::Relaxed);
+        self.has_checked_logs.store(config.logs, Ordering::Relaxed);
+        self.max_log_blocks.store(config.max_log_blocks, Ordering::Relaxed);
     }
 
     /// Returns the current configuration.
@@ -491,6 +535,9 @@ impl Verifier {
             enabled: self.is_enabled(),
             strict: self.is_strict(),
             state_proofs: self.has_state_proofs.load(Ordering::Relaxed),
+            receipts: self.has_checked_receipts.load(Ordering::Relaxed),
+            logs: self.has_checked_logs.load(Ordering::Relaxed),
+            max_log_blocks: self.max_log_blocks.load(Ordering::Relaxed),
         }
     }
 
@@ -510,6 +557,55 @@ impl Verifier {
     #[must_use]
     pub fn has_state_proofs(&self) -> bool {
         self.is_enabled() && self.has_state_proofs.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether single receipts should be compared with their block.
+    #[must_use]
+    pub fn has_checked_receipts(&self) -> bool {
+        self.is_enabled() && self.has_checked_receipts.load(Ordering::Relaxed)
+    }
+
+    /// Returns for how many blocks in one request the logs should be checked, if they should.
+    #[must_use]
+    pub fn max_checked_log_blocks(&self) -> Option<u64> {
+        (self.is_enabled() && self.has_checked_logs.load(Ordering::Relaxed))
+            .then(|| self.max_log_blocks.load(Ordering::Relaxed))
+    }
+
+    /// Returns `true` if only receipts and logs that were compared with their block may be cached.
+    /// So everything in the cache is checked, and does not have to be checked again.
+    pub(crate) fn caches_only_checked_receipts(&self) -> bool {
+        self.has_checked_receipts() || self.max_checked_log_blocks().is_some()
+    }
+
+    /// Returns the number of a block whose header matches its hash, if it is remembered, and if
+    /// wanted also its transactions.
+    pub(crate) fn number_of(&self, hash: B256, with_transactions: bool) -> Option<u64> {
+        let block = self.memory.block(&hash)?;
+        (!with_transactions || self.memory.transactions(&hash).is_some()).then_some(block.number)
+    }
+
+    /// Returns `false` if this block certainly has no log that belongs to the filter.
+    pub(crate) fn may_have_logs(&self, hash: B256, query: &LogQuery) -> bool {
+        self.memory.block(&hash).is_none_or(|block| block.may_have_logs(query))
+    }
+
+    /// Compares receipts with the block that has this hash. Nothing is remembered or suspended.
+    pub(crate) fn compare_receipts(&self, hash: B256, receipts: &[Value]) -> ReceiptsMatch {
+        let requested = RequestedBlock::Hash(hash);
+        let Ok(comparisons) = content::compare_receipts(receipts, requested, &self.memory) else {
+            return ReceiptsMatch::Unknown;
+        };
+        // The position of a log is not hashed, but clients use it to identify the log
+        let matters = |rule: Rule| rule.weight() == Weight::Hash || rule == Rule::LogIndex;
+        let mut list = comparisons.list.iter();
+        if list.any(|other| other.difference.is_some() && matters(other.rule)) {
+            ReceiptsMatch::No
+        } else if comparisons.has_transactions {
+            ReceiptsMatch::Yes
+        } else {
+            ReceiptsMatch::Unknown
+        }
     }
 
     /// Returns the blocks that are proven to be part of the chain.

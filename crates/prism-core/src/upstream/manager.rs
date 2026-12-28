@@ -9,7 +9,7 @@ use super::{
 use crate::{
     types::{JsonRpcRequest, JsonRpcResponse, UpstreamConfig},
     utils::mask_url,
-    verification::{proven::ProvenBlocks, VerificationConfig},
+    verification::{proven::ProvenBlocks, VerificationConfig, Verifier},
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -539,19 +539,24 @@ impl UpstreamManager {
     /// The cache keeps what was not checked. Clear it if it should only have checked data from now
     /// on.
     pub fn update_verification_config(&self, config: &VerificationConfig) {
-        self.load_balancer.answer_checks().verifier().update_config(config);
+        self.verifier().update_config(config);
         info!("verification configuration updated");
+    }
+
+    /// Returns what compares the answers of all providers with their blocks.
+    pub(crate) fn verifier(&self) -> &Verifier {
+        self.load_balancer.answer_checks().verifier()
     }
 
     /// Returns the blocks that the light client has proven, which answers are compared with.
     pub(crate) fn proven_blocks(&self) -> &ProvenBlocks {
-        self.load_balancer.answer_checks().verifier().proven_blocks()
+        self.verifier().proven_blocks()
     }
 
     /// Returns the current configuration for the check of answers.
     #[must_use]
     pub fn get_verification_config(&self) -> VerificationConfig {
-        self.load_balancer.answer_checks().verifier().config()
+        self.verifier().config()
     }
 
     /// Returns a reference to the dynamic upstream registry.

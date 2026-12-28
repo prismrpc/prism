@@ -5,5 +5,6 @@ pub mod logs;
 pub mod transactions;
 
 pub use blocks::BlocksHandler;
+pub(super) use blocks::RequestedBlock;
 pub use logs::LogsHandler;
 pub use transactions::TransactionsHandler;

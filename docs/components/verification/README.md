@@ -24,7 +24,7 @@ There are no additional requests as long as the answers match.
 
 Not checked at all:
 
-- `eth_getLogs`, `eth_getTransactionReceipt`, `eth_call`, balances, storage, nonces, gas prices and everything else that is not in the table below. The answer has no hash that covers them. On Ethereum mainnet, balances, nonces, code and storage can be requested with a [proof](../light-client/README.md#state-proofs)
+- `eth_getLogs`, `eth_getTransactionReceipt`, `eth_call`, balances, storage, nonces, gas prices and everything else that is not in the table below. The answer has no hash that covers them. Receipts and logs can be [compared with their blocks](#single-receipts-and-logs), which needs more requests. On Ethereum mainnet, balances, nonces, code and storage can be requested with a [proof](../light-client/README.md#state-proofs)
 - The receipts of a block whose header Prism has not checked before. They are checked if the block itself was requested or announced earlier
 - The transaction hashes in a block that was requested without full transactions, unless Prism has checked the full block before
 - An answer that says that something does not exist, and an empty list of receipts for a block number or a tag
@@ -55,6 +55,42 @@ Not checked in the answers below:
 | `eth_getTransactionByHash` | The hash and the sender. The position if Prism has checked the block with its transactions |
 | `eth_getBlockReceipts` | The requested number or hash, and the root of the receipts in the header, which covers the status, the gas and all logs. Also the block and the position of each receipt and log. If the transactions of the block are known, also hash, sender, recipient and the address of a new contract |
 | New blocks that are announced over WebSocket | The block with its transactions, and its receipts with their logs, before they are stored |
+
+## Single Receipts and Logs
+
+No hash covers a single receipt or the result of a filter. A provider can change them, or leave out logs, and nothing in the answer shows it. But the header of a block covers all of its receipts together. With these settings, Prism uses this:
+
+```toml
+[verification]
+receipts = true        # Default: false
+logs = true            # Default: false
+max_log_blocks = 100   # Default
+```
+
+**`receipts`**: for `eth_getTransactionReceipt`, Prism also requests the block and all of its receipts, compares them, and returns the receipt from there. If a provider sent another one, it gets a worse score, and for a minute it is only asked if there is no other one. If nobody has receipts that match, or the block does not contain the transaction, the client gets an error.
+
+**`logs`**: for `eth_getLogs`, Prism does not ask for the logs. It requests the header of each block, which says if the block can have such logs. If so, it requests the block and its receipts, compares them, and takes the logs from there. So no log can be changed, invented or left out. If the receipts do not match, the client gets an error.
+
+As for all other checks, this shows that the content belongs to the block. That the block is part of the chain needs the [light client](../light-client/README.md) or [consensus](../consensus/README.md).
+
+| | Requests to providers |
+|---|---|
+| First receipt of a block | Up to 3 instead of 1. After that, the cache has all receipts of the block |
+| Logs | For each block 1, and 2 more if it can have logs that belong to the filter, instead of 1 for all blocks together |
+| New blocks with a WebSocket connection | 0, because they are in the cache already |
+
+So `logs` fits applications that follow the newest blocks, and not those that read long ranges of old ones. A range with more than `max_log_blocks` blocks is not checked.
+
+These are answered as without the settings:
+
+- A transaction without a receipt. There is nothing to compare, so a provider can still say that a transaction does not exist
+- Logs of more than `max_log_blocks` blocks, of blocks that Prism does not know yet, or with the tags `pending`, `safe` and `finalized`
+- Blocks with something that Prism does not know, for example a new type of transactions
+- Requests for which no provider offers `eth_getBlockReceipts`
+
+They are not cached, so everything in the cache is checked. Both settings need the cache. `rpc_checked_requests_total{method,outcome}` counts how many requests are `checked`, `not_checked` or `wrong` (an error).
+
+Use them only for chains whose receipts Prism can check, see [Chains](#chains). On others, requests can fail.
 
 ## What Happens With a Difference
 

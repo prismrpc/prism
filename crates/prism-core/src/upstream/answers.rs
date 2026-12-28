@@ -364,14 +364,15 @@ impl AnswerCheck {
         record_answer_check(&self.upstream, Check::State.as_str(), outcome.as_str());
     }
 
-    /// Penalizes the upstream, because the state that it sent for this block is certainly wrong.
-    pub(super) fn penalize_wrong_state(&self, block: u64) {
+    /// Penalizes the upstream, because what it sent for this block is certainly wrong.
+    pub(super) fn penalize_wrong(&self, check: Check, block: u64) {
         tracing::warn!(
             upstream = %self.upstream,
             block,
-            "provider sent the state of an account that does not match the proven block"
+            check = check.as_str(),
+            "provider sent content that does not match the block"
         );
-        self.shared.punish(Check::State, &self.upstream, &self.consequences);
+        self.shared.punish(check, &self.upstream, &self.consequences);
     }
 
     /// Returns the answer, or [`UpstreamError::HashMismatch`] if it does not match its hash.

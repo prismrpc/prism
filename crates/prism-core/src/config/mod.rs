@@ -774,6 +774,7 @@ impl AppConfig {
             );
         }
 
+        self.validate_verification()?;
         self.validate_light_client()?;
 
         if self.server.bind_port == 0 {
@@ -828,6 +829,19 @@ impl AppConfig {
             }
         }
 
+        Ok(())
+    }
+
+    fn validate_verification(&self) -> Result<(), String> {
+        let VerificationConfig { enabled, receipts, logs, max_log_blocks, .. } = self.verification;
+        if enabled && (receipts || logs) && !self.cache.enabled {
+            return Err("verification.receipts and verification.logs need cache.enabled = true, \
+                        because each check requests a whole block"
+                .to_string());
+        }
+        if enabled && logs && max_log_blocks == 0 {
+            return Err("verification.max_log_blocks must be greater than 0".to_string());
+        }
         Ok(())
     }
 
@@ -1249,7 +1263,7 @@ cache_ttl_seconds = 600
             ("[verification]\nstrict = true", true, true),
         ] {
             let config = load_toml(toml);
-            let expected = VerificationConfig { enabled, strict, state_proofs: false };
+            let expected = VerificationConfig { enabled, strict, ..VerificationConfig::default() };
             assert_eq!(config.verification, expected, "{toml}");
             assert_eq!(config.unknown_settings, Vec::<String>::new());
         }
@@ -1283,6 +1297,20 @@ cache_ttl_seconds = 600
             ("[verification]\nstate_proofs = true".into(), None),
         ] {
             let result = load(&format!("[light_client]\nenabled = true\n{settings}")).validate();
+            match error {
+                None => assert_eq!(result, Ok(()), "{settings}"),
+                Some(error) => assert!(result.unwrap_err().contains(error), "{settings}"),
+            }
+        }
+
+        for (settings, error) in [
+            ("receipts = true", None),
+            ("logs = true", None),
+            ("receipts = true\n[cache]\nenabled = false", Some("need cache.enabled")),
+            ("logs = true\n[cache]\nenabled = false", Some("need cache.enabled")),
+            ("logs = true\nmax_log_blocks = 0", Some("max_log_blocks must be")),
+        ] {
+            let result = load(&format!("[verification]\n{settings}")).validate();
             match error {
                 None => assert_eq!(result, Ok(()), "{settings}"),
                 Some(error) => assert!(result.unwrap_err().contains(error), "{settings}"),

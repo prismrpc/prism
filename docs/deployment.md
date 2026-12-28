@@ -340,7 +340,7 @@ rpc_answer_checks_total{upstream,check,outcome}   # verified, mismatch, wrong, d
 # Light client, if it is enabled
 rpc_light_client_block{kind}   # Newest proven block: head or finalized
 
-# Requests for balances, nonces, code and storage, if verification.state_proofs is enabled
+# Requests that are checked with state_proofs, receipts or logs in [verification]
 rpc_checked_requests_total{method,outcome}   # checked, not_checked or wrong
 ```
 

@@ -16,13 +16,14 @@ use crate::{
     types::{Agreement, CacheStatus, JsonRpcRequest, JsonRpcResponse, JSONRPC_VERSION_COW},
     upstream::consensus::CachedData,
     utils::{block_param::BlockTag, BlockParameter},
+    verification::ReceiptsMatch,
 };
 
 use super::super::{errors::ProxyError, utils::parse_hash};
 
 /// Block that an `eth_getBlockReceipts` request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RequestedBlock {
+pub(crate) enum RequestedBlock {
     Number(u64),
     Hash([u8; 32]),
 }
@@ -33,7 +34,7 @@ impl RequestedBlock {
     ///
     /// Returns `None` for tags, and for everything that Prism does not know, such as
     /// `requireCanonical` or invalid parameters. A provider has to answer those.
-    fn from_params(params: Option<&Value>) -> Option<Self> {
+    pub(crate) fn from_params(params: Option<&Value>) -> Option<Self> {
         let [block] = params?.as_array()?.as_slice() else {
             return None;
         };
@@ -251,7 +252,7 @@ impl BlocksHandler {
     }
 
     /// Builds the list of all receipts of a block, or returns `None` if one of them is missing.
-    fn receipts_from_cache(&self, block: RequestedBlock) -> Option<Value> {
+    pub(crate) fn receipts_from_cache(&self, block: RequestedBlock) -> Option<Value> {
         let cache_manager = &self.ctx.cache_manager;
         // Not with the functions for whole blocks, which count for the hit rate of block requests
         let hash = match block {
@@ -310,6 +311,13 @@ impl BlocksHandler {
                 transaction_count = body.transactions.len(),
                 "provider returned other receipts than those of the cached block, not caching them"
             );
+            return;
+        }
+        let verifier = self.ctx.upstream_manager.verifier();
+        if verifier.caches_only_checked_receipts() &&
+            verifier.compare_receipts(header.hash.into(), receipts) != ReceiptsMatch::Yes
+        {
+            debug!(?block, "the receipts were not checked, not caching them");
             return;
         }
         let is_confirmed = matches!(block, RequestedBlock::Number(_));

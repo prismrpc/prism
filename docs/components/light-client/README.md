@@ -33,7 +33,8 @@ Ethereum has a sync committee: 512 validators that sign every new block. Every 2
 | `eth_getTransactionByHash` | The transaction, and that its block is part of the chain. Its position only if Prism knows the transactions of the block |
 | Blocks that are requested by their hash | Only counted. Whoever knows the hash of a replaced block can still ask for it |
 | Balances, nonces, code and storage, and `eth_getProof` | With `state_proofs = true`, see [State Proofs](#state-proofs) |
-| `eth_getLogs`, `eth_getTransactionReceipt`, `eth_call`, gas prices | No |
+| `eth_getTransactionReceipt`, `eth_getLogs` | With `receipts = true` and `logs = true`, see [Single Receipts and Logs](../verification/README.md#single-receipts-and-logs) |
+| `eth_call`, gas prices | No |
 
 **When:**
 

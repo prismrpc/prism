@@ -409,7 +409,7 @@ mod tests {
         let export = toml::to_string_pretty(&export).expect("TOML");
         assert!(
             export
-                .contains("[verification]\nenabled = true\nstrict = true\nstate_proofs = false\n"),
+                .contains("[verification]\nenabled = true\nstrict = true\nstate_proofs = false\nreceipts = false\n"),
             "{export}"
         );
     }
