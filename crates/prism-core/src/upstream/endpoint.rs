@@ -142,6 +142,26 @@ impl Drop for UnansweredRequest<'_> {
     }
 }
 
+/// A request as it is sent to a provider, with an id of Prism.
+///
+/// Some providers refuse ids that JSON-RPC allows, in a way that looks like a failure of the
+/// provider. A client must not be able to cause this.
+#[derive(serde::Serialize)]
+struct SentRequest<'a> {
+    jsonrpc: &'a str,
+    method: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    params: Option<&'a serde_json::Value>,
+    id: u8,
+}
+
+impl<'a> SentRequest<'a> {
+    fn new(request: &'a JsonRpcRequest) -> Self {
+        let JsonRpcRequest { jsonrpc, method, params, .. } = request;
+        Self { jsonrpc, method, params: params.as_ref(), id: 1 }
+    }
+}
+
 impl UpstreamEndpoint {
     /// Creates a new upstream endpoint with the given configuration and HTTP client.
     ///
@@ -387,7 +407,7 @@ impl UpstreamEndpoint {
         let is_cheap = Self::is_cheap_method(&request.method);
         let timeout = self.get_timeout_for_method(&request.method);
 
-        let body = serde_json::to_vec(request).map_err(|e| {
+        let body = serde_json::to_vec(&SentRequest::new(request)).map_err(|e| {
             UpstreamError::InvalidRequest(format!("Failed to serialize request: {e}"))
         })?;
 
@@ -414,7 +434,7 @@ impl UpstreamEndpoint {
         let response_time = elapsed_ms as u64;
 
         let json_response: JsonRpcResponse = match serde_json::from_slice(&response_bytes) {
-            Ok(r) => r,
+            Ok(response) => JsonRpcResponse { id: Arc::clone(&request.id), ..response },
             Err(e) => {
                 let error = UpstreamError::InvalidResponse(format!("Invalid JSON: {e}"));
                 self.record_error(&error, is_cheap).await;

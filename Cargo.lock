@@ -5185,6 +5185,8 @@ dependencies = [
  "chrono",
  "dashmap",
  "futures",
+ "hyper",
+ "hyper-util",
  "lru",
  "parking_lot",
  "prism-core",
