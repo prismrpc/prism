@@ -540,23 +540,18 @@ fn is_client_error(error: &UpstreamError) -> bool {
 
 ### Error to HTTP Status Mapping
 
-Recommended HTTP status codes for each error type:
+`ProxyError::http_status` returns the status for a single request that failed. Clients and load balancers repeat requests with a 5xx status, or send them to another server, but not those with a 4xx status.
 
 | Error Variant | HTTP Status | Reason |
 |---------------|-------------|--------|
-| `Timeout` | 504 Gateway Timeout | Upstream didn't respond in time |
-| `ConnectionFailed` | 502 Bad Gateway | Cannot reach upstream |
-| `HttpError(4xx)` | Same 4xx | Pass through client errors |
-| `HttpError(5xx)` | Same 5xx | Pass through server errors |
-| `RpcError(-32600..-32602)` | 400 Bad Request | Client error in RPC |
-| `RpcError(other)` | 500 Internal Server Error | Upstream processing error |
-| `Network` | 502 Bad Gateway | Network-level failure |
-| `InvalidResponse` | 502 Bad Gateway | Upstream returned garbage |
-| `ResponseTooLarge` | 400 Bad Request | The client has to ask for less |
-| `NoHealthyUpstreams` | 503 Service Unavailable | No providers available |
-| `CircuitBreakerOpen` | 503 Service Unavailable | Provider temporarily unavailable |
-| `InvalidRequest` | 400 Bad Request | Client sent invalid request |
-| `ConcurrencyLimit` | 429 Too Many Requests | Rate limiting |
+| `NoHealthyUpstreams`, `CircuitBreakerOpen` | 503 Service Unavailable | No provider is available |
+| `ConcurrencyLimit`, or a rate limit of the provider | 503 Service Unavailable | Too many requests to the providers |
+| `Timeout`, `HttpError` with 408, 504 or 524 | 504 Gateway Timeout | The provider took too long |
+| `ConnectionFailed`, `Network`, `InvalidResponse`, other `HttpError` | 502 Bad Gateway | The provider failed |
+| `ConsensusFailure`, `HashMismatch`, `NoMatchingAnswer` | 502 Bad Gateway | No answer can be trusted |
+| `InvalidRequest`, `ResponseTooLarge`, `HttpError` with 400, 413 or 422 | 400 Bad Request | The request is the reason |
+
+A JSON-RPC error of the provider is passed on with the status 200.
 
 ## Module Interface
 

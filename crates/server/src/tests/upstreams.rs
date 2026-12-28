@@ -4,7 +4,7 @@ use super::{
     access::{Servers, TOKEN},
     *,
 };
-use axum::http::Method;
+use axum::{http::Method, response::IntoResponse};
 use prism_core::{types::UpstreamConfig, upstream::CircuitBreakerState};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -55,6 +55,35 @@ async fn list(servers: &Servers) -> Vec<(String, String, u64, bool)> {
             (text("id"), text("name"), weight, u["enabled"].as_bool().expect("a boolean"))
         })
         .collect()
+}
+
+/// Starts a provider that answers every request with `0x1`, and returns its URL.
+async fn working_provider() -> String {
+    let provider = Router::new().route(
+        "/",
+        post(|| async { json!({"jsonrpc": "2.0", "id": 1, "result": "0x1"}).to_string() }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("free port");
+    let url = format!("http://{}", listener.local_addr().expect("address"));
+    tokio::spawn(async move { axum::serve(listener, provider).await });
+    url
+}
+
+/// An engine that stores upstreams and alert rules in this directory.
+fn engine_with_storage(directory: &std::path::Path) -> Arc<ProxyEngine> {
+    let chain_state = Arc::new(ChainState::new());
+    let cache = CacheManager::new(&CacheManagerConfig::default(), chain_state.clone());
+    let upstreams = prism_core::upstream::UpstreamManagerBuilder::new()
+        .chain_state(chain_state)
+        .dynamic_storage_path(directory.join("upstreams.json"))
+        .build();
+    let alerts = prism_core::alerts::AlertManager::with_rules_file(directory.join("rules.json"));
+    Arc::new(ProxyEngine::new(
+        Arc::new(cache.expect("valid cache config")),
+        Arc::new(upstreams.expect("valid upstream config")),
+        Arc::new(MetricsCollector::new().expect("valid metrics config")),
+        Arc::new(alerts.expect("there is no file yet")),
+    ))
 }
 
 /// Names of the upstreams that can get requests.
@@ -317,14 +346,7 @@ async fn a_reset_brings_a_recovered_upstream_back_at_once() {
 
 #[tokio::test]
 async fn calls_are_shown_next_to_the_requests() {
-    let provider = Router::new().route(
-        "/",
-        post(|| async { json!({"jsonrpc": "2.0", "id": 1, "result": "0x1"}).to_string() }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("free port");
-    let url = format!("http://{}", listener.local_addr().expect("address"));
-    tokio::spawn(async move { axum::serve(listener, provider).await });
-
+    let url = working_provider().await;
     let servers = start("http://127.0.0.1:1").await;
     let mut added = upstream("added");
     added["url"] = json!(url);
@@ -334,7 +356,7 @@ async fn calls_are_shown_next_to_the_requests() {
     let upstreams = servers.engine.get_upstream_manager().get_all_upstreams();
     let call = prism_core::types::JsonRpcRequest::new("eth_chainId", None, json!(1));
     upstreams[1].send_request(&call).await.expect("an answer");
-    // Asks for the latest and for the finalized block
+    // Asks for the latest and for the finalized block, as the first check of a new upstream did
     assert!(upstreams[1].health_check().await);
     servers
         .engine
@@ -355,21 +377,21 @@ async fn calls_are_shown_next_to_the_requests() {
             value("upstream-calls-internal"),
         ]
     };
-    assert_eq!(kpis().await, [1, 3, 1, 2]);
+    assert_eq!(kpis().await, [1, 5, 1, 4]);
 
     let (_, list) = request(&servers, Method::GET, "", None).await;
     assert_eq!(list[0]["calls"], json!({"client": 0, "internal": 0}));
-    assert_eq!(list[1]["calls"], json!({"client": 1, "internal": 2}));
+    assert_eq!(list[1]["calls"], json!({"client": 1, "internal": 4}));
 
     // A changed or disabled upstream keeps its calls, and a deleted one still counts in the total
     let change = json!({"weight": 3, "enabled": false});
     let (_, changed) = request(&servers, Method::PUT, &path, Some(&change)).await;
     assert_eq!(changed["enabled"], false);
     let (_, disabled) = request(&servers, Method::GET, &path, None).await;
-    assert_eq!(disabled["calls"], json!({"client": 1, "internal": 2}));
+    assert_eq!(disabled["calls"], json!({"client": 1, "internal": 4}));
     let (status, _) = request(&servers, Method::DELETE, &path, None).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(kpis().await, [1, 3, 1, 2]);
+    assert_eq!(kpis().await, [1, 5, 1, 4]);
 }
 
 #[tokio::test]
@@ -537,4 +559,99 @@ async fn system_info_matches_the_server() {
     let (_, info) = servers.admin(Method::GET, "/admin/system/info", AUTH, None).await;
     assert_eq!(info["capabilities"]["maxBatchSize"], router::MAX_BATCH_ITEMS);
     assert_eq!(info["capabilities"]["supportsWebSocket"], false);
+}
+
+#[tokio::test]
+async fn a_new_upstream_is_checked_at_once() {
+    let servers = Servers::start(false, Some(TOKEN)).await;
+    let id = create(&servers, "added").await;
+    let path = format!("/{id}");
+    let is_down = || async {
+        let (_, upstream) = request(&servers, Method::GET, &path, None).await;
+        assert_eq!(upstream["status"], "unhealthy");
+        let health = server::router::handle_health(axum::extract::State(servers.engine.clone()));
+        let status = health.await.into_response().status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    };
+    is_down().await;
+
+    for change in [
+        json!({"name": "renamed"}),
+        json!({"url": "http://127.0.0.1:2"}),
+        json!({"enabled": false}),
+        json!({"enabled": true}),
+    ] {
+        let (status, answer) = request(&servers, Method::PUT, &path, Some(&change)).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        is_down().await;
+    }
+
+    // One that works gets requests again right after it has the right URL
+    let url = working_provider().await;
+    let (status, _) = request(&servers, Method::PUT, &path, Some(&json!({"url": url}))).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, upstream) = request(&servers, Method::GET, &path, None).await;
+    assert_eq!(upstream["status"], "healthy");
+}
+
+#[tokio::test]
+async fn a_pause_is_not_shown_as_healthy() {
+    let servers = start("http://127.0.0.1:1").await;
+    let upstream = Arc::clone(&servers.engine.get_upstream_manager().get_all_upstreams()[0]);
+    for _ in 0..upstream.config().circuit_breaker_threshold {
+        upstream.circuit_breaker().on_failure().await;
+    }
+    let (_, upstream) = request(&servers, Method::GET, "/alchemy", None).await;
+    assert_eq!(upstream["status"], "degraded");
+    assert_eq!(upstream["circuitBreakerState"], "open");
+}
+
+#[tokio::test]
+async fn changes_that_cannot_be_stored_are_reported() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let blocked = directory.path().join("blocked");
+    let mut servers = Servers::start(false, Some(TOKEN)).await;
+    servers.engine = engine_with_storage(&blocked);
+    std::fs::write(&blocked, "").expect("file can be written");
+    servers.admin = admin::create_admin_router(admin::AdminState::new(
+        Arc::clone(&servers.engine),
+        Arc::new({
+            let mut config = create_test_config_no_auth();
+            config.admin.admin_token = Some(TOKEN.to_string());
+            config
+        }),
+        Arc::new(ChainState::new()),
+        None,
+        None,
+        Arc::new(server::admin::logging::LogBuffer::new(10)),
+    ))
+    .layer(axum::extract::connect_info::MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
+
+    let (status, added) = request(&servers, Method::POST, "", Some(&upstream("added"))).await;
+    assert_eq!((status, &added["unsavedChanges"]), (StatusCode::OK, &json!(true)), "{added}");
+    let path = format!("/{}", added["id"].as_str().expect("upstreams have an ID"));
+    let rule = json!({
+        "name": "test",
+        "condition": {"type": "all_upstreams_down"},
+        "severity": "warning",
+        "enabled": true,
+        "cooldownSeconds": 60
+    });
+    let rules = "/admin/alerts/rules";
+    let (_, rule) = servers.admin(Method::POST, rules, AUTH, Some(&rule)).await;
+    assert_eq!((&rule["name"], &rule["unsavedChanges"]), (&json!("test"), &json!(true)));
+    let (_, changed) = request(&servers, Method::PUT, &path, Some(&json!({"weight": 2}))).await;
+    assert_eq!(changed["unsavedChanges"], true);
+
+    // Nothing is lost if it works later
+    std::fs::remove_file(&blocked).expect("file can be removed");
+    let weight = format!("{path}/weight");
+    let (_, changed) = request(&servers, Method::PUT, &weight, Some(&json!({"weight": 3}))).await;
+    assert_eq!(changed, json!({"success": true, "unsavedChanges": false}));
+
+    std::fs::remove_dir_all(&blocked).expect("directory can be removed");
+    std::fs::write(&blocked, "").expect("file can be written");
+    let (_, deleted) = request(&servers, Method::DELETE, &path, None).await;
+    assert_eq!(deleted, json!({"success": true, "unsavedChanges": true}));
+    assert!(active(&servers).is_empty(), "it is not used anymore in any case");
 }

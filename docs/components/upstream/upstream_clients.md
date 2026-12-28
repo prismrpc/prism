@@ -235,7 +235,7 @@ let response_bytes = http_client.send_request(
 - `UpstreamError::ResponseTooLarge`: A successful answer is larger than `max_response_size`. It is not read to the end, and not requested again
 - `UpstreamError::ConnectionFailed`: Network or protocol error, or an answer that cannot be unpacked
 
-If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one. With HTTP 403 and 404, this only applies to errors that say that the method is not offered. Others can mean a wrong API key or URL.
+If a non-success answer contains a JSON-RPC error that the request caused, such as a revert, its body is returned like a successful one. With HTTP 403 and 404, this only applies to errors that say that the method, or old data such as an archive node has, is not offered. Others can mean a wrong API key or URL.
 
 **Retry Logic** (lines 133, 175-227):
 - **Max retries**: 2

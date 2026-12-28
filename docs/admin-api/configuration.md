@@ -162,7 +162,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Type**: String
 - **Default**: `db/dynamic_upstreams.json`
 - **Required**: No
-- **Description**: File in which Prism stores upstreams that were added via `POST /admin/upstreams`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart.
+- **Description**: File in which Prism stores upstreams that were added via `POST /admin/upstreams`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart. If the file cannot be written, a change still applies, and the answer has `"unsavedChanges": true`.
 - **Notes**:
   - The file contains the full URLs of these upstreams, which often include API keys. Only its owner can read it. Environment variables such as `${ALCHEMY_KEY}` only work in the configuration file, not here
   - A stored upstream is deleted at the start if the configuration has one with the same name
@@ -174,7 +174,7 @@ PRISM_CONFIG=config/production.toml cargo run --bin server
 - **Type**: String
 - **Default**: `db/alert_rules.json`
 - **Required**: No
-- **Description**: File in which Prism stores the rules from `/admin/alerts/rules`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart. Alerts themselves are not stored.
+- **Description**: File in which Prism stores the rules from `/admin/alerts/rules`. They are loaded at the next start, also if the admin API is disabled then. With an empty value they are lost on restart. If the file cannot be written, a change still applies, and the answer has `"unsavedChanges": true`. Alerts themselves are not stored.
 - **Notes**:
   - Prism does not start if the file is not valid
   - In Docker, `/app/db` has to be a volume

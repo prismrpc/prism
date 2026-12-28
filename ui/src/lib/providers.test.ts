@@ -1,5 +1,5 @@
 import { expect, test } from "vitest"
-import { describeCalls, isFromConfigFile, summarize } from "@/lib/providers"
+import { describeCalls, isFromConfigFile, summarize, unsavedWarning } from "@/lib/providers"
 import type { Provider } from "@/lib/types"
 
 const provider = (name: string, changes: Partial<Provider> = {}) => ({ id: name, name, enabled: true, status: "healthy", ...changes }) as Provider
@@ -14,6 +14,15 @@ test("the overview says in one sentence how the providers are", () => {
   expect(summarize([down("a"), provider("b")])).toBe("a is down. The other one is healthy.")
   expect(summarize([down("a"), down("b"), provider("c"), provider("d")])).toBe("a and b are down. The other 2 are healthy.")
   expect(summarize([..."abcd"].map(down).concat(provider("e")))).toBe("4 providers are down. The other one is healthy.")
+})
+
+test("providers without requests because of their errors are not healthy", () => {
+  expect(summarize([provider("a", { status: "degraded", circuitBreakerState: "open" })])).toBe("a, your only provider, is down.")
+})
+
+test("changes that could not be saved have a warning", () => {
+  expect(unsavedWarning({ id: "1", unsavedChanges: true })).toContain("could not save")
+  for (const result of [undefined, null, [], { id: "1", unsavedChanges: false }]) expect(unsavedWarning(result)).toBeUndefined()
 })
 
 test("providers that are turned off do not count", () => {

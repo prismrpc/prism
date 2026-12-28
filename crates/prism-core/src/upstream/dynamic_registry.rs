@@ -85,6 +85,12 @@ impl DynamicUpstreamRegistry {
         self.storage.as_ref().map(JsonFile::path)
     }
 
+    /// Returns `true` if the last changes are in use, but could not be written to the file.
+    #[must_use]
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.storage.as_ref().is_some_and(JsonFile::is_outdated)
+    }
+
     /// Adds a dynamic upstream to the registry.
     ///
     /// # Errors
@@ -107,7 +113,7 @@ impl DynamicUpstreamRegistry {
         // Persist to disk
         if let Err(e) = self.save_to_disk() {
             error!(error = %e, "failed to persist dynamic upstreams");
-            // Don't fail the operation, but log the error
+            // Don't fail the operation, see `has_unsaved_changes`
         }
 
         info!(id = %id, name = %config.name, "added dynamic upstream");

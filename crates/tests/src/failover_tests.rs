@@ -279,6 +279,9 @@ async fn errors_caused_by_the_request_do_not_count_against_the_provider() {
     for (status, code, message) in [
         (200, -32000, "header not found"),
         (200, -32000, "missing trie node 0f1c (path ) state 0x0f1c is not available"),
+        (200, -32000, "World state unavailable"),
+        (403, -32000, "Archive requests need a paid plan"),
+        (403, -32600, "historical state is only for archive plans"),
         (200, -32000, "invalid opcode: INVALID"),
         (200, -32000, "execution aborted (timeout = 5s)"),
         (200, -32005, "query returned more than 10000 results"),
@@ -995,4 +998,77 @@ async fn logs_of_a_block_that_no_working_provider_has_are_an_error() {
         assert_eq!(served_by(&result), "b");
         assert_eq!(result.unwrap().result, Some(json!(["a log"])));
     }
+}
+
+#[tokio::test]
+async fn hedging_records_the_outcome_for_the_provider_that_caused_it() {
+    let hedging = |manager: &UpstreamManager| {
+        manager.update_hedge_config(HedgeConfig {
+            enabled: true,
+            min_delay_ms: 300,
+            max_delay_ms: 300,
+            ..HedgeConfig::default()
+        });
+    };
+    let metrics = |manager: &UpstreamManager, name: &str| {
+        let metrics = manager.get_scoring_engine().get_metrics(name);
+        metrics.unwrap_or_else(|| panic!("nothing was recorded for {name}"))
+    };
+
+    // The first one fails, and the backup does not
+    let (a, b) = (Provider::start(Answer::Status(503)).await, Provider::start(ok()).await);
+    let failing = manager(&[&a, &b]);
+    hedging(&failing);
+    assert_eq!(served_by(&failing.send_request_auto(&call()).await), "b");
+    let (error_rate, _, requests, ..) = metrics(&failing, "a");
+    assert!(error_rate > 0.99, "{error_rate}");
+    assert_eq!(requests, 1);
+    let (error_rate, _, requests, ..) = metrics(&failing, "b");
+    assert!(error_rate < 0.01, "{error_rate}");
+    assert_eq!(requests, 1);
+
+    // The first one is slow, which must not count for the backup
+    let (a, b) = (Provider::start(Answer::Slow(700)).await, Provider::start(ok()).await);
+    let slow = manager(&[&a, &b]);
+    hedging(&slow);
+    slow.get_hedge_executor().record_latency("a", 1);
+    assert_eq!(served_by(&slow.send_request_auto(&call()).await), "b");
+    let latency = metrics(&slow, "b").4.expect("a latency");
+    assert!(latency < 250, "{latency} ms include the wait for the first provider");
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    let latency = metrics(&slow, "a").4.expect("a latency");
+    assert!(latency >= 700, "{latency}");
+}
+
+#[tokio::test]
+async fn scoring_also_uses_providers_without_a_score() {
+    let (a, b) = (Provider::start(ok()).await, Provider::start(ok()).await);
+    let manager = manager(&[&a, &b]);
+    manager.update_scoring_config(ScoringConfig { enabled: true, ..ScoringConfig::default() });
+    for _ in 0..10 {
+        manager.record_scoring_success("a", 1);
+    }
+    manager.record_block_number("a", 100).await;
+    for _ in 0..50 {
+        manager.send_request_auto(&call()).await.unwrap();
+    }
+    assert!(b.requests() >= 10, "the second provider only got {} requests", b.requests());
+
+    // One that only fails gets no share
+    let failing = Provider::start(Answer::Status(503)).await;
+    manager.add_upstream(failing.config("failing"));
+    manager.record_scoring_error("failing");
+    manager.send_request_auto(&call()).await.unwrap();
+    assert_eq!(failing.requests(), 0);
+}
+
+#[tokio::test]
+async fn scoring_prefers_the_fastest_provider_if_none_has_a_score() {
+    let (a, b) = (Provider::start(Answer::Slow(100)).await, Provider::start(ok()).await);
+    let manager = manager(&[&a, &b]);
+    manager.update_scoring_config(ScoringConfig { enabled: true, ..ScoringConfig::default() });
+    for upstream in manager.get_all_upstreams().iter() {
+        assert!(upstream.health_check().await);
+    }
+    assert_eq!(served_by(&manager.send_request_auto(&call()).await), "b");
 }

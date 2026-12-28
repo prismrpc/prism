@@ -165,7 +165,10 @@ impl RequestFailure {
             }
             Self::Denied(_) => StatusCode::UNAUTHORIZED,
             Self::TimedOut => StatusCode::GATEWAY_TIMEOUT,
-            Self::Invalid(_) | Self::BatchTooLarge(_) | Self::Failed(_) => StatusCode::BAD_REQUEST,
+            Self::Invalid(_) | Self::BatchTooLarge(_) => StatusCode::BAD_REQUEST,
+            Self::Failed(e) => {
+                StatusCode::from_u16(e.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR)
+            }
         }
     }
 
@@ -901,7 +904,14 @@ mod tests {
 
         for (request, code) in &cases {
             let (parts, body) = post(engine.clone(), request).await.into_parts();
-            assert_eq!(parts.status, StatusCode::BAD_REQUEST, "{request}");
+            // Load balancers try another server for these
+            let is_outage = *code == -32603;
+            let status = if is_outage {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            assert_eq!(parts.status, status, "{request}");
             let answer = body_to_json(body).await;
             assert_eq!(answer["error"]["code"], *code, "{request}");
             assert_eq!(answer["id"], 7, "{request}");

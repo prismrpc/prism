@@ -368,6 +368,16 @@ pub struct SuccessResponse {
     pub success: bool,
 }
 
+/// Answer to a change that is stored in a file, so that it is still there after a restart.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct Changed<T> {
+    #[serde(flatten)]
+    pub result: T,
+    /// The change is in use, but the file could not be written, so a restart undoes it.
+    pub unsaved_changes: bool,
+}
+
 /// Answer after the circuit breaker of an upstream was reset.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CircuitBreakerResetResponse {

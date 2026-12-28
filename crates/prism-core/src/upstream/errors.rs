@@ -66,17 +66,26 @@ fn is_already_known_message(message: &str) -> bool {
         ALREADY_KNOWN_MESSAGES.iter().any(|part| message.contains(part))
 }
 
+/// Parts of messages about old data that the upstream does not have, or not for this plan.
+const OLD_DATA_MESSAGES: &[&str] = &[
+    "archive",
+    "historical state",
+    "missing trie node",
+    "pruned",
+    "state unavailable",
+    "state is not available",
+];
+
 /// Parts of messages about data that the upstream does not have, and about its limits for a
 /// single request.
 const REQUEST_MESSAGES: &[&str] = &[
-    "missing trie node",
+    "resource unavailable",
+    "data unavailable",
     "header not found",
     "block not found",
     "beyond head block",
     "unknown block",
     "not available",
-    "historical state",
-    "pruned",
     "block range",
     "range is too",
     "range too",
@@ -192,7 +201,10 @@ impl RpcErrorCategory {
             Some(Self::ExecutionError)
         } else if contains(RATE_LIMIT_MESSAGES) {
             Some(Self::RateLimit)
-        } else if contains(REQUEST_MESSAGES) || contains(METHOD_MESSAGES) {
+        } else if contains(OLD_DATA_MESSAGES) ||
+            contains(REQUEST_MESSAGES) ||
+            contains(METHOD_MESSAGES)
+        {
             Some(Self::RequestError)
         } else if matches!(code, -32602 | -32600) {
             Some(Self::ClientError)
@@ -221,6 +233,13 @@ impl RpcErrorCategory {
         code == -32601 ||
             (METHOD_MESSAGES.iter().any(|part| message.contains(part)) &&
                 Self::recognize(code, &message) == Some(Self::RequestError))
+    }
+
+    /// Checks if an error says that the upstream does not have, or does not offer, old data.
+    pub(super) fn is_old_data_refused(code: i32, message: &str) -> bool {
+        let message = message.to_lowercase();
+        OLD_DATA_MESSAGES.iter().any(|part| message.contains(part)) &&
+            Self::recognize(code, &message) == Some(Self::RequestError)
     }
 
     /// Returns `true` if this error category represents a transient error.
@@ -515,7 +534,7 @@ impl UpstreamError {
     /// - Timeouts (upstream is slow or unresponsive)
     /// - Network/connection errors (upstream unreachable)
     /// - HTTP errors, also 401, 403 and 404 (wrong API key or URL). If the body of a 403 or 404
-    ///   says that the method is not offered, the error is a [`Self::RpcError`] instead
+    ///   says that the method or old data is not offered, the error is a [`Self::RpcError`] instead
     /// - Invalid responses (upstream returning malformed data)
     /// - RPC provider errors and parse errors (upstream issues)
     ///
@@ -656,6 +675,10 @@ mod tests {
             (-32000, "Block range is too large"),
             (-32005, "query returned more than 10000 results"),
             (-32603, "state is not available"),
+            (-32000, "World state unavailable"),
+            (-32603, "world state unavailable"),
+            (-32002, "Resource unavailable"),
+            (-32600, "This request needs an archive node"),
             // Not recognized
             (-32000, "invalid opcode: INVALID"),
             (-32000, "invalid jump destination"),

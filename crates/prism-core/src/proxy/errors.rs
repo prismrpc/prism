@@ -44,10 +44,66 @@ impl ProxyError {
             Self::Upstream(_) | Self::Internal(_) => -32603,
         }
     }
+
+    /// Returns the HTTP status for a single request that failed.
+    ///
+    /// Clients and load balancers repeat requests with a 5xx status, or send them to another
+    /// server, but not those with a 4xx status.
+    #[must_use]
+    pub fn http_status(&self) -> u16 {
+        match self {
+            Self::InvalidParams(_) | Self::MethodNotSupported(_) | Self::Validation(_) => 400,
+            Self::RateLimited => 429,
+            Self::Internal(_) => 500,
+            Self::Upstream(error) => match error {
+                UpstreamError::NoHealthyUpstreams |
+                UpstreamError::CircuitBreakerOpen |
+                UpstreamError::ConcurrencyLimit(_) => 503,
+                UpstreamError::ConsensusFailure(_) |
+                UpstreamError::HashMismatch(_) |
+                UpstreamError::NoMatchingAnswer(_) => 502,
+                error if error.is_timeout() => 504,
+                // The client has not sent too many requests, but Prism to the provider
+                error if error.is_rate_limit() => 503,
+                error if error.should_penalize_upstream() => 502,
+                // The request itself is the reason, for example if the answer is too large
+                _ => 400,
+            },
+        }
+    }
 }
 
 impl From<ValidationError> for ProxyError {
     fn from(err: ValidationError) -> Self {
         Self::Validation(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_only_errors_of_the_request_have_a_4xx_status() {
+        for (error, status) in [
+            (UpstreamError::NoHealthyUpstreams, 503),
+            (UpstreamError::CircuitBreakerOpen, 503),
+            (UpstreamError::ConcurrencyLimit("too many".into()), 503),
+            (UpstreamError::HttpError(429, String::new()), 503),
+            (UpstreamError::Timeout, 504),
+            (UpstreamError::HttpError(504, String::new()), 504),
+            (UpstreamError::ConnectionFailed("refused".into()), 502),
+            (UpstreamError::HttpError(401, String::new()), 502),
+            (UpstreamError::InvalidResponse("no JSON".into()), 502),
+            (UpstreamError::ConsensusFailure("no agreement".into()), 502),
+            (UpstreamError::NoMatchingAnswer(5), 502),
+            (UpstreamError::HttpError(400, String::new()), 400),
+            (UpstreamError::ResponseTooLarge, 400),
+        ] {
+            let error = ProxyError::Upstream(error);
+            assert_eq!(error.http_status(), status, "{error}");
+        }
+        assert_eq!(ProxyError::Internal(String::new()).http_status(), 500);
+        assert_eq!(ProxyError::InvalidParams(String::new()).http_status(), 400);
     }
 }
