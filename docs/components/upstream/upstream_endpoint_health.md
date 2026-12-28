@@ -731,6 +731,21 @@ Detects chain reorganizations and coordinates cache cleanup. Gets new heads from
 
 4. **Memory Usage:** Each `UpstreamEndpoint` maintains minimal state (~200 bytes). The system scales efficiently to hundreds of upstream endpoints.
 
+## Providers of Another Chain
+
+**Location**: `check_all_upstreams()` in `health.rs`
+
+The health checks compare the providers with each other. One that is not on the same chain gets no requests, and its blocks do not count as the newest ones. The health checks go on, so it is used again as soon as its answers fit.
+
+| Finding | Effect |
+|---------|--------|
+| `eth_chainId` is not the configured `chain_id` | Not used, as long as another provider has the configured one. If none has it, the configuration is probably wrong: there is an error in the log, and the providers are used |
+| More than 10,000 blocks above all others, and at least two others are near each other | Not used |
+| The same, but there is only one other provider | Not used at first. If the chain tip does not move for two minutes, the other one is probably stuck, and this one is used |
+| More than 10,000 blocks behind | Used as any provider that lags behind |
+
+New heads from WebSocket connections and answers to clients cannot move the chain tip by more than 10,000 blocks. Only the health checks can.
+
 ## Related Documentation
 
 - **Circuit Breaker:** See `crates/prism-core/src/upstream/circuit_breaker.rs` for detailed circuit breaker implementation

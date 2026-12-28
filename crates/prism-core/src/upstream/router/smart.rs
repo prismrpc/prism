@@ -565,7 +565,9 @@ impl SmartRouter {
         ctx: &RoutingContext,
     ) {
         if let Some(block) = extract_block_number(request, response) {
-            let _ = ctx.chain_state.update_tip_simple(block).await;
+            if ctx.chain_state.is_plausible_block(block) {
+                let _ = ctx.chain_state.update_tip_simple(block).await;
+            }
             ctx.scoring_engine.observe_block(upstream_name, block, asks_for_head(request));
         }
     }

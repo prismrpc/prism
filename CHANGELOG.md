@@ -19,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 * With many API keys, each one was verified again every minute, which needs 64 MB of memory and a lot of time. This is now only done once for each key, and for at most four keys at the same time
 * An API key worked for up to a minute after its expiry date
 * A transaction without a request id was not sent, but Prism answered with a success status. It is sent now, still without an answer
+* A provider of another chain was used although Prism had noticed it, so clients could get data of the wrong chain. It gets no requests now, as long as another provider has the configured chain. A disabled provider of another chain can no longer be enabled in the admin API
+* A provider that reported a much too high block number set the newest block for everyone. Prism now compares the providers. If two others are at about the same height, one that is more than 10,000 blocks above them gets no requests until this changes. With only one other provider, its blocks are used if the other one has had no new block for two minutes
+* After a reorg, a provider that had not noticed it yet could put a replaced block into the cache again, where it stayed. This needed a reorg that also replaced the block before the new one
+* A replaced block that was requested by its hash with full transactions could overwrite the transactions of the current block in the cache
 
 ## [Released]
 
