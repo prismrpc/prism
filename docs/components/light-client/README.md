@@ -85,7 +85,7 @@ These are answered as without the setting:
 
 `rpc_checked_requests_total{method,outcome}` shows how many answers are `checked`. `not_checked` were answered as without the setting, and `wrong` are the errors.
 
-`eth_getProof` can cost more than the simple request at providers with a price for each method, and it is a larger answer, about 5 to 10 KB. `eth_getCode` takes two calls, at the same time. The proof takes about as long as the simple request: 39 ms instead of 43 ms for a balance, measured with one provider.
+`eth_getProof` can cost more than the simple request at providers with a price for each method, and it is a larger answer, about 5 to 10 KB. `eth_getCode` takes two calls, at the same time. For `latest`, the proof takes about as long as the simple request: 41 ms instead of 43 ms for a balance (median of 30, one provider). The first request for an older block takes about twice as long, 78 ms instead of 38 ms, because Prism needs the header of the block as well. Further requests for the same block do not.
 
 ## Whom You Trust
 
