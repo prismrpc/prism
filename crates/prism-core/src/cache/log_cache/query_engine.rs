@@ -4,7 +4,10 @@
 //! and log retrieval operations.
 
 use super::{coverage::CoverageKey, LogCache};
-use crate::cache::types::{LogFilter, LogId, LogRecord};
+use crate::cache::{
+    converter::json_log_to_log_record,
+    types::{LogFilter, LogId, LogRecord},
+};
 use roaring::RoaringBitmap;
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
@@ -153,6 +156,32 @@ impl LogCache {
         }
 
         replaced
+    }
+
+    /// Returns `true` if a log is cached for this filter that these logs do not contain, although
+    /// they do not show either that its block was replaced.
+    #[must_use]
+    pub fn has_other_logs(&self, filter: &LogFilter, logs: &[serde_json::Value]) -> bool {
+        let mut cached = Vec::new();
+        for chunk_id in self.get_chunk_id(filter.from_block)..=self.get_chunk_id(filter.to_block) {
+            self.collect_cached_logs(chunk_id, filter, &mut cached);
+        }
+        if cached.is_empty() {
+            return false;
+        }
+        let fetched: HashMap<LogId, [u8; 32]> = logs
+            .iter()
+            .filter_map(json_log_to_log_record)
+            .map(|(log_id, log)| (log_id, log.block_hash))
+            .collect();
+        let replaced: HashSet<u64> = fetched
+            .iter()
+            .filter(|(log_id, hash)| self.has_other_block(log_id.block_number, hash))
+            .map(|(log_id, _)| log_id.block_number)
+            .collect();
+        cached
+            .iter()
+            .any(|log_id| !fetched.contains_key(log_id) && !replaced.contains(&log_id.block_number))
     }
 
     /// Checks if a log of another block at the same height is cached.

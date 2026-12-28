@@ -1,7 +1,7 @@
 use futures_util::stream::{self, StreamExt};
 use rayon::prelude::*;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::Arc,
 };
 use tracing::{debug, error, warn};
@@ -33,10 +33,11 @@ const MAX_MERGE_DISTANCE: u64 = 4;
 
 /// What was known before logs were requested from an upstream. It limits what may be cached,
 /// because the response can miss blocks that appear or change while the request runs.
-#[derive(Clone, Copy)]
 struct FetchStart {
     tip: u64,
     snapshot: CacheSnapshot,
+    /// The newest block that each upstream is known to have
+    heights: HashMap<Arc<str>, u64>,
 }
 
 /// How far an upstream response can be trusted to contain all logs.
@@ -49,6 +50,17 @@ struct FetchLimits {
     /// not exist when the request started, or are not known to the upstream.
     coverable: u64,
 }
+
+/// The answer of an upstream to a request for logs.
+struct FetchedLogs {
+    response: JsonRpcResponse,
+    /// `false` if it misses logs of old blocks that are cached, and nobody else could say if they
+    /// exist.
+    may_cache: bool,
+}
+
+/// How many other upstreams are asked if an answer misses logs that are cached.
+const OTHER_UPSTREAMS: usize = 2;
 
 /// Handler for `eth_getLogs` requests with advanced caching strategies.
 ///
@@ -118,7 +130,7 @@ impl LogsHandler {
             .retain(|(log_id, _)| !Self::is_in_ranges(log_id.block_number, &missing_ranges));
 
         if !missing_ranges.is_empty() {
-            let started = self.start_fetch();
+            let started = self.start_fetch().await;
             if let Some(logs) = self.checked.find_logs(&request).await? {
                 self.record_cache_miss();
                 self.cache_checked_logs(&logs, &filter, started).await;
@@ -242,12 +254,65 @@ impl LogsHandler {
         self.ctx.cache_manager.log_cache.record_miss();
     }
 
-    fn start_fetch(&self) -> FetchStart {
+    async fn start_fetch(&self) -> FetchStart {
         let cache_manager = &self.ctx.cache_manager;
         FetchStart {
             tip: cache_manager.get_current_tip(),
             snapshot: cache_manager.log_cache.snapshot(),
+            heights: self.ctx.upstream_manager.get_latest_blocks().await,
         }
+    }
+
+    /// Requests logs from an upstream.
+    ///
+    /// Some nodes answer with an empty list for old blocks whose receipts they do not have. If a
+    /// log of a finalized block is cached and the answer misses it, other upstreams are asked. An
+    /// answer with all of these logs is used instead. If another one does not have them either, the
+    /// cached ones are outdated: they were stored before a reorg that Prism did not notice.
+    async fn fetch_logs(
+        &self,
+        request: &JsonRpcRequest,
+        filter: &LogFilter,
+    ) -> Result<FetchedLogs, ProxyError> {
+        let response = self.ctx.forward_to_upstream(request).await?;
+        let cache_manager = &self.ctx.cache_manager;
+        let to_block = filter.to_block.min(cache_manager.get_finalized_block());
+        let finalized = LogFilter { to_block, ..filter.clone() };
+        let misses_logs = |response: &JsonRpcResponse| {
+            let logs = response.result.as_ref().and_then(serde_json::Value::as_array);
+            logs.map(|logs| cache_manager.log_cache.has_other_logs(&finalized, logs))
+        };
+        if response.agreement.is_some() ||
+            to_block < filter.from_block ||
+            misses_logs(&response) != Some(true)
+        {
+            return Ok(FetchedLogs { response, may_cache: true });
+        }
+
+        let mut asked: Vec<_> = response.serving_upstream.clone().into_iter().collect();
+        let mut may_cache = true;
+        for _ in 0..OTHER_UPSTREAMS {
+            let upstreams = &self.ctx.upstream_manager;
+            let Some(other) = upstreams.ask_next(request, &mut asked).await else {
+                break;
+            };
+            match other.as_ref().ok().and_then(misses_logs) {
+                Some(false) => {
+                    warn!(
+                        upstream = response.serving_upstream.as_deref().unwrap_or("unknown"),
+                        from_block = filter.from_block,
+                        to_block,
+                        "provider does not return all logs of old blocks, using another one"
+                    );
+                    let mut response = other.map_err(ProxyError::from)?;
+                    response.cache_status = Some(CacheStatus::Miss);
+                    return Ok(FetchedLogs { response, may_cache: true });
+                }
+                Some(true) => return Ok(FetchedLogs { response, may_cache: true }),
+                None => may_cache = false,
+            }
+        }
+        Ok(FetchedLogs { response, may_cache })
     }
 
     /// Returns the limits of a response, or `None` if it must not be cached: because only checked
@@ -255,7 +320,7 @@ impl LogsHandler {
     /// the upstream has.
     async fn fetch_limits(
         &self,
-        started: FetchStart,
+        started: &FetchStart,
         agreement: Option<Agreement>,
         serving_upstream: Option<&str>,
     ) -> Option<FetchLimits> {
@@ -264,9 +329,13 @@ impl LogsHandler {
         {
             return None;
         }
-        let reached = match agreement {
-            Some(agreement) => agreement.height?,
-            None => self.ctx.upstream_manager.get_latest_block_of(serving_upstream?).await?,
+        let reached = if let Some(agreement) = agreement {
+            agreement.height?
+        } else {
+            // It can have got new blocks during the request, or lost some
+            let name = serving_upstream?;
+            let known = *started.heights.get(name)?;
+            known.min(self.ctx.upstream_manager.get_latest_block_of(name).await?)
         };
         let coverable = self.ctx.cache_manager.log_cache.safe_block(started.tip).min(reached);
         Some(FetchLimits { reached, coverable })
@@ -682,18 +751,19 @@ impl LogsHandler {
         let from_block = range_filter.from_block;
         let to_block = range_filter.to_block;
 
-        let started = self.start_fetch();
+        let started = self.start_fetch().await;
 
         let t0 = std::time::Instant::now();
-        let res = self.ctx.forward_to_upstream(&range_request).await.and_then(|response| {
+        let res = self.fetch_logs(&range_request, &range_filter).await.and_then(|fetched| {
+            let FetchedLogs { response, may_cache } = fetched;
             let (agreement, serving_upstream) =
                 (response.agreement, response.serving_upstream.clone());
-            Ok((Self::into_range_logs(response)?, agreement, serving_upstream))
+            Ok((Self::into_range_logs(response)?, agreement, serving_upstream, may_cache))
         });
         let upstream_ms = t0.elapsed().as_millis();
 
         match res {
-            Ok((logs, agreement, serving_upstream)) => {
+            Ok((logs, agreement, serving_upstream, may_cache)) => {
                 debug!(
                     logs_count = logs.len(),
                     from_block = from_block,
@@ -701,8 +771,11 @@ impl LogsHandler {
                     fetch_time_ms = upstream_ms,
                     "range fetch complete"
                 );
+                if !may_cache {
+                    return Ok(logs);
+                }
                 if let Some(limits) =
-                    self.fetch_limits(started, agreement, serving_upstream.as_deref()).await
+                    self.fetch_limits(&started, agreement, serving_upstream.as_deref()).await
                 {
                     self.cache_logs_from_response(&logs, &range_filter, limits, started.snapshot)
                         .await;
@@ -1136,10 +1209,13 @@ impl LogsHandler {
 
         self.record_cache_miss();
 
-        let started = self.start_fetch();
+        let started = self.start_fetch().await;
 
         debug!("forwarding eth_getLogs request to upstream");
-        let response = self.ctx.forward_to_upstream(request).await?;
+        let FetchedLogs { response, may_cache } = self.fetch_logs(request, filter).await?;
+        if !may_cache {
+            return Ok(response);
+        }
 
         if let Some(result) = response.result.as_ref() {
             if let Some(logs_array) = result.as_array() {
@@ -1150,7 +1226,11 @@ impl LogsHandler {
                     "caching logs from upstream response"
                 );
                 if let Some(limits) = self
-                    .fetch_limits(started, response.agreement, response.serving_upstream.as_deref())
+                    .fetch_limits(
+                        &started,
+                        response.agreement,
+                        response.serving_upstream.as_deref(),
+                    )
                     .await
                 {
                     self.cache_logs_from_response(logs_array, filter, limits, started.snapshot)

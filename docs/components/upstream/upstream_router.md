@@ -102,6 +102,8 @@ An upstream that lags behind answers `eth_blockNumber`, and `eth_getBlockByNumbe
 
 The newest block is never above the chain tip, so it goes down with a reorg as soon as Prism has noticed the reorg. A block that only an unhealthy upstream has does not count. With consensus for the method, its result is not changed.
 
+`eth_getLogs` up to the newest block, so with `latest` or `pending` as `toBlock` or without a `toBlock`, goes to an upstream that has the newest block. One that lags behind would return the logs it has without an error. The same applies to a `toBlock` above the newest block. With consensus, it is the newest block that `min_count` upstreams have.
+
 Other methods with `latest`, for example `eth_call` and `eth_getBalance`, still use the newest block of the upstream that answers. Their answers do not show which block that was. The same applies to `eth_getBlockReceipts` if the block has no transactions.
 
 ### Transactions

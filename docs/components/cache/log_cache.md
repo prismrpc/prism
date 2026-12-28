@@ -541,7 +541,9 @@ Query: `eth_getLogs` for blocks 1000-2000 filtering by address `0xABC...`
 The logs handler marks a range with `mark_filter_covered(filter)` after an upstream response was cached. The rules that keep a covered range complete:
 
 - Only blocks up to `current_tip - safety_depth` are marked, with the tip from before the request. Blocks after the tip do not exist yet, so an empty response for them means nothing.
-- Blocks after the latest known block of the provider that answered are not marked. A provider that lags behind returns the logs it has without an error.
+- Blocks after the latest known block of the provider that answered are not marked. A provider that lags behind returns the logs it has without an error. Its height from before the request counts, because it can get new blocks in the meantime.
+- If the answer misses a cached log of a finalized block, up to two other providers are asked. An answer that contains it is used and cached instead: some nodes return an empty list for old blocks whose receipts they do not have. If another provider does not have the log either, the cached one is removed. If none of them answers, nothing is cached.
+- **Not noticed:** missing logs of old blocks that are not cached yet. If your providers do not all keep old receipts, use [`logs = true`](../verification/README.md#single-receipts-and-logs), which finds every missing log.
 - Nothing is marked if a log in the response could not be parsed.
 - Nothing is marked if blocks were invalidated or pruned since the request started. `snapshot()` is taken before the request, and `mark_filter_covered_since()` and `cache_exact_result_since()` compare it. Queries do the same, and count as a miss if logs were removed while they ran.
 - Logs are inserted first and the range is marked last, so a concurrent query never sees a covered range without its logs.
