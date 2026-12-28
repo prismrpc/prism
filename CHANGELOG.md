@@ -14,6 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 * In the library, `AppConfig` has the new field `light_client`, and `Check` the new variant `Chain`
 
+### Fixed
+* New blocks were sometimes not loaded in advance, because a provider announces a block over WebSocket a moment before all of its servers have it. The log then said that the provider returned another block. Prism now asks again for up to four seconds
+
 ## [Released]
 
 ## [Version 0.4.0](https://github.com/prismrpc/prism/releases/tag/v0.4.0)

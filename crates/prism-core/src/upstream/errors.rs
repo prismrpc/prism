@@ -440,6 +440,12 @@ impl UpstreamError {
         self.rpc_category() == Some(RpcErrorCategory::RequestError)
     }
 
+    /// Returns `true` if the upstream does not offer the method at all.
+    pub(super) fn is_method_not_offered(&self) -> bool {
+        matches!(self, Self::RpcError(code, message, _)
+            if RpcErrorCategory::is_method_not_offered(*code, message))
+    }
+
     /// Returns `true` if the upstream refused a transaction because it already has it.
     #[must_use]
     pub fn is_already_known(&self) -> bool {
