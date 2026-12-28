@@ -7,17 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [Released]
+
+## [Version 0.7.0](https://github.com/prismrpc/prism/releases/tag/v0.7.0)
+
 ### Changed
+These changes can matter for your setup. Settings in your configuration keep their values, for example `enabled = false` in `[hedging]` from an older `example.toml`:
 * Hedging is on by default: if a provider takes longer than usual, Prism also asks a second one and uses the first answer. Before, a provider that did not answer could delay a request by 30 seconds. This sends a few percent more requests to your providers. To turn it off, set `enabled = false` in `[hedging]`. With consensus, hedging is still not used
 * The default of `max_concurrent_requests`, the number of requests that Prism sends to providers at the same time, is 1000 instead of 100. If your providers limit parallel requests, set it to a lower value
-
 * Hedging and scoring work together: scoring selects the providers, and hedging asks a second one if the first takes too long. Before, scoring turned off hedging
 
 ### Fixed
 * Hedging also works for a provider that was not used yet, or not in the last five minutes. It gets `max_delay_ms` to answer then, 2 seconds by default
 * `prism-server --version` prints the version. It used to start the server
-
-## [Released]
 
 ## [Version 0.6.0](https://github.com/prismrpc/prism/releases/tag/v0.6.0)
 
