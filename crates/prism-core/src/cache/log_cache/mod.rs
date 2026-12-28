@@ -1031,6 +1031,18 @@ mod tests {
         let stats = cache.get_stats().await;
 
         assert_eq!(stats.log_store_size, 3);
+        assert!(stats.log_store_memory >= 3 * std::mem::size_of::<LogRecord>());
+
+        // The data of a log can be much larger than everything else
+        let mut large = create_test_log_record(address, None);
+        large.data = vec![0; 100_000];
+        cache.insert_log_with_stats_update(LogId::new(103, 0), large, false).await;
+        cache.force_update_stats().await;
+        assert!(cache.get_stats().await.log_store_memory >= 100_000);
+
+        cache.clear_cache().await;
+        cache.force_update_stats().await;
+        assert_eq!(cache.get_stats().await.log_store_memory, 0);
     }
 
     #[tokio::test]

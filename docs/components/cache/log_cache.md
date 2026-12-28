@@ -1113,6 +1113,7 @@ pub struct CacheStats {
     pub exact_result_count: usize,      // Exact query results cached
     pub total_log_ids_cached: usize,    // Same as log_store_size
     pub bitmap_memory_usage: usize,     // Total bitmap memory in bytes
+    pub log_store_memory: usize,        // Estimated memory of the logs themselves in bytes
     // ... other fields for other cache components
 }
 ```

@@ -384,8 +384,9 @@ impl PrometheusClient {
 
         // Query the rate of RPC requests per second
         // Note: metric name is "rpc_requests_total" (exported by MetricsCollector)
-        let query = format!("sum(rate({}[5m]))", self.series("rpc_requests_total", None));
         let step = Self::calculate_step(time_range);
+        let window = Self::window_of(&step);
+        let query = format!("sum(rate({}[{window}]))", self.series("rpc_requests_total", None));
 
         self.query_range(&query, start, end, &step).await
     }
@@ -424,11 +425,12 @@ impl PrometheusClient {
         end: DateTime<Utc>,
         step: &str,
     ) -> Result<Vec<LatencyDataPoint>, PrometheusError> {
+        let window = Self::window_of(step);
         let mut merged: HashMap<String, LatencyDataPoint> = HashMap::new();
 
         for quantile in ["0.50", "0.95", "0.99"] {
             let query =
-                format!("histogram_quantile({quantile}, sum by (le) (rate({buckets}[5m])))");
+                format!("histogram_quantile({quantile}, sum by (le) (rate({buckets}[{window}])))");
             for point in self.query_range(&query, start, end, step).await? {
                 let entry = merged.entry(point.timestamp.clone()).or_insert_with(|| {
                     LatencyDataPoint { timestamp: point.timestamp, p50: 0.0, p95: 0.0, p99: 0.0 }
@@ -495,8 +497,10 @@ impl PrometheusClient {
         // Query cache hit/miss rates
         // Note: metric names are "rpc_cache_hits_total" and "rpc_cache_misses_total" (exported by
         // MetricsCollector) We calculate: hits / (hits + misses) * 100
-        let rate =
-            |metric: &str| format!("(sum(rate({}[5m])) or vector(0))", self.series(metric, None));
+        let window = Self::window_of(&step);
+        let rate = |metric: &str| {
+            format!("(sum(rate({}[{window}])) or vector(0))", self.series(metric, None))
+        };
         let hits = rate("rpc_cache_hits_total");
         let partial = rate("rpc_partial_cache_fulfillments_total");
         let misses = rate("rpc_cache_misses_total");
@@ -683,6 +687,17 @@ impl PrometheusClient {
         }
     }
 
+    /// Returns how much time before it each point of a chart is about.
+    ///
+    /// This is at least the step between two points. Otherwise most of the time would be in no
+    /// point at all, so a chart would not show what happened then.
+    fn window_of(step: &str) -> &str {
+        match step {
+            "1m" => "5m",
+            step => step,
+        }
+    }
+
     /// Gets a cached result if it exists and is still fresh.
     fn get_cached<T: Clone>(&self, cache: &QueryCache<T>, key: &str) -> Option<T> {
         let mut cache = cache.lock();
@@ -812,6 +827,23 @@ mod tests {
             "((sum(rate(rpc_cache_hits_total[5m])) or vector(0)) - {partial}) / "
         )));
         assert!(queries[5].starts_with(&format!("{partial} / ")));
+    }
+
+    #[tokio::test]
+    async fn test_long_charts_leave_out_no_time() {
+        for (hours, window) in [(1, "[5m]"), (24, "[5m]"), (7 * 24, "[1h]"), (30 * 24, "[6h]")] {
+            let (client, queries) = start_prometheus().await;
+            let range = Duration::from_secs(hours * 3600);
+            client.get_request_rate(range).await.unwrap();
+            client.get_latency_percentiles(range).await.unwrap();
+            client.get_upstream_latency_percentiles("node", range).await.unwrap();
+            client.get_cache_hit_rate(range).await.unwrap();
+            let queries = queries.lock();
+            assert_eq!(queries.len(), 10);
+            for query in queries.iter() {
+                assert_eq!(query.matches('[').count(), query.matches(window).count(), "{query}");
+            }
+        }
     }
 
     #[tokio::test]
