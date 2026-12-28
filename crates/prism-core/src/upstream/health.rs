@@ -288,11 +288,6 @@ impl HealthChecker {
                         .record_upstream_block_lag(&upstream_name, score.block_head_lag);
                 }
 
-                let chain_tip = upstream_manager.get_chain_tip();
-                if chain_tip > 0 {
-                    metrics_collector.record_chain_tip(chain_tip);
-                }
-
                 if let Some(rt) = latency_ms {
                     if let Some(block) = block_number {
                         info!(
@@ -372,6 +367,11 @@ impl HealthChecker {
         }
 
         metrics_collector.record_healthy_upstream_count(healthy_count);
+        // The first check after a start only knows it now
+        let chain_tip = upstream_manager.get_chain_tip();
+        if chain_tip > 0 {
+            metrics_collector.record_chain_tip(chain_tip);
+        }
 
         if max_finalized_block > 0 {
             if let Some(reorg_mgr) = reorg_manager {
@@ -1138,5 +1138,7 @@ mod tests {
             .unwrap();
         let (p50, ..) = upstreams.get_upstream_latency_stats("slow").expect("was recorded");
         assert!(p50 >= 200, "{p50} ms");
+        let metrics = collector.get_prometheus_metrics();
+        assert!(metrics.contains("\nrpc_chain_tip_block "), "known after the first check");
     }
 }
