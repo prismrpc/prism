@@ -8,3 +8,4 @@
 /codeql-db-rust
 /coverage
 /config/sample.toml
+/k6/results/*.json
