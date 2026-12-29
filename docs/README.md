@@ -259,6 +259,7 @@ Prometheus metrics available at `/metrics`:
 cargo make test                  # All tests
 cargo make test-core             # Core library tests
 cargo make bench                 # Benchmarks
+cargo make load-test             # Whole server with simulated providers, see k6/README.md
 ```
 
 ## Common Use Cases

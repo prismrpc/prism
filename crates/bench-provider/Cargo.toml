@@ -1,0 +1,29 @@
+[package]
+name = "bench-provider"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+description = "Simulated RPC providers for the load tests of Prism"
+license.workspace = true
+homepage.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+alloy-consensus = { workspace = true }
+alloy-eips = { workspace = true }
+alloy-primitives = { workspace = true, features = ["serde"] }
+alloy-trie = { workspace = true }
+anyhow = { workspace = true }
+axum = { workspace = true }
+futures-util = { workspace = true }
+rand = { workspace = true }
+rayon = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+
+[dev-dependencies]
+prism-core = { path = "../prism-core" }

@@ -62,7 +62,7 @@ export const options = {
     historical_load: executor,
   },
   thresholds: {
-    'http_req_duration': ['p(95)<500', 'p(99)<1000'],
+    'http_req_duration': ['p(95)<25', 'p(99)<100'],
     'http_req_failed': ['rate<0.01'],
     'cache_hit_rate': ['rate>0.5'], // Expect >50% cache hits for historical
   },

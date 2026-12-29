@@ -463,6 +463,17 @@ script = '''
 ./docker/devnet/verify.sh
 '''
 
+[tasks.load-test-build]
+description = "Build the server and the simulated providers for the load test"
+command = "cargo"
+args = ["build", "--release", "--package", "server", "--package", "bench-provider"]
+
+[tasks.load-test]
+description = "Load test with simulated providers, compares two versions, see k6/README.md"
+dependencies = ["k6-check", "load-test-build"]
+command = "node"
+args = ["k6/bench.mjs", "${@}"]
+
 [tasks.k6-check]
 description = "Check if k6 is installed"
 script = '''
@@ -507,14 +518,14 @@ cd k6 && k6 run scenarios/stress.js
 '''
 
 [tasks.k6-stress-extreme]
-description = "Run k6 extreme stress test (2000-5000 RPS - may overwhelm devnet)"
+description = "Run k6 extreme stress test (up to 12500 RPS - may overwhelm devnet)"
 dependencies = ["k6-check"]
 script = '''
 cd k6 && EXECUTOR=extreme k6 run scenarios/stress.js
 '''
 
 [tasks.k6-stress-ultra]
-description = "Run k6 extreme stress test (2000-5000 RPS - may overwhelm devnet)"
+description = "Run k6 ultra stress test (25000 RPS - may overwhelm devnet)"
 dependencies = ["k6-check"]
 script = '''
 cd k6 && EXECUTOR=ultra k6 run scenarios/stress.js
@@ -551,7 +562,7 @@ sleep 10
 ./docker/devnet/devnet.sh health
 
 echo "Starting Prism server..."
-PRISM_CONFIG=docker/devnet/config.test.toml cargo run --release --bin server &
+RUST_LOG=warn PRISM_CONFIG=docker/devnet/config.test.toml cargo run --release --bin server &
 SERVER_PID=$!
 
 echo "Waiting for server to start..."
@@ -758,12 +769,13 @@ echo ""
 echo "Coverage:"
 echo "  coverage-llvm  - Generate code coverage report using llvm-cov"
 echo ""
-echo "K6 Load Testing:"
+echo "Load Testing:"
+echo "  load-test      - Load test with simulated providers, compares two versions"
 echo "  k6-smoke       - Quick smoke test"
 echo "  k6-historical  - Historical/backfilling load test"
 echo "  k6-tip         - Tip-of-chain real-time test"
 echo "  k6-stress      - Stress test (find limits)"
-echo "  k6-stress-extreme - Extreme stress test (2000-5000 RPS)"
+echo "  k6-stress-extreme - Extreme stress test (up to 12500 RPS)"
 echo "  k6-load        - Run historical + tip tests"
 echo "  k6-all         - Run all k6 scenarios"
 echo "  k6-with-devnet - Start devnet + server + run smoke"

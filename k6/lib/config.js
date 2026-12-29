@@ -82,21 +82,6 @@ export const TIP_PATTERNS = {
   ACCOUNT_BALANCES: 10,           // eth_getBalance
 };
 
-// Default thresholds
-export const THRESHOLDS = {
-  // Latency targets
-  http_req_duration_p95: 500,  // ms
-  http_req_duration_p99: 1000, // ms
-
-  // Error rate
-  http_req_failed_rate: 0.01,  // 1%
-
-  // Cache expectations - lower hit rates expected with larger block range
-  // 9000 blocks = more unique queries = more cache misses
-  cache_hit_rate_historical: 0.4,  // 40% (down from 70%)
-  cache_hit_rate_tip: 0.2,         // 20% (down from 30%)
-};
-
 // Executor configurations
 export const EXECUTORS = {
   smoke: {
