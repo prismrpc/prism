@@ -1117,7 +1117,7 @@ checksum = "55248b47b0caf0546f7988906588779981c43bb1bc9d0c44087278f80cdb44ba"
 
 [[package]]
 name = "bench-provider"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "alloy-consensus",
  "alloy-eips",
@@ -1497,7 +1497,7 @@ checksum = "b94f61472cee1439c0b966b47e3aca9ae07e45d070759512cd390ea2bebc6675"
 
 [[package]]
 name = "cli"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "chrono",
  "clap",
@@ -4177,7 +4177,7 @@ dependencies = [
 
 [[package]]
 name = "prism-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "ahash",
  "alloy-consensus",
@@ -5198,7 +5198,7 @@ dependencies = [
 
 [[package]]
 name = "server"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5784,7 +5784,7 @@ dependencies = [
 
 [[package]]
 name = "tests"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "async-trait",
  "axum",
