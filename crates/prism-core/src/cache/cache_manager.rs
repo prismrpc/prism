@@ -981,6 +981,8 @@ impl CacheManager {
         stats.total_log_ids_cached = log_stats.total_log_ids_cached;
         stats.bitmap_memory_usage = log_stats.bitmap_memory_usage;
         stats.log_store_memory = log_stats.log_store_memory;
+        stats.block_memory = block_stats.block_memory;
+        stats.transaction_memory = tx_stats.transaction_memory;
         stats.hot_window_size = block_stats.hot_window_size;
 
         // Hit/miss metrics for block cache

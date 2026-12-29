@@ -420,7 +420,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let dockerfile = std::fs::read_to_string(root.join("Dockerfile")).unwrap();
         let copy = dockerfile.find("COPY config/example.toml ./config/example.toml");
-        assert!(copy.is_some() && copy < dockerfile.find("RUN cargo build"));
+        assert!(copy.is_some() && copy < dockerfile.find("cargo build --release"));
 
         let ignored = std::fs::read_to_string(root.join(".dockerignore")).unwrap();
         assert!(!ignored.lines().any(|line| line.starts_with("config/example")));

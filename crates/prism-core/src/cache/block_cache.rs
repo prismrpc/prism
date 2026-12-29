@@ -1,4 +1,4 @@
-use crate::cache::types::{BlockBody, BlockHeader, CacheStats};
+use crate::cache::types::{estimate_memory, BlockBody, BlockHeader, CacheStats};
 use ahash::RandomState;
 use dashmap::DashMap;
 use lru::LruCache;
@@ -543,6 +543,8 @@ impl BlockCache {
     async fn compute_stats_internal(&self) {
         let header_cache_size = self.headers_by_hash.len();
         let body_cache_size = self.bodies_by_hash.len();
+        let block_memory = estimate_memory(&self.headers_by_hash, BlockHeader::memory_size) +
+            estimate_memory(&self.bodies_by_hash, BlockBody::memory_size);
 
         let hot_window_size = {
             let hot_window = self.hot_window.read().await;
@@ -552,6 +554,7 @@ impl BlockCache {
         let mut stats = self.stats.write().await;
         stats.header_cache_size = header_cache_size;
         stats.body_cache_size = body_cache_size;
+        stats.block_memory = block_memory;
         stats.hot_window_size = hot_window_size;
         stats.block_cache_hits = self.hits.load(Ordering::Relaxed);
         stats.block_cache_misses = self.misses.load(Ordering::Relaxed);

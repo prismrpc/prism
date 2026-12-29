@@ -4,12 +4,25 @@
 //! the dirty flag pattern, and maintenance operations like pruning.
 
 use super::LogCache;
-use crate::cache::types::{CacheStats, LogFilter, LogId, LogRecord};
+use crate::cache::types::{estimate_memory, CacheStats, LogFilter, LogId, LogRecord};
+use ahash::RandomState;
+use dashmap::DashMap;
+use roaring::RoaringBitmap;
 use std::{
+    hash::Hash,
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
 };
 use tracing::{debug, info};
+
+/// Returns about how many bytes an index takes.
+fn index_memory<K: Eq + Hash>(index: &DashMap<K, Arc<RoaringBitmap>, RandomState>) -> usize {
+    // The entry in the map, which is never full, the `Arc` with its counters, and what a bitmap
+    // allocates for its first value.
+    // Most topics are in a single log, so this is much more than the values
+    let overhead = 2 * size_of::<(K, Arc<RoaringBitmap>)>() + 16 + size_of::<RoaringBitmap>() + 144;
+    index.iter().map(|entry| overhead + entry.value().serialized_size()).sum()
+}
 
 impl LogCache {
     // ===== Invalidation =====
@@ -168,49 +181,19 @@ impl LogCache {
 
     // ===== Statistics =====
 
-    /// Estimates how many bytes the logs take from the size of some of them.
-    ///
-    /// There can be hundreds of thousands, so it would take too long to look at all.
-    fn estimate_log_memory(&self, count: usize) -> usize {
-        const SAMPLES: usize = 1000;
-        // The entry in the map, which is never full, and the counters of the `Arc`
-        const OVERHEAD: usize = 2 * std::mem::size_of::<(LogId, Arc<LogRecord>)>() + 16;
-
-        let sizes = self.log_store.iter().take(SAMPLES);
-        let (samples, bytes) = sizes.fold((0, 0), |(samples, bytes), entry| {
-            (samples + 1, bytes + OVERHEAD + entry.value().memory_size())
-        });
-        (bytes * count).checked_div(samples).unwrap_or(0)
-    }
-
     /// Updates statistics about the cache.
     ///
     /// Stats computation is done outside the write lock to avoid blocking concurrent
     /// queries during iteration over bitmap indexes. Only the final write acquires the lock.
     pub(crate) async fn update_stats(&self) {
         let log_store_size = self.log_store.len();
-        let log_store_memory = self.estimate_log_memory(log_store_size);
+        let log_store_memory = estimate_memory(&self.log_store, LogRecord::memory_size);
         let exact_result_count = usize::try_from(self.exact_results.entry_count()).unwrap_or(0);
 
         // Compute bitmap memory usage while NOT holding any locks
-        let mut bitmap_memory = 0;
-
-        bitmap_memory += self
-            .address_index
-            .iter()
-            .map(|entry| entry.value().serialized_size())
-            .sum::<usize>();
-
-        for topic_index in &self.topic_indexes {
-            bitmap_memory +=
-                topic_index.iter().map(|entry| entry.value().serialized_size()).sum::<usize>();
-        }
-
-        bitmap_memory += self
-            .chunk_index
-            .iter()
-            .map(|entry| entry.value().serialized_size())
-            .sum::<usize>();
+        let bitmap_memory = index_memory(&self.address_index) +
+            self.topic_indexes.iter().map(index_memory).sum::<usize>() +
+            index_memory(&self.chunk_index);
 
         {
             let mut stats = self.stats.write().await;
