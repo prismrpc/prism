@@ -306,6 +306,12 @@ cargo make bench-save
 cargo make bench-compare
 ```
 
+To see how the whole server behaves with many requests, and to compare it with another version, use the [load test](k6/README.md):
+
+```bash
+cargo make load-test --baseline /path/to/the/other/server
+```
+
 ## Pull Request Process
 
 ### Before Submitting

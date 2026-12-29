@@ -34,8 +34,8 @@ export const options = {
     smoke: EXECUTORS.smoke,
   },
   thresholds: {
-    'http_req_duration': ['p(95)<1000'],  // Relaxed for smoke
-    'http_req_failed': ['rate<0.05'],      // 5% error rate acceptable for smoke
+    'http_req_duration': ['p(95)<100'],  // Relaxed for smoke
+    'http_req_failed': ['rate<0.01'],
   },
 };
 
