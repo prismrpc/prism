@@ -35,6 +35,12 @@ use tower_http::{compression::CompressionLayer, limit::RequestBodyLimitLayer};
 use tracing::{debug, error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
 
+/// Large answers need a lot of memory for a short time. The allocator of glibc keeps much of it
+/// afterwards, up to several times of what is really used. This one gives it back to the system.
+#[cfg(not(target_env = "msvc"))]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// Returns the log filter: `RUST_LOG` if it is set, otherwise the level from the configuration.
 ///
 /// A plain level from the configuration, and `debug` or `trace` in `RUST_LOG`, only apply to

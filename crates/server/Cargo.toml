@@ -49,3 +49,7 @@ toml = { workspace = true }
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
+
+# Gives unused memory back to the system much better than the allocator of glibc
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+tikv-jemallocator = { version = "0.8.0", features = ["background_threads"] }

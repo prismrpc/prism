@@ -199,7 +199,11 @@ jobs:
       - name: Build release binaries
         env:
           GIT_COMMIT: ${{ github.sha }}
-        run: BUILD_DATE=$(date -u +%F) cargo build --release --target ${{ matrix.target }} --bin server --bin cli
+        run: |
+          # Some ARM systems have memory pages of 64 KB. The allocator would not start there
+          # if it was built for the smaller ones of this machine
+          case "${{ matrix.target }}" in aarch64-*-linux-*) export JEMALLOC_SYS_WITH_LG_PAGE=16 ;; esac
+          BUILD_DATE=$(date -u +%F) cargo build --release --target ${{ matrix.target }} --bin server --bin cli
 
       - name: Check that the binaries run
         shell: bash

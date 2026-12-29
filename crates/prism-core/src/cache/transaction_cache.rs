@@ -1,4 +1,6 @@
-use crate::cache::types::{BlockBody, CacheStats, ReceiptRecord, TransactionRecord};
+use crate::cache::types::{
+    estimate_memory, BlockBody, CacheStats, ReceiptRecord, TransactionRecord,
+};
 use ahash::RandomState;
 use dashmap::DashMap;
 use std::sync::{
@@ -371,6 +373,9 @@ impl TransactionCache {
         let mut stats = self.stats.write().await;
         stats.transaction_cache_size = self.transactions_by_hash.len();
         stats.receipt_cache_size = self.receipts_by_hash.len();
+        stats.transaction_memory =
+            estimate_memory(&self.transactions_by_hash, TransactionRecord::memory_size) +
+                estimate_memory(&self.receipts_by_hash, ReceiptRecord::memory_size);
         stats.transaction_cache_hits = self.tx_hits.load(Ordering::Relaxed);
         stats.transaction_cache_misses = self.tx_misses.load(Ordering::Relaxed);
         stats.receipt_cache_hits = self.receipt_hits.load(Ordering::Relaxed);

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+* Prism gives memory that it does not need anymore back to the system, because it uses the allocator jemalloc now. This matters most with `logs = true` in `[verification]`: in a load test, Prism kept 1.7 GB afterwards, and now 0.5 GB. The Windows build with MSVC still uses the allocator of the system
+
+### Fixed
+* The admin UI and API showed far too little memory for the caches of blocks and transactions, because they assumed fixed sizes. They are now calculated from some of the real entries, and the indexes of the log cache are counted completely
+
 ## [Released]
 
 ## [Version 0.7.0](https://github.com/prismrpc/prism/releases/tag/v0.7.0)
