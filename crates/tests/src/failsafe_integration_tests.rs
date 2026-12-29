@@ -340,7 +340,8 @@ async fn test_concurrent_feature_operations() {
 
 #[tokio::test]
 async fn test_config_updates_across_features() {
-    let hedge_executor = HedgeExecutor::new(HedgeConfig::default());
+    let hedge_executor =
+        HedgeExecutor::new(HedgeConfig { enabled: false, ..HedgeConfig::default() });
     let scoring_engine = create_scoring_engine(ScoringConfig::default());
     let consensus_engine = ConsensusEngine::new(ConsensusConfig::default());
 

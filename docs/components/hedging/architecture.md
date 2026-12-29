@@ -393,7 +393,7 @@ tracker.percentile(0.95) → None
 4. The first answer is returned. It names the upstream that sent it.
 5. Requests that are still running finish in the background. Their latency, failures and timeouts are recorded, so that a slow or hanging upstream is noticed.
 
-There is no hedge delay, and so only failover, if `max_parallel` is 1 or nothing is known about the latency of the first upstream. If hedging is disabled or there is only one upstream, only one request is sent.
+The hedge delay is `max_delay_ms` while nothing is known about the latency of the first upstream. There is no hedge delay, and so only failover, if `max_parallel` is 1. If hedging is disabled or there is only one upstream, only one request is sent.
 
 | Outcome | Result |
 |---------|--------|

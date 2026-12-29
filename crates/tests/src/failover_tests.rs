@@ -4,6 +4,7 @@
 //! provider is taken out of rotation, and that errors caused by the request itself do not count
 //! against the provider.
 
+use crate::manager_builder;
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 use prism_core::{
     chain::ChainState,
@@ -130,7 +131,7 @@ impl Provider {
 /// Creates a manager with these providers, named `a`, `b`, `c` and so on. As long as nothing is
 /// known about their speed, the first one is preferred.
 fn manager(providers: &[&Provider]) -> UpstreamManager {
-    let manager = UpstreamManagerBuilder::new()
+    let manager = manager_builder()
         .chain_state(Arc::new(ChainState::new()))
         .concurrency_limit(100)
         .build()
@@ -376,7 +377,7 @@ async fn errors_of_the_provider_open_its_breaker() {
 #[tokio::test]
 async fn answers_that_are_too_large_do_not_count_against_the_provider() {
     let builder = || {
-        UpstreamManagerBuilder::new()
+        manager_builder()
             .chain_state(Arc::new(ChainState::new()))
             .max_response_size(1000)
     };
@@ -415,7 +416,7 @@ async fn answers_that_are_too_large_do_not_count_against_the_provider() {
 #[tokio::test]
 async fn small_result_is_requested_elsewhere_if_the_answer_is_too_large() {
     let builder = || {
-        UpstreamManagerBuilder::new()
+        manager_builder()
             .chain_state(Arc::new(ChainState::new()))
             .max_response_size(1000)
     };
@@ -579,6 +580,49 @@ async fn first_answer_is_awaited_if_there_is_no_connection_for_a_hedge() {
 
     assert_eq!(served_by(&result), "a");
     assert_eq!(b.requests(), 0);
+}
+
+#[tokio::test]
+async fn backup_is_asked_after_the_longest_delay_if_no_latency_is_known() {
+    let (a, b) = (Provider::start(Answer::Hang).await, Provider::start(ok()).await);
+    let client = Arc::new(HttpClient::with_concurrency_limit(10).unwrap());
+    let upstreams = [(&a, "a"), (&b, "b")]
+        .map(|(provider, name)| {
+            Arc::new(UpstreamEndpoint::new(provider.config(name), Arc::clone(&client)))
+        })
+        .to_vec();
+    let config = HedgeConfig { max_delay_ms: 200, ..HedgeConfig::default() };
+    let executor = HedgeExecutor::new(config);
+    let start = Instant::now();
+
+    let result = executor.execute_hedged(Arc::new(call()), upstreams).await;
+
+    assert_eq!(served_by(&result), "b");
+    assert_eq!((a.requests(), b.requests()), (1, 1));
+    let elapsed = start.elapsed();
+    assert!((200..2000).contains(&elapsed.as_millis()), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn backup_is_also_asked_with_scoring() {
+    for scoring in [false, true] {
+        let (a, b) = (Provider::start(Answer::Hang).await, Provider::start(ok()).await);
+        let manager = manager(&[&a, &b]);
+        manager.update_scoring_config(ScoringConfig { enabled: scoring, ..Default::default() });
+        manager.update_hedge_config(HedgeConfig { max_delay_ms: 200, ..HedgeConfig::default() });
+        // The first one has the best score and the best response time
+        for (name, latency) in [("a", 1), ("b", 9000)] {
+            (0..20).for_each(|_| manager.record_scoring_success(name, latency));
+        }
+        manager.update_scoring_config(ScoringConfig {
+            enabled: scoring,
+            top_n: 1,
+            ..Default::default()
+        });
+
+        assert_eq!(served_by(&manager.send_request_auto(&call()).await), "b");
+        assert_eq!((a.requests(), b.requests()), (1, 1), "scoring: {scoring}");
+    }
 }
 
 #[tokio::test]
@@ -896,7 +940,7 @@ fn logs_of(block: u64) -> JsonRpcRequest {
 
 async fn checked_manager(nodes: &[&Node], hedging: bool) -> UpstreamManager {
     let hedging = HedgeConfig { enabled: hedging, ..HedgeConfig::default() };
-    checked_manager_with(nodes, UpstreamManagerBuilder::new().hedge_config(hedging)).await
+    checked_manager_with(nodes, manager_builder().hedge_config(hedging)).await
 }
 
 async fn checked_manager_with(nodes: &[&Node], builder: UpstreamManagerBuilder) -> UpstreamManager {
@@ -955,9 +999,9 @@ async fn logs_of_a_block_that_no_working_provider_has_are_an_error() {
     };
     let hedging = HedgeConfig { enabled: true, ..HedgeConfig::default() };
     for builder in [
-        UpstreamManagerBuilder::new(),
-        UpstreamManagerBuilder::new().hedge_config(hedging),
-        UpstreamManagerBuilder::new().consensus_config(consensus),
+        manager_builder(),
+        manager_builder().hedge_config(hedging),
+        manager_builder().consensus_config(consensus),
     ] {
         let (ahead, behind) = (Node::start(1005, 0).await, Node::start(1000, 0).await);
         let manager = checked_manager_with(&[&ahead, &behind], builder).await;
@@ -1002,11 +1046,11 @@ async fn logs_of_a_block_that_no_working_provider_has_are_an_error() {
 
 #[tokio::test]
 async fn hedging_records_the_outcome_for_the_provider_that_caused_it() {
-    let hedging = |manager: &UpstreamManager| {
+    let hedging = |manager: &UpstreamManager, delay_ms: u64| {
         manager.update_hedge_config(HedgeConfig {
             enabled: true,
-            min_delay_ms: 300,
-            max_delay_ms: 300,
+            min_delay_ms: delay_ms,
+            max_delay_ms: delay_ms,
             ..HedgeConfig::default()
         });
     };
@@ -1018,7 +1062,8 @@ async fn hedging_records_the_outcome_for_the_provider_that_caused_it() {
     // The first one fails, and the backup does not
     let (a, b) = (Provider::start(Answer::Status(503)).await, Provider::start(ok()).await);
     let failing = manager(&[&a, &b]);
-    hedging(&failing);
+    // Longer than the retries, so that the backup is asked because of the failure
+    hedging(&failing, 10_000);
     assert_eq!(served_by(&failing.send_request_auto(&call()).await), "b");
     let (error_rate, _, requests, ..) = metrics(&failing, "a");
     assert!(error_rate > 0.99, "{error_rate}");
@@ -1030,7 +1075,7 @@ async fn hedging_records_the_outcome_for_the_provider_that_caused_it() {
     // The first one is slow, which must not count for the backup
     let (a, b) = (Provider::start(Answer::Slow(700)).await, Provider::start(ok()).await);
     let slow = manager(&[&a, &b]);
-    hedging(&slow);
+    hedging(&slow, 300);
     slow.get_hedge_executor().record_latency("a", 1);
     assert_eq!(served_by(&slow.send_request_auto(&call()).await), "b");
     let latency = metrics(&slow, "b").4.expect("a latency");

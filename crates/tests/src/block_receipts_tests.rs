@@ -1,5 +1,6 @@
 //! `eth_getBlockReceipts` is answered from the cache only if the answer is complete.
 
+use crate::manager_builder;
 use axum::{extract::State, routing::post, Json, Router};
 use prism_core::{
     alerts::AlertManager,
@@ -11,7 +12,6 @@ use prism_core::{
     metrics::MetricsCollector,
     proxy::ProxyEngine,
     types::{CacheStatus, JsonRpcRequest, UpstreamConfig},
-    upstream::UpstreamManagerBuilder,
 };
 use serde_json::{json, Value};
 use std::{
@@ -124,7 +124,7 @@ impl Setup {
         let _ = chain.update_tip_simple(tip).await;
         let cache = CacheManager::new(&CacheManagerConfig::default(), chain.clone()).unwrap();
         let cache = Arc::new(cache);
-        let upstreams = UpstreamManagerBuilder::new().chain_state(chain.clone()).build().unwrap();
+        let upstreams = manager_builder().chain_state(chain.clone()).build().unwrap();
         upstreams.add_upstream(UpstreamConfig {
             name: "provider".into(),
             url,

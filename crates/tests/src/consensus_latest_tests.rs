@@ -1,5 +1,6 @@
 //! Integration tests for consensus about the newest block, which not all providers have yet.
 
+use crate::manager_builder;
 use axum::{routing::post, Json, Router};
 use prism_core::{
     chain::ChainState,
@@ -7,7 +8,6 @@ use prism_core::{
     upstream::{
         consensus::{ConsensusConfig, DisputeBehavior},
         manager::UpstreamManager,
-        UpstreamManagerBuilder,
     },
 };
 use serde_json::{json, Value};
@@ -90,7 +90,7 @@ impl Setup {
         config: ConsensusConfig,
     ) -> Self {
         let chain = Arc::new(ChainState::new());
-        let manager = UpstreamManagerBuilder::new()
+        let manager = manager_builder()
             .chain_state(Arc::clone(&chain))
             .consensus_config(config)
             .build()

@@ -39,7 +39,7 @@ The hedging strategy operates through latency-aware request duplication:
 - Execute parallel hedged requests with intelligent timing
 - Return first successful response, and send failed requests to the next upstream
 - Support runtime configuration updates without service restart
-- Minimize overhead when hedging is disabled or insufficient latency data exists
+- Minimize overhead when hedging is disabled
 
 ## Architecture
 
@@ -91,7 +91,7 @@ LatencyTracker
 
 ```rust
 pub struct HedgeConfig {
-    /// Enable/disable hedging globally (default: false)
+    /// Enable/disable hedging globally (default: true)
     pub enabled: bool,
 
     /// Latency percentile to trigger hedging (default: 0.95 = P95)
@@ -465,7 +465,7 @@ match executor.execute_hedged(&request, upstreams).await {
 3. **Calculate Hedge Delay** (lines 323-331)
    - Query latency tracker for primary upstream
    - Compute delay based on `latency_quantile` percentile
-   - Only failover if there is not enough data
+   - Use `max_delay_ms` if there is no data
 
 4. **Execute with Hedging** (line 343)
    - Delegate to `execute_with_hedging()` for the full hedging logic
@@ -906,12 +906,6 @@ debug!(
     avg = tracker.average().unwrap_or(0),
     samples = tracker.sample_count(),
     "recorded upstream latency"
-);
-
-// Insufficient latency data (line 327)
-debug!(
-    upstream = %primary_name,
-    "insufficient latency data for hedging, using simple execution"
 );
 
 // Hedging execution (line 335)

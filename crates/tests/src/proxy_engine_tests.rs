@@ -4,9 +4,12 @@
 //! including request validation, method routing, handler delegation,
 //! upstream forwarding, and statistics collection.
 
-use crate::mock_infrastructure::{
-    create_log_filter, create_log_filter_with_address, create_test_log, create_test_logs,
-    BlockResponseBuilder, RpcMockBuilder,
+use crate::{
+    manager_builder,
+    mock_infrastructure::{
+        create_log_filter, create_log_filter_with_address, create_test_log, create_test_logs,
+        BlockResponseBuilder, RpcMockBuilder,
+    },
 };
 use mockito::Matcher;
 use prism_core::{
@@ -45,7 +48,7 @@ fn create_test_proxy_engine_with_chain_state(
     upstream_url: &str,
     chain_state: Arc<ChainState>,
 ) -> ProxyEngine {
-    create_test_proxy_engine_with(upstream_url, chain_state, UpstreamManagerBuilder::new())
+    create_test_proxy_engine_with(upstream_url, chain_state, manager_builder())
 }
 
 /// Same as [`create_test_proxy_engine_with_chain_state`], with these settings for the upstreams.
@@ -249,7 +252,7 @@ async fn test_client_is_told_that_an_answer_is_too_large() {
     let engine = create_test_proxy_engine_with(
         &mock.url(),
         Arc::new(ChainState::new()),
-        UpstreamManagerBuilder::new().max_response_size(1000),
+        manager_builder().max_response_size(1000),
     );
 
     let request =

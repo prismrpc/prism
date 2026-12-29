@@ -209,6 +209,14 @@ async fn bind_rpc_listener(config: &AppConfig) -> Result<TcpListener> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args()
+        .nth(1)
+        .is_some_and(|option| option == "--version" || option == "-V")
+    {
+        println!("prism-server {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
     CryptoProvider::install_default(default_provider())
         .map_err(|e| anyhow::anyhow!("Failed to install crypto provider: {e:?}"))?;
 

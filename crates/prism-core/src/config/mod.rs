@@ -87,7 +87,7 @@ fn default_bind_address() -> String {
 }
 
 fn default_max_concurrent_requests() -> usize {
-    100
+    1000
 }
 
 fn default_request_timeout_seconds() -> u64 {
@@ -448,7 +448,7 @@ impl Default for ServerConfig {
         Self {
             bind_address: "127.0.0.1".to_string(),
             bind_port: 3030,
-            max_concurrent_requests: 100,
+            max_concurrent_requests: default_max_concurrent_requests(),
             request_timeout_seconds: default_request_timeout_seconds(),
         }
     }
@@ -625,7 +625,7 @@ impl AppConfig {
             .set_default("environment", "development")?
             .set_default("server.bind_address", "127.0.0.1")?
             .set_default("server.bind_port", 3030)?
-            .set_default("server.max_concurrent_requests", 100)?
+            .set_default("server.max_concurrent_requests", 1000)?
             .set_default("server.request_timeout_seconds", default_request_timeout_seconds())?
             .set_default("health_check.interval_seconds", 60)?
             .set_default("cache.enabled", true)?
@@ -785,9 +785,6 @@ impl AppConfig {
         self.hedging.validate()?;
         self.scoring.validate()?;
         self.consensus.validate()?;
-        if self.hedging.enabled && self.scoring.enabled {
-            warn!("hedging is not used, because scoring is enabled and has priority");
-        }
         if self.consensus.enabled && self.upstreams.providers.len() < self.consensus.min_count {
             warn!(
                 providers = self.upstreams.providers.len(),
@@ -1066,6 +1063,19 @@ pub use UpstreamProvider as TomlUpstreamConfig;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_hedging_and_request_limit_have_the_same_defaults_everywhere() {
+        let mut file = tempfile::Builder::new().suffix(".toml").tempfile().unwrap();
+        let toml = "[hedging]\nmin_delay_ms = 60\n[server]\nbind_port = 3030\n";
+        std::io::Write::write_all(&mut file, toml.as_bytes()).unwrap();
+        let from_file = AppConfig::from_file(file.path()).unwrap();
+
+        for config in [AppConfig::default(), from_file] {
+            assert!(config.hedging.enabled);
+            assert_eq!(config.server.max_concurrent_requests, 1000);
+        }
+    }
 
     #[test]
     fn test_single_underscore_variables() {

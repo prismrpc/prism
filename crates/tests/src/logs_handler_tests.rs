@@ -3,8 +3,11 @@
 //! These tests verify the logs handler behavior with mocked upstream servers,
 //! testing cache miss, cache hit, and partial cache hit scenarios.
 
-use crate::mock_infrastructure::{
-    create_log_filter, create_test_logs, LogResponseBuilder, RpcMockBuilder,
+use crate::{
+    manager_builder,
+    mock_infrastructure::{
+        create_log_filter, create_test_logs, LogResponseBuilder, RpcMockBuilder,
+    },
 };
 use prism_core::{
     cache::{types::LogFilter, CacheManagerConfig},
@@ -12,7 +15,6 @@ use prism_core::{
     metrics::MetricsCollector,
     proxy::{engine::SharedContext, handlers::LogsHandler},
     types::{CacheStatus, JsonRpcRequest, UpstreamConfig},
-    upstream::UpstreamManagerBuilder,
 };
 use serde_json::json;
 use serial_test::serial;
@@ -46,7 +48,7 @@ fn create_test_context(upstream_url: &str) -> Arc<SharedContext> {
 
     // Create upstream manager with mock server
     let upstream_manager = Arc::new(
-        UpstreamManagerBuilder::new()
+        manager_builder()
             .chain_state(chain_state)
             .concurrency_limit(100)
             .build()

@@ -262,7 +262,7 @@ match manager.send_request_auto(&request).await {
 
 **Implementation Notes**:
 - Delegates to `router.route()` which implements the routing strategy selection (line 220 in manager.rs)
-- Router automatically selects: consensus (if method requires it), scoring (if enabled), hedging (if enabled and scoring disabled), or simple routing (fallback)
+- Router automatically selects: consensus (if method requires it), scoring (if enabled), hedging (if enabled, also together with scoring), or simple routing (fallback)
 - If all upstreams are unhealthy and `unhealthy_behavior.enabled` is true, retries with exponential backoff (lines 222-230)
 - Used by all handlers (`ProxyEngine`, `LogsHandler`, `BlocksHandler`, `TransactionsHandler`)
 - See [Upstream Router documentation](./upstream_router.md) for detailed routing strategy information
@@ -654,7 +654,7 @@ let executor = manager.get_hedge_executor();
 All routing strategies are now implemented in the router (SmartRouter by default). The router handles:
 - Consensus routing for consensus-required methods
 - Scoring-based selection when scoring is enabled
-- Hedged requests when hedging is enabled (and scoring disabled)
+- Hedged requests when hedging is enabled
 - Simple response-time selection as fallback
 
 See [Upstream Router documentation](./upstream_router.md) for detailed flow diagrams and strategy descriptions.

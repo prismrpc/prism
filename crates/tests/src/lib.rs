@@ -136,3 +136,11 @@ pub mod mock_infrastructure;
 
 /// End-to-end test module
 pub mod e2e;
+
+/// A provider manager without hedging, so that a slow machine does not cause additional requests.
+/// Tests for hedging enable it.
+#[cfg(test)]
+fn manager_builder() -> prism_core::upstream::UpstreamManagerBuilder {
+    let hedging = prism_core::upstream::HedgeConfig { enabled: false, ..Default::default() };
+    prism_core::upstream::UpstreamManagerBuilder::new().hedge_config(hedging)
+}

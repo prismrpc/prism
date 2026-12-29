@@ -1,6 +1,7 @@
 //! Integration tests for sending transactions, counting them, calling contracts, and for fees,
 //! storage, proofs and receipts of blocks.
 
+use crate::manager_builder;
 use axum::{http::StatusCode, routing::post, Json, Router};
 use prism_core::{
     chain::ChainState,
@@ -92,7 +93,7 @@ fn refused(message: &'static str) -> Answer {
 
 /// Creates a manager with these providers. The first one is preferred.
 fn manager(nodes: &[&Node]) -> UpstreamManager {
-    manager_with(nodes, UpstreamManagerBuilder::new())
+    manager_with(nodes, manager_builder())
 }
 
 fn manager_with(nodes: &[&Node], builder: UpstreamManagerBuilder) -> UpstreamManager {
@@ -143,7 +144,7 @@ async fn transaction_is_sent_to_one_provider_even_with_hedging() {
     let (a, b) = (Node::sending(slow.clone()).await, Node::sending(slow).await);
     let hedging =
         HedgeConfig { enabled: true, min_delay_ms: 1, max_delay_ms: 5, ..HedgeConfig::default() };
-    let manager = manager_with(&[&a, &b], UpstreamManagerBuilder::new().hedge_config(hedging));
+    let manager = manager_with(&[&a, &b], manager_builder().hedge_config(hedging));
 
     for _ in 0..3 {
         // Hedging needs to know how fast the providers are
@@ -207,7 +208,7 @@ async fn accepted_transaction_is_found_if_all_providers_fail() {
 async fn accepted_transaction_is_found_if_the_answer_is_too_large() {
     let large = ("eth_sendRawTransaction", Answer::Result(json!("x".repeat(1000))));
     let found = ("eth_getTransactionByHash", Answer::Result(json!({"hash": HASH})));
-    let limited = || UpstreamManagerBuilder::new().max_response_size(1000);
+    let limited = || manager_builder().max_response_size(1000);
 
     let a = Node::start(&[large.clone(), found]).await;
     assert_eq!(send(&manager_with(&[&a], limited())).await, Ok(json!(HASH)));

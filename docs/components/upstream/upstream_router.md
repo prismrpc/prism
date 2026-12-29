@@ -142,7 +142,7 @@ The `SmartRouter` automatically selects the best routing strategy based on reque
    ↓ (not required)
 2. Scoring-based selection (if enabled)
    ↓ (disabled)
-3. Hedged requests (if enabled and scoring disabled)
+3. Hedged requests (if enabled, to the upstreams that scoring or the response time selects)
    ↓ (disabled)
 4. Simple response-time selection (fallback)
 ```
@@ -236,7 +236,6 @@ Used when hedging is enabled to improve tail latency by sending backup requests 
 
 **When Active**:
 - `hedging.enabled = true`
-- Scoring is disabled
 - Consensus not required for this method
 
 **Example Flow**:
@@ -298,22 +297,15 @@ Fallback strategy when all other approaches are disabled or not applicable.
              │ No
              ▼
     ┌────────────────┐
-    │ Scoring        │───Yes──► route_with_failover()
-    │ enabled?       │
-    └────────┬───────┘
-             │ No
-             ▼
-    ┌────────────────┐
     │ Hedging        │───Yes──► route_with_hedge()
     │ enabled?       │
     └────────┬───────┘
              │ No
              ▼
-    ┌────────────────┐
-    │ Response time, │
-    │ with failover  │
-    └────────────────┘
+      route_with_failover()
 ```
+
+Both select the upstreams by score if scoring is enabled, and by response time otherwise.
 
 ### Configuration-Driven Routing
 
@@ -355,8 +347,8 @@ enabled = true
 
 **Routing**:
 - `eth_getLogs` → Consensus (priority 1)
-- `eth_call` → Scoring (priority 2)
-- Other methods → Scoring (priority 2)
+- `eth_call` → Selected by score, and hedged
+- Other methods → Selected by score, and hedged
 
 #### Scenario 2: Scoring Only
 
@@ -492,9 +484,9 @@ Comprehensive tests verify the routing priority order:
 
 Verifies consensus takes priority when enabled and method is in the consensus list.
 
-#### test_priority_2_scoring_enabled_takes_precedence_over_hedging (lines 418-440)
+#### test_scoring_and_hedging_can_both_be_enabled
 
-Verifies scoring takes priority over hedging when both are enabled.
+Verifies that scoring and hedging can be used together.
 
 #### test_priority_3_hedging_enabled_takes_precedence (lines 458-471)
 
@@ -504,8 +496,8 @@ Verifies hedging takes priority over simple routing when enabled.
 
 Documents and tests the complete priority cascade:
 1. Consensus (for consensus methods)
-2. Scoring (regardless of hedging)
-3. Hedging (only if scoring disabled)
+2. Scoring (selects the upstreams)
+3. Hedging (with or without scoring)
 4. Simple (fallback)
 
 #### test_per_method_consensus_configuration (lines 567-583)

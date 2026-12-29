@@ -3,6 +3,7 @@
 //! The providers have a chain of blocks that are made from a real one. Some of them change the
 //! answers, and some of these chains calculate their hashes in another way than Ethereum.
 
+use crate::manager_builder;
 use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use prism_core::{
@@ -501,7 +502,7 @@ fn assert_answer(
 }
 
 fn builder() -> UpstreamManagerBuilder {
-    UpstreamManagerBuilder::new()
+    manager_builder()
 }
 
 fn with_consensus() -> UpstreamManagerBuilder {

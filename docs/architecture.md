@@ -464,12 +464,12 @@ Request with Cache Miss
            │
            ├─► 2. SCORING (intelligent upstream selection)
            │   │
-           │   ├─► Factors: Latency (weight 8.0), error rate (weight 4.0), throttle rate (weight 3.0), block lag (weight 2.0), total requests (weight 1.0)
-           │   ├─► Selection: Highest-scored healthy upstream
+           │   ├─► Factors: Latency (weight 8.0), error rate (weight 4.0), throttle rate (weight 3.0), block lag (weight 2.0)
+           │   ├─► Selection: One of the best healthy upstreams (`top_n`), a higher score is chosen more often
            │   ├─► Fallback: Next best on failure
            │   └─► Use Case: General-purpose intelligent routing
            │
-           ├─► 3. HEDGING (for latency-sensitive operations)
+           ├─► 3. HEDGING (together with 2 or 4, which select the upstreams)
            │   │
            │   ├─► Strategy: Send initial request, hedge after timeout
            │   ├─► Timeout: Configurable (default: 50-100ms)
@@ -504,8 +504,8 @@ methods = ["eth_getBlockByNumber", "eth_getBlockByHash"]
 enabled = true
 weights = { latency = 8.0, error_rate = 4.0 }
 
-[hedging]  # Not used if scoring is enabled
-enabled = false
+[hedging]
+enabled = true
 min_delay_ms = 50
 max_parallel = 2
 ```

@@ -5,7 +5,8 @@
 # Only this machine can connect. Use "0.0.0.0" to accept connections from other machines.
 bind_address = "127.0.0.1"
 bind_port = 3030
-max_concurrent_requests = 100
+# How many requests are sent to providers at the same time. Others wait.
+max_concurrent_requests = 1000
 request_timeout_seconds = 90
 
 # Keep API keys out of this file with environment variables, for example
@@ -146,16 +147,19 @@ enabled = false
 # checkpoint = "0x..."   # Finalized block of the beacon chain, instead of asking these services
 
 # Selects providers by latency, errors, rate limits and how far they are behind the chain tip,
-# instead of only by response time. `weight` of a provider applies in both cases.
+# instead of only by response time. Requests are spread over the best `top_n` providers, so this
+# helps if they have rate limits. If one of them is enough, the fastest one alone is a bit faster.
+# `weight` of a provider applies in both cases.
 [scoring]
 enabled = false
 min_samples = 10
 max_block_lag = 5
 top_n = 3
 
-# Asks a second provider if the first one takes longer than usual. Not used if scoring is enabled.
+# Asks a second provider if the first one takes longer than usual, and uses the first answer. This
+# avoids long waiting times and sends a few percent more requests.
 [hedging]
-enabled = false
+enabled = true
 latency_quantile = 0.95
 min_delay_ms = 50
 max_delay_ms = 2000
