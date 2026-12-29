@@ -6,9 +6,6 @@ coverage:
         threshold: 0.5%
     patch: off
 
-ignore:
-  - "crates/bench-provider"
-
 comment:
   layout: condensed_header, condensed_files, condensed_footer
   behavior: default

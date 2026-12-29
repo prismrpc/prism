@@ -204,6 +204,21 @@ async fn announce(stream: TcpStream, node: Arc<Node>) -> Result<()> {
     }
 }
 
+/// Starts a provider with one address for HTTP and one for WebSocket.
+fn serve(node: Arc<Node>, http: TcpListener, sockets: TcpListener) {
+    let router = Router::new()
+        .route("/", post(answer))
+        .route("/faults", post(set_faults))
+        .route("/stats", get(stats))
+        .with_state(Provider::new(node.clone()));
+    tokio::spawn(async move { axum::serve(http, router).await });
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = sockets.accept().await {
+            tokio::spawn(announce(stream, node.clone()));
+        }
+    });
+}
+
 struct Options {
     providers: u16,
     port: u16,
@@ -215,7 +230,7 @@ struct Options {
 }
 
 impl Options {
-    fn read() -> Result<Self> {
+    fn read(mut arguments: impl Iterator<Item = String>) -> Result<Self> {
         let mut options = Self {
             providers: 3,
             port: 4100,
@@ -225,7 +240,6 @@ impl Options {
             block_time: 12.0,
             index: None,
         };
-        let mut arguments = std::env::args().skip(1);
         while let Some(name) = arguments.next() {
             let value = arguments.next().with_context(|| format!("{name} needs a value"))?;
             match name.as_str() {
@@ -245,7 +259,7 @@ impl Options {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let options = Options::read()?;
+    let options = Options::read(std::env::args().skip(1))?;
     let chain = Chain::new(options.blocks + options.future_blocks, options.transactions);
     if let Some(path) = &options.index {
         std::fs::write(path, chain.index().to_string())
@@ -256,21 +270,133 @@ async fn main() -> Result<()> {
         let port = options.port + 2 * number;
         let http = TcpListener::bind(("127.0.0.1", port)).await?;
         let sockets = TcpListener::bind(("127.0.0.1", port + 1)).await?;
-        let router = Router::new()
-            .route("/", post(answer))
-            .route("/faults", post(set_faults))
-            .route("/stats", get(stats))
-            .with_state(Provider::new(node.clone()));
-        tokio::spawn(async move { axum::serve(http, router).await });
-        let node = node.clone();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = sockets.accept().await {
-                tokio::spawn(announce(stream, node.clone()));
-            }
-        });
+        serve(node.clone(), http, sockets);
         println!("http://127.0.0.1:{port} ws://127.0.0.1:{}", port + 1);
     }
     println!("ready");
     tokio::signal::ctrl_c().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::time::timeout;
+
+    const SOON: Duration = Duration::from_secs(20);
+
+    /// Starts a provider, and returns its addresses for HTTP and WebSocket.
+    async fn start(block_time: f64) -> (String, String) {
+        let http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sockets = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let urls = (
+            format!("http://{}", http.local_addr().unwrap()),
+            format!("ws://{}", sockets.local_addr().unwrap()),
+        );
+        serve(Node::new(Chain::new(6, 4), 3, block_time), http, sockets);
+        urls
+    }
+
+    async fn post_json(url: &str, body: &Value) -> reqwest::Response {
+        reqwest::Client::new().post(url).json(body).send().await.unwrap()
+    }
+
+    async fn status(url: &str) -> u16 {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber" });
+        post_json(url, &request).await.status().as_u16()
+    }
+
+    async fn set(url: &str, faults: &Value) {
+        let response = post_json(&format!("{url}/faults"), faults).await;
+        assert!(response.status().is_success(), "{response:?}");
+    }
+
+    async fn stats_of(url: &str) -> Value {
+        reqwest::get(format!("{url}/stats")).await.unwrap().json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_provider_answers_requests_and_batches() {
+        let (url, _) = start(1_000.0).await;
+        set(&url, &json!({ "latency_ms": 30 })).await;
+        let request = json!({ "jsonrpc": "2.0", "id": 5, "method": "eth_chainId" });
+        let started = Instant::now();
+        let answer: Value = post_json(&url, &request).await.json().await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(27));
+        assert_eq!(answer, json!({ "jsonrpc": "2.0", "id": 5, "result": "0x539" }));
+
+        let batch: Value = post_json(&url, &json!([request, request])).await.json().await.unwrap();
+        assert_eq!(batch, json!([answer, answer]));
+        let stats = stats_of(&url).await;
+        assert_eq!((&stats["calls"], &stats["requests"]), (&json!(2), &json!(3)));
+    }
+
+    #[tokio::test]
+    async fn test_faults_can_be_changed() {
+        let (url, _) = start(1_000.0).await;
+        for faults in [json!({ "down": true }), json!({ "fail": 1.0 })] {
+            set(&url, &faults).await;
+            assert_eq!(status(&url).await, 500);
+        }
+        set(&url, &json!({ "slow": 1.0, "slow_ms": 100 })).await;
+        let started = Instant::now();
+        assert_eq!(status(&url).await, 200);
+        assert!(started.elapsed() >= Duration::from_millis(90));
+
+        set(&url, &json!({ "hang": 1.0 })).await;
+        assert!(timeout(Duration::from_millis(200), status(&url)).await.is_err());
+
+        set(&url, &json!({})).await;
+        assert_eq!(status(&url).await, 200);
+        let stats = stats_of(&url).await;
+        assert_eq!(
+            (&stats["failed"], &stats["slow"], &stats["hanging"]),
+            (&json!(2), &json!(1), &json!(1))
+        );
+        let unknown = post_json(&format!("{url}/faults"), &json!({ "slwo": 1.0 })).await;
+        assert!(unknown.status().is_client_error());
+    }
+
+    #[test]
+    fn test_requests_over_the_limit_are_refused() {
+        let provider = Provider::new(Node::new(Chain::new(1, 1), 0, 1_000.0));
+        *provider.faults.lock().unwrap() = Faults { limit: 2, ..Faults::default() };
+        // Enough for several seconds, so it does not matter if a new one starts in between
+        let refused = (0..50)
+            .filter(|_| matches!(provider.fate(), Fate::Status(StatusCode::TOO_MANY_REQUESTS)))
+            .count();
+        assert!((44..=48).contains(&refused), "{refused}");
+        assert_eq!(provider.stats.lock().unwrap().limited, refused as u64);
+    }
+
+    #[tokio::test]
+    async fn test_new_blocks_are_announced_in_order() {
+        let (_, url) = start(0.3).await;
+        let (mut socket, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let subscribe = json!({
+            "jsonrpc": "2.0", "id": 1, "method": "eth_subscribe", "params": ["newHeads"],
+        });
+        socket.send(Message::text(subscribe.to_string())).await.unwrap();
+        let mut next = async || -> Value {
+            let message = timeout(SOON, socket.next()).await.unwrap().unwrap().unwrap();
+            serde_json::from_str(message.to_text().unwrap()).unwrap()
+        };
+        assert_eq!(next().await["result"], "0x1");
+        let first = next().await;
+        let second = next().await;
+        assert_eq!(first["method"], "eth_subscription");
+        let (first, second) = (&first["params"]["result"], &second["params"]["result"]);
+        assert_eq!(second["parentHash"], first["hash"]);
+    }
+
+    #[test]
+    fn test_options_are_read() {
+        let read = |text: &str| Options::read(text.split_whitespace().map(String::from));
+        let options = read("--providers 2 --port 5000 --blocks 7 --index file").unwrap();
+        assert_eq!((options.providers, options.port, options.blocks), (2, 5000, 7));
+        assert_eq!((options.transactions, options.index.as_deref()), (150, Some("file")));
+        for wrong in ["--port", "--port x", "--unknown 1"] {
+            assert!(read(wrong).is_err(), "{wrong}");
+        }
+    }
 }

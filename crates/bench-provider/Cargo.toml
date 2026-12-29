@@ -27,3 +27,4 @@ tokio-tungstenite = { workspace = true }
 
 [dev-dependencies]
 prism-core = { path = "../prism-core" }
+reqwest = { workspace = true }
