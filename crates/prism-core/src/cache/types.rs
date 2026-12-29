@@ -59,12 +59,13 @@
 //!
 //! See [`LogRecord::matches_filter`] for matching logic details.
 
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
     fmt::Write,
-    hash::{Hash, Hasher},
+    hash::{BuildHasher, Hash, Hasher},
     sync::Arc,
 };
 use thiserror::Error;
@@ -236,6 +237,11 @@ impl LogId {
 pub struct ExtraFields(Option<Box<str>>);
 
 impl ExtraFields {
+    /// Returns how many bytes the text takes.
+    fn memory_size(&self) -> usize {
+        self.0.as_deref().map_or(0, str::len)
+    }
+
     /// Collects the fields of `object` for which `keep` returns `true`.
     #[must_use]
     pub fn collect(
@@ -308,8 +314,7 @@ impl LogRecord {
     /// Returns how many bytes this log takes in memory.
     #[must_use]
     pub fn memory_size(&self) -> usize {
-        let extra = self.extra.0.as_deref().map_or(0, str::len);
-        std::mem::size_of::<Self>() + self.data.capacity() + extra
+        size_of::<Self>() + self.data.capacity() + self.extra.memory_size()
     }
 
     #[must_use]
@@ -581,6 +586,61 @@ pub struct ReceiptRecord {
     pub extra: ExtraFields,
 }
 
+impl BlockHeader {
+    /// Returns how many bytes this header takes in memory.
+    #[must_use]
+    pub fn memory_size(&self) -> usize {
+        // Each `Arc` has two counters and the `Vec`
+        const SHARED: usize = 16 + size_of::<Vec<u8>>();
+        let shared = self.extra_data.capacity() + self.logs_bloom.capacity() + 2 * SHARED;
+        size_of::<Self>() + shared + self.extra.memory_size()
+    }
+}
+
+impl BlockBody {
+    /// Returns how many bytes this body takes in memory.
+    #[must_use]
+    pub fn memory_size(&self) -> usize {
+        size_of::<Self>() + self.transactions.capacity() * size_of::<[u8; 32]>()
+    }
+}
+
+impl TransactionRecord {
+    /// Returns how many bytes this transaction takes in memory.
+    #[must_use]
+    pub fn memory_size(&self) -> usize {
+        size_of::<Self>() + self.data.capacity() + self.extra.memory_size()
+    }
+}
+
+impl ReceiptRecord {
+    /// Returns how many bytes this receipt takes in memory. Logs that are shared with the log
+    /// cache belong there.
+    #[must_use]
+    pub fn memory_size(&self) -> usize {
+        let list = self.logs.capacity() * size_of::<(LogId, Arc<LogRecord>)>();
+        let own = self.logs.iter().filter(|(_, log)| Arc::strong_count(log) == 1);
+        // With the counters of the `Arc`
+        let logs: usize = own.map(|(_, log)| 16 + log.memory_size()).sum();
+        size_of::<Self>() + list + logs + self.logs_bloom.capacity() + self.extra.memory_size()
+    }
+}
+
+/// Estimates how many bytes the entries of a cache take from the size of some of them.
+///
+/// There can be hundreds of thousands, so it would take too long to look at all.
+pub(crate) fn estimate_memory<K: Eq + Hash, V, S: BuildHasher + Clone>(
+    entries: &DashMap<K, Arc<V>, S>,
+    size: impl Fn(&V) -> usize,
+) -> usize {
+    const SAMPLES: usize = 1000;
+    // The entry in the map, which is never full, and the counters of the `Arc`
+    let overhead = 2 * size_of::<(K, Arc<V>)>() + 16;
+    let sizes = entries.iter().take(SAMPLES).map(|entry| overhead + size(entry.value()));
+    let (samples, bytes) = sizes.fold((0, 0), |(samples, sum), bytes| (samples + 1, sum + bytes));
+    (bytes * entries.len()).checked_div(samples).unwrap_or(0)
+}
+
 /// Cache statistics for monitoring
 #[derive(Debug, Clone, Default)]
 pub struct CacheStats {
@@ -594,6 +654,11 @@ pub struct CacheStats {
     pub bitmap_memory_usage: usize,
     /// About how many bytes the logs take, without the indexes in `bitmap_memory_usage`.
     pub log_store_memory: usize,
+    /// About how many bytes the headers and bodies of the blocks take.
+    pub block_memory: usize,
+    /// About how many bytes the transactions and receipts take, without the
+    /// logs that are also in the log cache.
+    pub transaction_memory: usize,
     pub hot_window_size: usize,
 
     // Hit/miss tracking for block cache
@@ -617,6 +682,28 @@ pub struct CacheStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_estimated_memory_grows_with_the_content() {
+        let entries = DashMap::new();
+        assert_eq!(estimate_memory(&entries, ReceiptRecord::memory_size), 0);
+
+        let log = Arc::new(LogRecord { data: vec![0; 5000], ..Default::default() });
+        for number in 0..2000_u32 {
+            let logs = vec![(LogId::new(1, number), Arc::clone(&log))];
+            entries.insert(number, Arc::new(ReceiptRecord { logs, ..Default::default() }));
+        }
+        let shared = estimate_memory(&entries, ReceiptRecord::memory_size);
+        assert!(shared > 2000 * size_of::<ReceiptRecord>() && shared < 2000 * 1500, "{shared}");
+
+        // Nobody else has this log, so it counts for the receipt
+        let logs = vec![(LogId::new(1, 0), Arc::new(LogRecord::clone(&log)))];
+        let own = ReceiptRecord { logs, ..Default::default() };
+        assert!(own.memory_size() > 5000);
+
+        let transaction = TransactionRecord { data: vec![0; 700], ..Default::default() };
+        assert!(transaction.memory_size() > 700);
+    }
 
     // Helper to create a LogRecord for testing
     fn make_log(address: [u8; 20], topics: [Option<[u8; 32]>; 4]) -> LogRecord {

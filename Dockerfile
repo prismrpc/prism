@@ -50,7 +50,9 @@ ARG BUILD_DATE
 # Build release binaries
 # Profile settings from workspace Cargo.toml:
 #   - opt-level = 3, lto = true, codegen-units = 1, strip = true
-RUN cargo build --release --bin server --bin cli
+# Some ARM systems have memory pages of 64 KB, and the allocator has to be built for them
+RUN if [ "$(uname -m)" = aarch64 ]; then export JEMALLOC_SYS_WITH_LG_PAGE=16; fi; \
+    cargo build --release --bin server --bin cli
 
 # -----------------------------------------------------------------------------
 # Stage 3: Runtime - Minimal Debian image
@@ -103,7 +105,7 @@ ENTRYPOINT ["/usr/local/bin/prism-server"]
 # Build metadata
 LABEL org.opencontainers.image.title="Prism RPC Aggregator" \
       org.opencontainers.image.description="High-performance Ethereum RPC aggregator with intelligent caching and load balancing" \
-      org.opencontainers.image.version="0.7.0" \
+      org.opencontainers.image.version="0.7.1" \
       org.opencontainers.image.vendor="Prism" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.source="https://github.com/prismrpc/prism"

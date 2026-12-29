@@ -22,30 +22,15 @@ use crate::admin::{
     AdminState,
 };
 
-/// Memory estimation constants for cache entries.
-/// These are rough averages based on typical Ethereum data sizes.
-mod memory_estimation {
-    /// Average size of a block header in bytes.
-    pub const BLOCK_HEADER_BYTES: usize = 500;
-    /// Average size of a block body in bytes.
-    pub const BLOCK_BODY_BYTES: usize = 2048;
-    /// Average size of a transaction in bytes.
-    pub const TRANSACTION_BYTES: usize = 300;
-    /// Average size of a receipt in bytes.
-    pub const RECEIPT_BYTES: usize = 200;
-}
-
-/// Estimates block cache memory usage based on header and body counts.
-fn estimate_block_cache_memory(header_count: usize, body_count: usize) -> usize {
-    header_count * memory_estimation::BLOCK_HEADER_BYTES +
-        body_count * memory_estimation::BLOCK_BODY_BYTES
-}
-
-/// Estimates transaction cache memory usage based on transaction and receipt counts.
-fn estimate_tx_cache_memory(tx_count: usize, receipt_count: usize) -> usize {
-    tx_count * memory_estimation::TRANSACTION_BYTES +
-        receipt_count * memory_estimation::RECEIPT_BYTES
-}
+/// Usual size of a header with its withdrawals, in bytes. These four are from generated blocks that
+/// are as large as those of Ethereum mainnet, and are only used for the size of a full cache.
+const HEADER_BYTES: usize = 4000;
+/// Usual size of a list of transaction hashes, in bytes.
+const BODY_BYTES: usize = 6000;
+/// Usual size of a transaction, in bytes.
+const TRANSACTION_BYTES: usize = 900;
+/// Usual size of a receipt without logs, in bytes.
+const RECEIPT_BYTES: usize = 700;
 
 /// Returns how much memory the logs and their indexes take.
 fn log_cache_memory(stats: &prism_core::cache::types::CacheStats) -> usize {
@@ -116,21 +101,11 @@ pub async fn get_stats(State(state): State<AdminState>) -> impl IntoResponse {
         0.0
     };
 
-    // Estimate memory usage (rough approximation based on entry counts)
-    let block_memory = estimate_block_cache_memory(
-        cache_stats_raw.header_cache_size,
-        cache_stats_raw.body_cache_size,
-    );
-    let tx_memory = estimate_tx_cache_memory(
-        cache_stats_raw.transaction_cache_size,
-        cache_stats_raw.receipt_cache_size,
-    );
-
     let cache_stats = CacheStats {
         block_cache: BlockCacheStats {
             hot_window_size: cache_stats_raw.hot_window_size,
             lru_entries: cache_stats_raw.header_cache_size + cache_stats_raw.body_cache_size,
-            memory_usage: format_bytes(block_memory),
+            memory_usage: format_bytes(cache_stats_raw.block_memory),
             hit_rate: block_hit_rate,
         },
         log_cache: LogCacheStats {
@@ -142,7 +117,7 @@ pub async fn get_stats(State(state): State<AdminState>) -> impl IntoResponse {
         transaction_cache: TransactionCacheStats {
             entries: cache_stats_raw.transaction_cache_size,
             receipt_entries: cache_stats_raw.receipt_cache_size,
-            memory_usage: format_bytes(tx_memory),
+            memory_usage: format_bytes(cache_stats_raw.transaction_memory),
             hit_rate: combined_tx_hit_rate,
         },
     };
@@ -289,21 +264,10 @@ pub async fn get_hit_by_method(State(state): State<AdminState>) -> impl IntoResp
 pub async fn get_memory_allocation(State(state): State<AdminState>) -> impl IntoResponse {
     let cache_stats_raw = state.proxy_engine.get_cache_manager().get_stats().await;
 
-    // Estimate memory usage (rough approximation based on entry counts)
-    let block_memory = estimate_block_cache_memory(
-        cache_stats_raw.header_cache_size,
-        cache_stats_raw.body_cache_size,
-    ) as u64;
-
-    let tx_memory = estimate_tx_cache_memory(
-        cache_stats_raw.transaction_cache_size,
-        cache_stats_raw.receipt_cache_size,
-    ) as u64;
-
     let allocations = vec![
         MemoryAllocation {
             label: "Block Cache".to_string(),
-            value: block_memory,
+            value: cache_stats_raw.block_memory as u64,
             color: "bg-primary".to_string(),
         },
         MemoryAllocation {
@@ -313,7 +277,7 @@ pub async fn get_memory_allocation(State(state): State<AdminState>) -> impl Into
         },
         MemoryAllocation {
             label: "Transaction Cache".to_string(),
-            value: tx_memory,
+            value: cache_stats_raw.transaction_memory as u64,
             color: "bg-secondary".to_string(),
         },
     ];
@@ -336,12 +300,11 @@ pub async fn get_settings(State(state): State<AdminState>) -> impl IntoResponse 
     let config = &state.config.cache.manager_config;
 
     // Calculate estimated max sizes from config entry counts
-    let block_max_bytes =
-        estimate_block_cache_memory(config.block_cache.max_headers, config.block_cache.max_bodies);
-    let tx_max_bytes = estimate_tx_cache_memory(
-        config.transaction_cache.max_transactions,
-        config.transaction_cache.max_receipts,
-    );
+    let blocks = &config.block_cache;
+    let block_max_bytes = blocks.max_headers * HEADER_BYTES + blocks.max_bodies * BODY_BYTES;
+    let transactions = &config.transaction_cache;
+    let tx_max_bytes = transactions.max_transactions * TRANSACTION_BYTES +
+        transactions.max_receipts * RECEIPT_BYTES;
 
     let settings = CacheSettingsResponse {
         retain_blocks: config.retain_blocks as usize,

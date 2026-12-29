@@ -51,7 +51,7 @@ if (__ENV.RANDOM_SEED) {
   randomSeed(parseInt(__ENV.RANDOM_SEED));
 }
 
-// Use EXECUTOR=extreme for 2000-5000 RPS, EXECUTOR=ultra for 15000 RPS
+// Use EXECUTOR=extreme for up to 12500 RPS, EXECUTOR=ultra for 25000 RPS
 const executorName = __ENV.EXECUTOR || 'stress';
 const useExtreme = executorName === 'extreme';
 const useUltra = executorName === 'ultra';
@@ -60,7 +60,7 @@ export const options = {
   scenarios: {
     stress_ramp: useUltra
       ? {
-          // Ultra mode: constant 15000 req/s for maximum stress testing
+          // Ultra mode: constant 25000 req/s for maximum stress testing
           executor: 'constant-arrival-rate',
           rate: 25000,
           timeUnit: '1s',
@@ -74,7 +74,7 @@ export const options = {
           timeUnit: '1s',
           stages: useExtreme
             ? [
-                // Extreme load profile (2000-5000 RPS) - for enterprise testing
+                // Extreme load profile (1500-12500 RPS)
                 { duration: '1m', target: 4500 },    // Warm up
                 { duration: '2m', target: 8500 },   // Moderate load (typical peak)
                 { duration: '2m', target: 12500 },   // Heavy load (high peak)
@@ -97,8 +97,8 @@ export const options = {
   },
   thresholds: {
     // Relaxed thresholds - we expect some degradation
-    'http_req_duration': useUltra ? ['p(95)<5000', 'p(99)<10000'] : ['p(95)<2000', 'p(99)<5000'],
-    'http_req_failed': useUltra ? ['rate<0.2'] : ['rate<0.1'],  // 20% acceptable for ultra
+    'http_req_duration': useUltra ? ['p(95)<5000', 'p(99)<10000'] : ['p(95)<50', 'p(99)<200'],
+    'http_req_failed': useUltra ? ['rate<0.2'] : ['rate<0.01'],  // 20% acceptable for ultra
   },
 };
 
@@ -126,7 +126,7 @@ const STRESS_PATTERNS = {
 export function setup() {
   console.log('=== Prism Stress Test ===');
   console.log(`Target: ${PRISM_URL}`);
-  console.log(`Executor: ${executorName}${useUltra ? ' (ULTRA - 15000 RPS)' : useExtreme ? ' (EXTREME)' : ''}`);
+  console.log(`Executor: ${executorName}${useUltra ? ' (ULTRA - 25000 RPS)' : useExtreme ? ' (EXTREME)' : ''}`);
   if (useUltra) {
     console.log('WARNING: Ultra mode may overwhelm backends');
   } else if (useExtreme) {

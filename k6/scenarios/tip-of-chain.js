@@ -70,7 +70,7 @@ export const options = {
     tip_of_chain: tipExecutor,
   },
   thresholds: {
-    'http_req_duration': ['p(95)<300', 'p(99)<500'], // Tighter for real-time
+    'http_req_duration': ['p(95)<25', 'p(99)<100'],
     'http_req_failed': ['rate<0.01'],
     // Lower cache hit expectation for tip data
     'cache_hit_rate': ['rate>0.2'],
